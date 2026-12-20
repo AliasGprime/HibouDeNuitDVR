@@ -12,6 +12,8 @@ import android.view.Surface
  * Hardware H.264 decoder that renders each frame to the surface as soon as it is decoded.
  * No jitter buffer: latency is network + decode only. If frames pile up (decoder slower than
  * the stream), the backlog is dropped and decoding resumes at the next key frame.
+ * A missing frame (lost by the DVR or the network) would make the decoder show black until the
+ * next key frame: such gaps are detected and the last good picture stays on screen instead.
  */
 class VideoDecoder(
     surface: Surface,
@@ -31,6 +33,7 @@ class VideoDecoder(
     private var released = false
     private var failed = false
     private var waitingForKey = true
+    private val gapDetector = H264GapDetector()
     private var pts = 0L
 
     @Volatile var renderedFrames = 0L
@@ -38,6 +41,9 @@ class VideoDecoder(
     @Volatile var receivedFrames = 0L
         private set
     @Volatile var droppedFrames = 0L
+        private set
+    /** Number of times a missing frame was detected (decoding then waits for the next key frame). */
+    @Volatile var gaps = 0L
         private set
 
     init {
@@ -108,6 +114,11 @@ class VideoDecoder(
         synchronized(this) {
             if (released) return
             receivedFrames++
+            if (gapDetector.check(data) == H264GapDetector.Result.GAP && !waitingForKey) {
+                gaps++
+                Log.w(TAG, "missing frame, waiting for next key frame")
+                waitingForKey = true
+            }
             if (waitingForKey) {
                 if (!keyFrame) { droppedFrames++; return }
                 waitingForKey = false
@@ -135,7 +146,9 @@ class VideoDecoder(
                     Log.w(TAG, "frame ${data.size} B does not fit input buffer ${buf?.capacity()}")
                     freeInputs.addFirst(index)
                     droppedFrames++
-                    if (key) waitingForKey = true
+                    // Any lost frame breaks the following ones: resume at the next key frame.
+                    waitingForKey = true
+                    pending.clear()
                     continue
                 }
                 buf.clear()

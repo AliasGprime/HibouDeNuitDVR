@@ -220,7 +220,11 @@ class DvrClient(private val config: DvrConfig, private val listener: Listener) {
             channel = seqToChannel[seq] ?: return
             p = partial[seq]
         }
-        if (p != null) {
+        if (p != null && isFrameHeader(body, len)) {
+            // The DVR gave up on the unfinished frame and started a new one: drop the partial one
+            // (the decoder notices the missing frame and waits for the next key frame).
+            synchronized(lock) { partial.remove(seq) }
+        } else if (p != null) {
             val n = minOf(len, p.buf.size - p.have)
             System.arraycopy(body, 0, p.buf, p.have, n)
             p.have += n
@@ -230,7 +234,7 @@ class DvrClient(private val config: DvrConfig, private val listener: Listener) {
             }
             return
         }
-        if (len < 24 || body[4] != 'H'.code.toByte() || body[2] != 'd'.code.toByte()) return
+        if (!isFrameHeader(body, len)) return
         val b = ByteBuffer.wrap(body, 0, len).order(ByteOrder.LITTLE_ENDIAN)
         val dataLen = b.getInt(8)
         val ext = b.getInt(12)
@@ -247,6 +251,11 @@ class DvrClient(private val config: DvrConfig, private val listener: Listener) {
             synchronized(lock) { partial[seq] = Partial(frame, n, key) }
         }
     }
+
+    /** "Nkdc" + "H264": N = channel digit, k = '0' for a key frame. */
+    private fun isFrameHeader(b: ByteArray, len: Int) = len >= 24 &&
+        b[2] == 'd'.code.toByte() && b[3] == 'c'.code.toByte() && b[4] == 'H'.code.toByte() &&
+        b[5] == '2'.code.toByte() && b[6] == '6'.code.toByte() && b[7] == '4'.code.toByte()
 
     private fun closeSocket() {
         synchronized(lock) {

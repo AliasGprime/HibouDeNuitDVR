@@ -194,6 +194,16 @@ void VideoChannel::Submit(std::vector<uint8_t>&& data, bool keyFrame) {
     receivedFrames++;
     {
         std::lock_guard<std::mutex> g(qlock_);
+#ifdef HIBOU_TEST_NO_GAP_CHECK  // test builds only: shows what happens without the protection
+        if (false) {
+#else
+        if (gapDetector_.Check(data.data(), data.size()) == H264GapDetector::Result::Gap && !waitingForKey_) {
+#endif
+            // A frame is missing: decoding this one would show black until the next key frame.
+            gaps++;
+            DebugLog("missing frame, waiting for next key frame");
+            waitingForKey_ = true;
+        }
         if (waitingForKey_) {
             if (!keyFrame) return;
             waitingForKey_ = false;
@@ -211,6 +221,7 @@ void VideoChannel::Reset() {
     std::lock_guard<std::mutex> g(qlock_);
     queue_.clear();
     waitingForKey_ = true;
+    gapDetector_.Reset();
 }
 
 bool VideoChannel::TakePicture(std::vector<uint8_t>& bgra, int& width, int& height) {
@@ -229,7 +240,16 @@ void VideoChannel::Run() {
         H264Decoder decoder;
         if (!decoder.Init()) decoderFailed = true;
         std::vector<uint8_t> bgra;
+        double avgLuma = -1;
         auto onPicture = [&](const uint8_t* y, const uint8_t* uv, int pitch, int w, int h) {
+            if (DebugEnabled()) {
+                // Diagnostic: report pictures much darker than the recent average (black flashes).
+                long long sum = 0;
+                for (int j = 0; j < h; j += 4) for (int i = 0; i < w; i += 4) sum += y[size_t(j) * pitch + i];
+                double luma = double(sum) / ((h + 3) / 4 * ((w + 3) / 4));
+                if (avgLuma > 30 && luma < avgLuma * 0.5) DebugLog("dark picture: luma %.0f (usual %.0f)", luma, avgLuma);
+                avgLuma = avgLuma < 0 ? luma : avgLuma * 0.95 + luma * 0.05;
+            }
             bgra.resize(size_t(w) * h * 4);
             Nv12ToBgra(y, uv, pitch, w, h, bgra.data());
             {

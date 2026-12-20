@@ -34,23 +34,29 @@ inline std::wstring ExeDir() {
 #include <cstdarg>
 
 // Debug log (HibouDeNuitDVR.log next to the exe) when the HIBOU_DEBUG environment variable is set.
+inline bool DebugEnabled() {
+    static const bool enabled = GetEnvironmentVariableW(L"HIBOU_DEBUG", nullptr, 0) > 0;
+    return enabled;
+}
+
 inline void DebugLog(const char* fmt, ...) {
-    static int enabled = -1;
-    if (enabled < 0) enabled = GetEnvironmentVariableW(L"HIBOU_DEBUG", nullptr, 0) > 0;
-    if (!enabled) return;
-    static FILE* f = nullptr;
-    if (!f) {
+    if (!DebugEnabled()) return;
+    // Opened once (thread-safe static initialisation); called from several decoder threads.
+    static FILE* const f = [] {
         wchar_t buf[MAX_PATH * 2];
         DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH * 2);
         std::wstring p(buf, n);
         p = p.substr(0, p.find_last_of(L"\\/")) + L"\\HibouDeNuitDVR.log";
-        if (_wfopen_s(&f, p.c_str(), L"a") != 0 || !f) return;
-    }
+        FILE* file = nullptr;
+        return _wfopen_s(&file, p.c_str(), L"a") == 0 ? file : nullptr;
+    }();
+    if (!f) return;
+    char line[512];
     va_list ap; va_start(ap, fmt);
-    fprintf(f, "[%lu] ", GetTickCount());
-    vfprintf(f, fmt, ap);
-    fputc('\n', f); fflush(f);
+    vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
+    fprintf(f, "[%lu] %s\n", GetTickCount(), line);  // one call: the CRT locks the stream per call
+    fflush(f);
 }
 
 #define APP_NAME L"HibouDeNuitDVR"

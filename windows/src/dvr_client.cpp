@@ -238,6 +238,11 @@ void DvrClient::ReadLoop() {
 
 // Video body: "Nkdc" "H264" u32 dataLen u32 extLen u32 timestamp u32 0, ext bytes, H.264 data.
 // Big frames continue in following messages with the same seq and no frame header.
+// "Nkdc" + "H264": N = channel digit, k = '0' for a key frame.
+static bool IsFrameHeader(const uint8_t* b, size_t len) {
+    return len >= 24 && b[2] == 'd' && b[3] == 'c' && b[4] == 'H' && b[5] == '2' && b[6] == '6' && b[7] == '4';
+}
+
 void DvrClient::OnVideo(int seq, const uint8_t* body, size_t len) {
     int channel;
     {
@@ -249,6 +254,13 @@ void DvrClient::OnVideo(int seq, const uint8_t* body, size_t len) {
             if (it == seqToChannel_.end()) return;
             channel = it->second;
             auto p = partial_.find(seq);
+            if (p != partial_.end() && IsFrameHeader(body, len)) {
+                // The DVR gave up on the unfinished frame and started a new one: drop the partial one
+                // (the decoder side notices the missing frame and waits for the next key frame).
+                DebugLog("ch %d: incomplete frame abandoned", it->second);
+                partial_.erase(p);
+                p = partial_.end();
+            }
             if (p != partial_.end()) {
                 Partial& part = p->second;
                 size_t n = std::min(len, part.buf.size() - part.have);
@@ -265,7 +277,7 @@ void DvrClient::OnVideo(int seq, const uint8_t* body, size_t len) {
             return;
         }
     }
-    if (len < 24 || body[2] != 'd' || body[4] != 'H') return;
+    if (!IsFrameHeader(body, len)) return;
     uint32_t dataLen = Le32(body + 8), ext = Le32(body + 12);
     if (dataLen == 0 || dataLen > kMaxBody || ext > 1024) return;
     bool key = body[1] == '0';
