@@ -49,3 +49,7 @@ Le DVR n'envoie rien tant que le client n'a pas parlé.
 Les grosses images sont coupées sur plusieurs messages `0x03` du même seq, dont **les suivants n'ont pas d'en-tête d'image** : il faut concaténer jusqu'à atteindre la longueur annoncée.
 
 Flux observé : H.264 Baseline, 352×240 (CIF NTSC, à afficher en 4:3), 30 i/s, une image clé par seconde, environ 1 Mbit/s par caméra. Un flux démarre toujours par une image clé, environ 50 ms après la demande.
+
+## Implémentations
+- Android : [`android/app/src/main/java/net/dvrlive/DvrClient.kt`](android/app/src/main/java/net/dvrlive/DvrClient.kt)
+- Windows : [`windows/src/dvr_client.cpp`](windows/src/dvr_client.cpp)

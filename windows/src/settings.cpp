@@ -1,0 +1,149 @@
+#include "settings.h"
+#include "util.h"
+
+#include <shlobj.h>
+#include <wincrypt.h>
+#include <algorithm>
+#include <sstream>
+#include <vector>
+
+namespace {
+
+const wchar_t* kSection = L"DVR";
+const wchar_t* kApp = L"Application";
+
+bool CanWriteIn(const std::wstring& dir) {
+    std::wstring probe = dir + L"\\.hibou_write_test";
+    HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
+}
+
+// The profile API does not understand a UTF-8 BOM (added by some editors): the first section would be lost.
+void StripUtf8Bom(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size = {};
+    GetFileSizeEx(f, &size);
+    std::string data;
+    if (size.QuadPart >= 3 && size.QuadPart < 1 << 20) {
+        data.resize(size_t(size.QuadPart));
+        DWORD read = 0;
+        if (!ReadFile(f, data.data(), DWORD(data.size()), &read, nullptr) || read != data.size()) data.clear();
+    }
+    CloseHandle(f);
+    if (data.size() < 3 || data.compare(0, 3, "\xEF\xBB\xBF") != 0) return;
+    f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(f, data.data() + 3, DWORD(data.size() - 3), &written, nullptr);
+    CloseHandle(f);
+}
+
+std::wstring ReadStr(const std::wstring& path, const wchar_t* sec, const wchar_t* key, const wchar_t* def) {
+    wchar_t buf[2048];
+    GetPrivateProfileStringW(sec, key, def, buf, DWORD(std::size(buf)), path.c_str());
+    return buf;
+}
+
+int ReadInt(const std::wstring& path, const wchar_t* sec, const wchar_t* key, int def) {
+    return int(GetPrivateProfileIntW(sec, key, def, path.c_str()));
+}
+
+void WriteStr(const std::wstring& path, const wchar_t* sec, const wchar_t* key, const std::wstring& v) {
+    WritePrivateProfileStringW(sec, key, v.c_str(), path.c_str());
+}
+
+std::wstring Protect(const std::wstring& plain) {
+    if (plain.empty()) return L"";
+    DATA_BLOB in{DWORD(plain.size() * sizeof(wchar_t)), (BYTE*)plain.data()}, out{};
+    if (!CryptProtectData(&in, APP_NAME, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return L"";
+    static const wchar_t* hex = L"0123456789abcdef";
+    std::wstring s;
+    for (DWORD i = 0; i < out.cbData; i++) { s += hex[out.pbData[i] >> 4]; s += hex[out.pbData[i] & 15]; }
+    LocalFree(out.pbData);
+    return s;
+}
+
+std::wstring Unprotect(const std::wstring& hexStr) {
+    if (hexStr.size() < 2 || hexStr.size() % 2) return L"";
+    std::vector<BYTE> bytes(hexStr.size() / 2);
+    for (size_t i = 0; i < bytes.size(); i++) bytes[i] = BYTE(std::stoi(hexStr.substr(i * 2, 2), nullptr, 16));
+    DATA_BLOB in{DWORD(bytes.size()), bytes.data()}, out{};
+    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return L"";
+    std::wstring s((wchar_t*)out.pbData, out.cbData / sizeof(wchar_t));
+    SecureZeroMemory(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return s;
+}
+
+}  // namespace
+
+std::wstring SettingsPath() {
+    static std::wstring cached;
+    if (!cached.empty()) return cached;
+    std::wstring dir = ExeDir();
+    if (!CanWriteIn(dir)) {
+        PWSTR appData = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData))) {
+            dir = std::wstring(appData) + L"\\" APP_NAME;
+            CoTaskMemFree(appData);
+            CreateDirectoryW(dir.c_str(), nullptr);
+        }
+    }
+    cached = dir + L"\\" APP_NAME L".ini";
+    return cached;
+}
+
+AppSettings LoadSettings() {
+    std::wstring p = SettingsPath();
+    StripUtf8Bom(p);
+    AppSettings s;
+    s.configured = ReadInt(p, kSection, L"Configured", 0) != 0;
+    s.dvr.host = ReadStr(p, kSection, L"Host", s.dvr.host.c_str());
+    s.dvr.port = ReadInt(p, kSection, L"Port", 9000);
+    s.dvr.user = ReadStr(p, kSection, L"User", L"admin");
+    s.dvr.password = Unprotect(ReadStr(p, kSection, L"Password", L""));
+    s.dvr.channels = std::clamp(ReadInt(p, kSection, L"Channels", 8), 1, 16);
+    std::wstringstream ss(ReadStr(p, kSection, L"Disabled", L""));
+    std::wstring item;
+    while (std::getline(ss, item, L',')) {
+        try { s.dvr.disabled.insert(std::stoi(item)); } catch (...) {}
+    }
+    s.checkUpdates = ReadInt(p, kApp, L"CheckUpdates", 1) != 0;
+    s.skippedVersion = ReadStr(p, kApp, L"SkippedVersion", L"");
+    s.window.left = ReadInt(p, kApp, L"WindowLeft", 0);
+    s.window.top = ReadInt(p, kApp, L"WindowTop", 0);
+    s.window.right = ReadInt(p, kApp, L"WindowRight", 0);
+    s.window.bottom = ReadInt(p, kApp, L"WindowBottom", 0);
+    s.maximized = ReadInt(p, kApp, L"Maximized", 0) != 0;
+    // If the password could not be decrypted (other PC / account), ask again.
+    if (!ReadStr(p, kSection, L"Password", L"").empty() && s.dvr.password.empty()) s.configured = false;
+    return s;
+}
+
+void SaveSettings(const AppSettings& s) {
+    std::wstring p = SettingsPath();
+    WriteStr(p, kSection, L"Configured", s.configured ? L"1" : L"0");
+    WriteStr(p, kSection, L"Host", s.dvr.host);
+    WriteStr(p, kSection, L"Port", std::to_wstring(s.dvr.port));
+    WriteStr(p, kSection, L"User", s.dvr.user);
+    WriteStr(p, kSection, L"Password", Protect(s.dvr.password));
+    WriteStr(p, kSection, L"Channels", std::to_wstring(s.dvr.channels));
+    std::wstring dis;
+    for (int ch : s.dvr.disabled) {
+        if (ch >= s.dvr.channels) continue;
+        if (!dis.empty()) dis += L",";
+        dis += std::to_wstring(ch);
+    }
+    WriteStr(p, kSection, L"Disabled", dis);
+    WriteStr(p, kApp, L"CheckUpdates", s.checkUpdates ? L"1" : L"0");
+    WriteStr(p, kApp, L"SkippedVersion", s.skippedVersion);
+    WriteStr(p, kApp, L"WindowLeft", std::to_wstring(s.window.left));
+    WriteStr(p, kApp, L"WindowTop", std::to_wstring(s.window.top));
+    WriteStr(p, kApp, L"WindowRight", std::to_wstring(s.window.right));
+    WriteStr(p, kApp, L"WindowBottom", std::to_wstring(s.window.bottom));
+    WriteStr(p, kApp, L"Maximized", s.maximized ? L"1" : L"0");
+}

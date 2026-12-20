@@ -38,6 +38,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener {
     private var client: DvrClient? = null
     private var focused: CameraTile? = null
     private var backCallback: Any? = null
+    private lateinit var updater: Updater
 
     private val fpsTicker = object : Runnable {
         override fun run() {
@@ -50,6 +51,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         config = loadConfig()
+        updater = Updater(this)
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -104,7 +106,17 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener {
         setContentView(root)
         hideSystemBars()
 
-        if (!prefs().getBoolean(KEY_CONFIGURED, false)) showSettings()
+        if (!prefs().getBoolean(KEY_CONFIGURED, false)) showSettings() else updater.checkAtStartup()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updater.onResume()
+    }
+
+    override fun onDestroy() {
+        updater.release()
+        super.onDestroy()
     }
 
     override fun onStart() {
@@ -268,6 +280,17 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) = rebuildChecks()
         })
+        val checkUpdates = CheckBox(this).apply {
+            setText(R.string.check_updates)
+            isChecked = prefs().getBoolean(Updater.KEY_CHECK, true)
+            setPadding(paddingLeft, 24, paddingRight, 0)
+        }
+        box.addView(checkUpdates)
+        box.addView(TextView(this).apply {
+            text = getString(R.string.version_label, updater.currentVersion)
+            alpha = 0.6f
+            setPadding(0, 16, 0, 0)
+        })
 
         AlertDialog.Builder(this)
             .setTitle(R.string.settings_title)
@@ -283,10 +306,12 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener {
                     .putInt(KEY_CHANNELS, count)
                     .putString(KEY_DISABLED, disabled)
                     .putBoolean(KEY_CONFIGURED, true)
+                    .putBoolean(Updater.KEY_CHECK, checkUpdates.isChecked)
                     .apply()
                 recreate()
             }
             .setNegativeButton(R.string.cancel, null)
+            .setNeutralButton(R.string.update_check_now) { _, _ -> updater.check(manual = true) }
             .show()
     }
 

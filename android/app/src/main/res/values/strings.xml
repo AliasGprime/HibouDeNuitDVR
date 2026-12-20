@@ -16,4 +16,18 @@
     <string name="active_cameras">Caméras actives (décocher pour ne rien recevoir)</string>
     <string name="save">Enregistrer</string>
     <string name="cancel">Annuler</string>
+    <string name="check_updates">Vérifier les mises à jour au démarrage</string>
+    <string name="version_label">Version %1$s</string>
+    <string name="update_check_now">Mise à jour</string>
+    <string name="update_title">Mise à jour disponible</string>
+    <string name="update_message">La version %1$s est disponible (tu as la %2$s).</string>
+    <string name="update_now">Mettre à jour</string>
+    <string name="update_later">Plus tard</string>
+    <string name="update_skip">Ignorer</string>
+    <string name="update_downloading">Téléchargement de la mise à jour…</string>
+    <string name="update_none">Tu as la dernière version (%1$s).</string>
+    <string name="update_error">Mise à jour impossible : %1$s</string>
+    <string name="update_bad_hash">empreinte SHA-256 incorrecte</string>
+    <string name="update_no_release">aucune version publiée</string>
+    <string name="update_permission">Autorise HibouDeNuitDVR à installer des applications, puis reviens.</string>
 </resources>

@@ -15,3 +15,14 @@ captures/
 *.pcap
 *.pcapng
 *.etl
+
+# Windows build outputs
+windows/build/
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
+# Settings and debug log written next to the exe while testing
+*.ini
+*.log

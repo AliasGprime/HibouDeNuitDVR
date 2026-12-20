@@ -1,0 +1,18 @@
+// Portable settings: HibouDeNuitDVR.ini next to the .exe (or in %APPDATA% if that folder is
+// read-only). The password is encrypted with Windows DPAPI for the current user: on another
+// PC or another account it cannot be decrypted and the app simply asks for it again.
+#pragma once
+#include "dvr_client.h"
+
+struct AppSettings {
+    DvrConfig dvr;
+    bool configured = false;
+    bool checkUpdates = true;
+    std::wstring skippedVersion;   // "ignore this version" from the update prompt
+    RECT window = {0, 0, 0, 0};    // last window position (empty = default)
+    bool maximized = false;
+};
+
+std::wstring SettingsPath();
+AppSettings LoadSettings();
+void SaveSettings(const AppSettings& s);
