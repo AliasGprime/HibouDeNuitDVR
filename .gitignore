@@ -1,0 +1,17 @@
+# Gradle / Android Studio
+.gradle/
+.kotlin/
+build/
+local.properties
+.idea/
+*.iml
+captures/
+
+# Built packages (published as GitHub releases, not in the repo)
+*.apk
+*.aab
+
+# Network captures may contain credential hashes
+*.pcap
+*.pcapng
+*.etl
