@@ -3,6 +3,7 @@
 // PC or another account it cannot be decrypted and the app simply asks for it again.
 #pragma once
 #include "dvr_client.h"
+#include "layout.h"
 
 struct AppSettings {
     DvrConfig dvr;
@@ -11,7 +12,11 @@ struct AppSettings {
     std::wstring skippedVersion;   // "ignore this version" from the update prompt
     RECT window = {0, 0, 0, 0};    // last window position (empty = default)
     bool maximized = false;
+    LayoutSet layouts;             // camera layouts ([Layouts] section)
 };
+
+// Enabled cameras (0-based), in order.
+std::vector<int> EnabledChannels(const DvrConfig& c);
 
 std::wstring SettingsPath();
 AppSettings LoadSettings();

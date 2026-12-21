@@ -30,4 +30,33 @@
     <string name="update_bad_hash">empreinte SHA-256 incorrecte</string>
     <string name="update_no_release">aucune version publiée</string>
     <string name="update_permission">Autorise HibouDeNuitDVR à installer des applications, puis reviens.</string>
+    <string name="settings_menu">Réglages…</string>
+    <string name="layout_menu">Disposition</string>
+    <string name="edit_layout">Modifier la disposition</string>
+    <string name="new_layout">Nouvelle disposition…</string>
+    <string name="new_layout_title">Nouvelle disposition (copie de l\'actuelle)</string>
+    <string name="layout_default_name">Disposition %1$d</string>
+    <string name="rename_layout">Renommer…</string>
+    <string name="delete_layout">Supprimer cette disposition</string>
+    <string name="delete_layout_confirm">Supprimer la disposition « %1$s » ?</string>
+    <string name="delete">Supprimer</string>
+    <string name="layout_button">Disposition : %1$s ▾</string>
+    <string name="orient_landscape">Auto : écran horizontal</string>
+    <string name="orient_portrait">Auto : écran vertical</string>
+    <string name="orient_none">Auto : aucune orientation</string>
+    <string name="reset_layout">Réinitialiser</string>
+    <string name="done">Terminé</string>
+    <string name="edit_hint">Glisse une caméra sur une autre pour les échanger · coin ◢ pour l\'agrandir · × pour la retirer · touche une case vide pour en ajouter une</string>
+    <string name="add_camera">Ajouter une caméra</string>
+    <string name="all_cameras_placed">Toutes les caméras actives sont déjà placées.</string>
+    <string name="no_camera">Aucune caméra active : ouvre les réglages (engrenage)</string>
+    <string name="layout_empty">La disposition « %1$s » est vide : engrenage → Modifier la disposition</string>
+    <plurals name="columns">
+        <item quantity="one">%1$d colonne</item>
+        <item quantity="other">%1$d colonnes</item>
+    </plurals>
+    <plurals name="rows">
+        <item quantity="one">%1$d rangée</item>
+        <item quantity="other">%1$d rangées</item>
+    </plurals>
 </resources>

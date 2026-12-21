@@ -119,6 +119,11 @@ class CameraTile(
         lastReceived = r
     }
 
+    /** The FPS counter is hidden while the layout is edited (the × button sits there). */
+    fun setFpsVisible(visible: Boolean) {
+        fps.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+    }
+
     fun setOverlaysVisible(visible: Boolean) {
         val v = if (visible) View.VISIBLE else View.GONE
         label.visibility = v; fps.visibility = v

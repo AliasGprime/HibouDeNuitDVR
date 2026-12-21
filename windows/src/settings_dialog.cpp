@@ -206,3 +206,105 @@ bool ShowSettingsDialog(HWND owner, AppSettings& settings) {
     if (owner) SetForegroundWindow(owner);
     return st.saved;
 }
+
+// ---------------------------------------------------------------- one-line text prompt
+
+namespace {
+
+struct PromptState {
+    HWND hwnd = nullptr, edit = nullptr;
+    bool done = false, ok = false;
+    std::wstring text;
+};
+
+LRESULT CALLBACK PromptProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<PromptState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+    case WM_NCCREATE:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        break;
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK) {
+            st->text = Text(st->edit);
+            while (!st->text.empty() && iswspace(st->text.back())) st->text.pop_back();
+            while (!st->text.empty() && iswspace(st->text.front())) st->text.erase(0, 1);
+            st->ok = !st->text.empty();
+            st->done = true;
+            return 0;
+        }
+        if (LOWORD(wp) == IDCANCEL) { st->done = true; return 0; }
+        break;
+    case WM_CLOSE:
+        st->done = true;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+}  // namespace
+
+bool PromptText(HWND owner, const wchar_t* title, const wchar_t* label, std::wstring& text) {
+    static bool registered = false;
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    if (!registered) {
+        WNDCLASSEXW wc = {sizeof(wc)};
+        wc.lpfnWndProc = PromptProc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"HibouPrompt";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    int dpi = owner ? int(GetDpiForWindow(owner)) : 96;
+    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
+    NONCLIENTMETRICSW ncm = {sizeof(ncm)};
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi);
+    HFONT font = CreateFontIndirectW(&ncm.lfMessageFont);
+
+    PromptState st;
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    const int width = S(360), margin = S(16), bw = S(100), bh = S(28);
+    const int height = margin + S(20) + S(26) + S(16) + bh + margin;
+    RECT r = {0, 0, width, height};
+    AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_DLGMODALFRAME, dpi);
+    st.hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HibouPrompt", title, style, 0, 0, r.right - r.left,
+                              r.bottom - r.top, owner, nullptr, inst, &st);
+    auto make = [&](const wchar_t* cls, const wchar_t* t, DWORD s, int id, int x, int y, int w, int h, DWORD ex = 0) {
+        HWND c = CreateWindowExW(ex, cls, t, WS_CHILD | WS_VISIBLE | s, x, y, w, h, st.hwnd, (HMENU)(INT_PTR)id, inst, nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+        return c;
+    };
+    int y = margin;
+    make(L"STATIC", label, 0, 300, margin, y, width - 2 * margin, S(20));
+    y += S(20);
+    st.edit = make(L"EDIT", text.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 301, margin, y, width - 2 * margin, S(26), WS_EX_CLIENTEDGE);
+    y += S(26) + S(16);
+    make(L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, width - margin - 2 * bw - S(8), y, bw, bh);
+    make(L"BUTTON", L"Annuler", WS_TABSTOP, IDCANCEL, width - margin - bw, y, bw, bh);
+
+    RECT ro, rd;
+    if (owner) GetWindowRect(owner, &ro); else SystemParametersInfoW(SPI_GETWORKAREA, 0, &ro, 0);
+    GetWindowRect(st.hwnd, &rd);
+    SetWindowPos(st.hwnd, nullptr, ro.left + (ro.right - ro.left - (rd.right - rd.left)) / 2,
+                 ro.top + (ro.bottom - ro.top - (rd.bottom - rd.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    if (owner) EnableWindow(owner, FALSE);
+    ShowWindow(st.hwnd, SW_SHOW);
+    SetForegroundWindow(st.hwnd);
+    SetFocus(st.edit);
+    SendMessageW(st.edit, EM_SETSEL, 0, -1);
+    MSG m;
+    while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+        if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) { st.done = true; continue; }
+        if (!IsDialogMessageW(st.hwnd, &m)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    if (owner) EnableWindow(owner, TRUE);
+    DestroyWindow(st.hwnd);
+    DeleteObject(font);
+    if (owner) SetForegroundWindow(owner);
+    if (st.ok) text = st.text;
+    return st.ok;
+}

@@ -11,6 +11,7 @@ namespace {
 
 const wchar_t* kSection = L"DVR";
 const wchar_t* kApp = L"Application";
+const wchar_t* kLayouts = L"Layouts";
 
 bool CanWriteIn(const std::wstring& dir) {
     std::wstring probe = dir + L"\\.hibou_write_test";
@@ -119,6 +120,25 @@ AppSettings LoadSettings() {
     s.window.right = ReadInt(p, kApp, L"WindowRight", 0);
     s.window.bottom = ReadInt(p, kApp, L"WindowBottom", 0);
     s.maximized = ReadInt(p, kApp, L"Maximized", 0) != 0;
+    // Camera layouts.
+    std::vector<int> enabled = EnabledChannels(s.dvr);
+    int count = ReadInt(p, kLayouts, L"Count", 0);
+    for (int i = 0; i < count && i < 64; i++) {
+        CameraLayout l;
+        if (CameraLayout::Parse(ReadStr(p, kLayouts, (L"L" + std::to_wstring(i)).c_str(), L""), l)) {
+            l.Prune(enabled);
+            s.layouts.layouts.push_back(l);
+        }
+    }
+    if (s.layouts.layouts.empty()) {
+        s.layouts = LayoutSet::Defaults(enabled);
+    } else {
+        int n = int(s.layouts.layouts.size());
+        auto idx = [&](const wchar_t* key, int def) { int v = ReadInt(p, kLayouts, key, def); return v < n ? v : def; };
+        s.layouts.current = std::max(0, idx(L"Current", 0));
+        s.layouts.lastLandscape = idx(L"LastLandscape", -1);
+        s.layouts.lastPortrait = idx(L"LastPortrait", -1);
+    }
     // If the password could not be decrypted (other PC / account), ask again.
     if (!ReadStr(p, kSection, L"Password", L"").empty() && s.dvr.password.empty()) s.configured = false;
     return s;
@@ -146,4 +166,17 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kApp, L"WindowRight", std::to_wstring(s.window.right));
     WriteStr(p, kApp, L"WindowBottom", std::to_wstring(s.window.bottom));
     WriteStr(p, kApp, L"Maximized", s.maximized ? L"1" : L"0");
+    WritePrivateProfileStringW(kLayouts, nullptr, nullptr, p.c_str());  // rewrite the whole section
+    const auto& ls = s.layouts.layouts;
+    WriteStr(p, kLayouts, L"Count", std::to_wstring(ls.size()));
+    WriteStr(p, kLayouts, L"Current", std::to_wstring(s.layouts.current));
+    WriteStr(p, kLayouts, L"LastLandscape", std::to_wstring(s.layouts.lastLandscape));
+    WriteStr(p, kLayouts, L"LastPortrait", std::to_wstring(s.layouts.lastPortrait));
+    for (size_t i = 0; i < ls.size(); i++) WriteStr(p, kLayouts, (L"L" + std::to_wstring(i)).c_str(), ls[i].Serialize());
+}
+
+std::vector<int> EnabledChannels(const DvrConfig& c) {
+    std::vector<int> v;
+    for (int ch = 0; ch < c.channels; ch++) if (!c.disabled.count(ch)) v.push_back(ch);
+    return v;
 }

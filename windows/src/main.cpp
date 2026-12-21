@@ -1,7 +1,10 @@
 // HibouDeNuitDVR for Windows: portable live viewer for the Swann SWDVR-81250H DVR.
-// Same behaviour as the Android app: camera grid, click a camera for full view, settings,
-// disabled cameras are never requested, automatic reconnection, update check on GitHub.
+// Same behaviour as the Android app: cameras arranged by a layout (grid, order, large cameras),
+// several named layouts chosen automatically for horizontal/vertical screens, on-screen layout
+// editor, click a camera for full view, only displayed cameras are requested from the DVR,
+// automatic reconnection, update check on GitHub.
 #include "dvr_client.h"
+#include "layout.h"
 #include "settings.h"
 #include "settings_dialog.h"
 #include "updater.h"
@@ -15,10 +18,12 @@
 #include <dwrite.h>
 #include <mfapi.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <vector>
 
 #ifndef APP_VERSION
@@ -29,16 +34,32 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-enum MenuId { ID_SETTINGS = 1, ID_FULLSCREEN, ID_CHECK_UPDATES, ID_ABOUT, ID_QUIT };
+enum MenuId {
+    ID_SETTINGS = 1, ID_FULLSCREEN, ID_CHECK_UPDATES, ID_ABOUT, ID_QUIT, ID_EDIT_LAYOUT,
+    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT,
+    ID_LAYOUT_BASE = 1000,   // + layout index
+    ID_ADD_CAMERA = 2000,    // + channel
+};
+
+// Edit-mode toolbar buttons.
+enum ToolId { TB_NONE = 0, TB_LAYOUT, TB_COLS_MINUS, TB_COLS_PLUS, TB_ROWS_MINUS, TB_ROWS_PLUS, TB_ORIENT, TB_RESET, TB_DONE };
+
+struct ToolItem {
+    ToolId id;
+    std::wstring text;
+    D2D1_RECT_F rect;
+};
 
 struct Tile {
-    int channel = 0;
     ComPtr<ID2D1Bitmap> bitmap;
     std::vector<uint8_t> scratch;
     int picW = 0, picH = 0;
     uint64_t lastDecoded = 0, lastReceived = 0;
     int fps = 0, rxFps = 0;
 };
+
+D2D1_RECT_F ToF(const RECT& r) { return {float(r.left), float(r.top), float(r.right), float(r.bottom)}; }
+bool In(const D2D1_RECT_F& r, POINT p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
 
 class App : public DvrClient::Listener {
 public:
@@ -60,37 +81,76 @@ private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT Handle(UINT msg, WPARAM wp, LPARAM lp);
 
+    // streaming
     void StartStreaming();
     void StopStreaming();
+    void ApplyLayout();
     void OpenSettings();
-    void ToggleFocus(int tileIndex);
+    void ToggleFocus(int channel);
+
+    // layouts
+    CameraLayout& Layout() { return settings_.layouts.Current(); }
+    void SelectLayout(int index);
+    void CheckOrientation();
+    void SetEditing(bool on);
+    void LayoutMenu(POINT screenPt);
+    void NewLayout();
+    void RenameLayout();
+    void DeleteLayout();
+    void OnToolbar(ToolId id);
+    void OnEditMouseDown(POINT pt);
+    void OnEditMouseUp(POINT pt);
+    void AddCameraMenu(int col, int row);
+
+    // window
     void ToggleFullscreen();
     void ShowMenu(POINT screenPt);
     void StartUpdateCheck(bool manual);
     void OnUpdateResult(UpdateInfo* info, bool manual);
     void SaveWindowPlacement();
 
+    // geometry
+    RECT Client() const { RECT rc; GetClientRect(hwnd_, &rc); return rc; }
+    D2D1_RECT_F GridArea();
+    D2D1_RECT_F CellRect(int col, int row, int w, int h);
+    bool CellAt(POINT pt, int& col, int& row);
+    int ChannelAt(POINT pt);
+    D2D1_RECT_F GearRect() const;
+    D2D1_RECT_F RemoveButton(const D2D1_RECT_F& tile) const;
+    D2D1_RECT_F ResizeHandle(const D2D1_RECT_F& tile) const;
+    std::vector<ToolItem> Toolbar(float& height);
+    float Dp(float v) const { return v * float(dpi_) / 96.f; }
+
+    // rendering
     bool CreateDeviceResources();
     void DiscardDeviceResources();
+    void EnsureFormats();
     void UpdateBitmaps();
     void Render();
-    std::vector<RECT> TileRects() const;
-    RECT GearRect() const;
-    int TileAt(POINT pt) const;
-    float Dp(float v) const { return v * float(dpi_) / 96.f; }
+    void DrawTile(int channel, const D2D1_RECT_F& r);
+    void DrawEditOverlay();
 
     HWND hwnd_ = nullptr;
     int dpi_ = 96;
     AppSettings settings_;
     std::unique_ptr<DvrClient> client_;
     std::array<std::unique_ptr<VideoChannel>, 16> channels_;
-    std::vector<Tile> tiles_;
-    int focused_ = -1;
+    std::array<Tile, 16> tiles_;
+    std::set<int> streaming_;          // channels currently requested from the DVR
+    int focused_ = -1;                 // channel shown alone, -1 = layout
+    int landscape_ = -1;               // last known window orientation (1 = landscape)
     std::atomic<bool> redrawPending_{false};
+
+    // layout editor
+    bool editing_ = false;
+    enum class Drag { None, Move, Resize } drag_ = Drag::None;
+    int dragChannel_ = -1;
+    POINT dragStart_ = {}, dragNow_ = {};
+    bool swallowUp_ = false;           // mouse-down already handled (button, menu): ignore its release
 
     std::mutex stateLock_;
     std::wstring stateMsg_;
-    std::wstring status_;      // centered overlay text, empty = hidden
+    std::wstring status_;      // connection status overlay, empty = hidden
 
     bool fullscreen_ = false;
     WINDOWPLACEMENT savedPlacement_ = {sizeof(WINDOWPLACEMENT)};
@@ -99,8 +159,9 @@ private:
     ComPtr<ID2D1Factory> d2d_;
     ComPtr<IDWriteFactory> dwrite_;
     ComPtr<ID2D1HwndRenderTarget> rt_;
-    ComPtr<ID2D1SolidColorBrush> white_, green_, shadow_, panel_, red_;
-    ComPtr<IDWriteTextFormat> labelFmt_, fpsFmt_, statusFmt_, gearFmt_;
+    ComPtr<ID2D1SolidColorBrush> white_, green_, shadow_, panel_, red_, accent_, ghost_, okFill_, badFill_, button_, dim_;
+    ComPtr<ID2D1StrokeStyle> dash_;
+    ComPtr<IDWriteTextFormat> labelFmt_, fpsFmt_, statusFmt_, gearFmt_, toolFmt_, hintFmt_, bigFmt_;
     int fmtDpi_ = 0;
 };
 
@@ -109,18 +170,12 @@ App* g_app = nullptr;
 // ---------------------------------------------------------------- streaming
 
 void App::StartStreaming() {
-    tiles_.clear();
     focused_ = -1;
-    for (int ch = 0; ch < settings_.dvr.channels; ch++) {
-        if (settings_.dvr.disabled.count(ch)) continue;
-        Tile t;
-        t.channel = ch;
-        tiles_.push_back(std::move(t));
-        channels_[ch] = std::make_unique<VideoChannel>(hwnd_, &redrawPending_);
-    }
-    status_ = tiles_.empty() ? L"Aucune caméra active : ouvre les réglages (clic droit)" : L"";
+    for (int ch : EnabledChannels(settings_.dvr)) channels_[ch] = std::make_unique<VideoChannel>(hwnd_, &redrawPending_);
+    status_.clear();
+    streaming_.clear();
     client_ = std::make_unique<DvrClient>(settings_.dvr, this);
-    for (const Tile& t : tiles_) client_->StartChannel(t.channel);
+    ApplyLayout();
     client_->Start();
 }
 
@@ -128,82 +183,324 @@ void App::StopStreaming() {
     if (client_) client_->Stop();
     client_.reset();
     for (auto& c : channels_) c.reset();
-    tiles_.clear();
+    for (auto& t : tiles_) { t.bitmap.Reset(); t.scratch.clear(); t.fps = t.rxFps = 0; }
+    streaming_.clear();
+}
+
+// Requests from the DVR exactly the cameras that are visible (the layout's, or the focused one).
+void App::ApplyLayout() {
+    std::set<int> want;
+    if (focused_ >= 0) want.insert(focused_);
+    else for (const auto& c : Layout().cells) if (channels_[c.channel]) want.insert(c.channel);
+    if (client_) {
+        for (int ch : streaming_) if (!want.count(ch)) client_->StopChannel(ch);
+        for (int ch : want) {
+            if (streaming_.count(ch)) continue;
+            channels_[ch]->Reset();
+            client_->StartChannel(ch);  // starts with a key frame right away
+        }
+        streaming_ = want;
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void App::OpenSettings() {
     AppSettings edited = settings_;
     if (!ShowSettingsDialog(hwnd_, edited)) return;
+    edited.layouts.UpdateChannels(EnabledChannels(settings_.dvr), EnabledChannels(edited.dvr));
     StopStreaming();
     settings_ = edited;
     SaveSettings(settings_);
     StartStreaming();
+}
+
+void App::ToggleFocus(int channel) {
+    if (!client_ || channel < 0) return;
+    focused_ = focused_ < 0 ? channel : -1;
+    ApplyLayout();
+}
+
+// ---------------------------------------------------------------- layouts
+
+void App::SelectLayout(int index) {
+    if (index < 0 || index >= int(settings_.layouts.layouts.size())) return;
+    settings_.layouts.Select(index);
+    focused_ = -1;
+    SaveSettings(settings_);
+    ApplyLayout();
+}
+
+// Switches to the layout tied to the window's orientation when it changes (vertical/horizontal screen).
+void App::CheckOrientation() {
+    RECT rc = Client();
+    if (rc.right <= 0 || rc.bottom <= 0) return;  // minimized
+    int landscape = rc.right >= rc.bottom ? 1 : 0;
+    if (landscape == landscape_) return;
+    landscape_ = landscape;
+    if (editing_) return;
+    if (settings_.layouts.SelectForOrientation(landscape != 0)) {
+        focused_ = -1;
+        ApplyLayout();
+    }
+}
+
+void App::SetEditing(bool on) {
+    editing_ = on;
+    drag_ = Drag::None;
+    if (GetCapture() == hwnd_) ReleaseCapture();
+    if (on) focused_ = -1;
+    else SaveSettings(settings_);
+    ApplyLayout();
+}
+
+void App::LayoutMenu(POINT pt) {
+    HMENU m = CreatePopupMenu();
+    auto& ls = settings_.layouts.layouts;
+    for (size_t i = 0; i < ls.size(); i++) {
+        std::wstring label = ls[i].name;
+        if (ls[i].orientation == Orientation::Landscape) label += L"\t(horizontal)";
+        if (ls[i].orientation == Orientation::Portrait) label += L"\t(vertical)";
+        AppendMenuW(m, MF_STRING | (int(i) == settings_.layouts.current ? MF_CHECKED : 0), ID_LAYOUT_BASE + i, label.c_str());
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_NEW_LAYOUT, L"Nouvelle disposition…");
+    AppendMenuW(m, MF_STRING, ID_RENAME_LAYOUT, L"Renommer…");
+    AppendMenuW(m, MF_STRING | (ls.size() <= 1 ? MF_GRAYED : 0), ID_DELETE_LAYOUT, L"Supprimer cette disposition");
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+    DestroyMenu(m);
+    if (cmd >= ID_LAYOUT_BASE && cmd < ID_LAYOUT_BASE + int(ls.size())) SelectLayout(cmd - ID_LAYOUT_BASE);
+    else if (cmd == ID_NEW_LAYOUT) NewLayout();
+    else if (cmd == ID_RENAME_LAYOUT) RenameLayout();
+    else if (cmd == ID_DELETE_LAYOUT) DeleteLayout();
+}
+
+void App::NewLayout() {
+    std::wstring name = L"Disposition " + std::to_wstring(settings_.layouts.layouts.size() + 1);
+    if (!PromptText(hwnd_, L"Nouvelle disposition", L"Nom de la nouvelle disposition (copie de l'actuelle) :", name)) return;
+    CameraLayout copy = Layout();
+    copy.name = name;
+    settings_.layouts.layouts.push_back(copy);
+    SelectLayout(int(settings_.layouts.layouts.size()) - 1);
+}
+
+void App::RenameLayout() {
+    std::wstring name = Layout().name;
+    if (!PromptText(hwnd_, L"Renommer la disposition", L"Nom de la disposition :", name)) return;
+    Layout().name = name;
+    SaveSettings(settings_);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void App::ToggleFocus(int index) {
-    if (!client_ || index < 0 || index >= int(tiles_.size())) return;
-    if (focused_ < 0) {
-        focused_ = index;
-        // Like the Android app: the hidden cameras stop streaming (no bandwidth used).
-        for (int i = 0; i < int(tiles_.size()); i++)
-            if (i != index) client_->StopChannel(tiles_[i].channel);
-    } else {
-        focused_ = -1;
-        for (const Tile& t : tiles_) {
-            if (t.channel == tiles_[index].channel) continue;
-            channels_[t.channel]->Reset();
-            client_->StartChannel(t.channel);  // restarts with a key frame right away
+void App::DeleteLayout() {
+    if (settings_.layouts.layouts.size() <= 1) return;
+    std::wstring q = L"Supprimer la disposition « " + Layout().name + L" » ?";
+    if (MessageBoxW(hwnd_, q.c_str(), APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    settings_.layouts.Erase(settings_.layouts.current);
+    SelectLayout(settings_.layouts.current);
+}
+
+void App::OnToolbar(ToolId id) {
+    CameraLayout& l = Layout();
+    switch (id) {
+    case TB_LAYOUT: {
+        float h;
+        for (const auto& t : Toolbar(h))
+            if (t.id == TB_LAYOUT) {
+                POINT p = {LONG(t.rect.left), LONG(t.rect.bottom)};
+                ClientToScreen(hwnd_, &p);
+                LayoutMenu(p);
+            }
+        return;
+    }
+    case TB_COLS_MINUS: l.Resize(l.cols - 1, l.rows); break;
+    case TB_COLS_PLUS: l.Resize(l.cols + 1, l.rows); break;
+    case TB_ROWS_MINUS: l.Resize(l.cols, l.rows - 1); break;
+    case TB_ROWS_PLUS: l.Resize(l.cols, l.rows + 1); break;
+    case TB_ORIENT:
+        l.orientation = l.orientation == Orientation::Landscape ? Orientation::Portrait
+                      : l.orientation == Orientation::Portrait ? Orientation::None : Orientation::Landscape;
+        settings_.layouts.Select(settings_.layouts.current);  // remember it for its new orientation
+        break;
+    case TB_RESET: {
+        RECT rc = Client();
+        Orientation shape = rc.right >= rc.bottom ? Orientation::Landscape : Orientation::Portrait;
+        CameraLayout fresh = CameraLayout::Auto(l.name, shape, EnabledChannels(settings_.dvr));
+        fresh.orientation = l.orientation;
+        l = fresh;
+        break;
+    }
+    case TB_DONE: SetEditing(false); return;
+    default: return;
+    }
+    ApplyLayout();
+}
+
+void App::AddCameraMenu(int col, int row) {
+    HMENU m = CreatePopupMenu();
+    int n = 0;
+    for (int ch : EnabledChannels(settings_.dvr)) {
+        if (Layout().Find(ch)) continue;
+        AppendMenuW(m, MF_STRING, ID_ADD_CAMERA + ch, (L"Caméra " + std::to_wstring(ch + 1)).c_str());
+        n++;
+    }
+    if (n == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Toutes les caméras sont déjà placées");
+    POINT p;
+    GetCursorPos(&p);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd_, nullptr);
+    DestroyMenu(m);
+    if (cmd >= ID_ADD_CAMERA && cmd < ID_ADD_CAMERA + 16) {
+        Layout().cells.push_back({cmd - ID_ADD_CAMERA, col, row, 1, 1});
+        ApplyLayout();
+    }
+}
+
+void App::OnEditMouseDown(POINT pt) {
+    swallowUp_ = true;
+    float th;
+    for (const auto& t : Toolbar(th))
+        if (t.id != TB_NONE && In(t.rect, pt)) { OnToolbar(t.id); return; }
+    if (pt.y < th) return;
+    int ch = ChannelAt(pt);
+    if (ch >= 0) {
+        const CameraCell* c = Layout().Find(ch);
+        D2D1_RECT_F r = CellRect(c->col, c->row, c->w, c->h);
+        if (In(RemoveButton(r), pt)) {
+            Layout().Remove(ch);
+            ApplyLayout();
+            return;
+        }
+        swallowUp_ = false;
+        drag_ = In(ResizeHandle(r), pt) ? Drag::Resize : Drag::Move;
+        dragChannel_ = ch;
+        dragStart_ = dragNow_ = pt;
+        SetCapture(hwnd_);
+        return;
+    }
+    int col, row;
+    if (CellAt(pt, col, row)) AddCameraMenu(col, row);
+}
+
+void App::OnEditMouseUp(POINT pt) {
+    Drag drag = drag_;
+    drag_ = Drag::None;
+    if (GetCapture() == hwnd_) ReleaseCapture();
+    CameraLayout& l = Layout();
+    CameraCell* src = l.Find(dragChannel_);
+    int col, row;
+    if (drag == Drag::None || !src || !CellAt(pt, col, row)) { InvalidateRect(hwnd_, nullptr, FALSE); return; }
+    if (drag == Drag::Resize) {
+        CameraCell n = *src;
+        n.w = std::max(1, col - src->col + 1);
+        n.h = std::max(1, row - src->row + 1);
+        l.Place(n);  // cameras under the enlarged one move to free cells
+    } else if (std::abs(pt.x - dragStart_.x) + std::abs(pt.y - dragStart_.y) > Dp(6)) {
+        int target = l.IndexAt(col, row);
+        if (target >= 0 && l.cells[size_t(target)].channel != src->channel) {
+            // Dropped on another camera: the two cameras swap places (each cell keeps its size).
+            std::swap(src->channel, l.cells[size_t(target)].channel);
+        } else if (target < 0) {
+            // Dropped on an empty cell: move there, keeping the size if it fits.
+            CameraCell n = *src;
+            n.col = col;
+            n.row = row;
+            if (!l.Fits(n, src->channel)) { n.w = 1; n.h = 1; }
+            if (l.Fits(n, src->channel)) l.Place(n);
         }
     }
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    ApplyLayout();
 }
 
-// ---------------------------------------------------------------- layout
+// ---------------------------------------------------------------- geometry
 
-std::vector<RECT> App::TileRects() const {
-    RECT rc;
-    GetClientRect(hwnd_, &rc);
-    std::vector<RECT> out(tiles_.size(), RECT{0, 0, 0, 0});
-    if (tiles_.empty()) return out;
-    if (focused_ >= 0) {
-        out[focused_] = rc;
-        return out;
+D2D1_RECT_F App::GridArea() {
+    D2D1_RECT_F a = ToF(Client());
+    if (editing_) {
+        float h;
+        Toolbar(h);
+        a.top += h;
+        a.bottom -= Dp(28);  // hint line
     }
-    int n = int(tiles_.size());
-    bool landscape = (rc.right - rc.left) >= (rc.bottom - rc.top);
-    int cols = n <= 1 ? 1 : landscape ? (n > 4 ? 4 : 2) : (n <= 8 ? 2 : 3);
-    if (landscape && n > 8) cols = 4;
-    int rows = (n + cols - 1) / cols;
-    int w = rc.right - rc.left, h = rc.bottom - rc.top;
-    for (int i = 0; i < n; i++) {
-        int c = i % cols, r = i / cols;
-        out[i] = RECT{w * c / cols + 1, h * r / rows + 1, w * (c + 1) / cols - 1, h * (r + 1) / rows - 1};
+    return a;
+}
+
+D2D1_RECT_F App::CellRect(int col, int row, int w, int h) {
+    D2D1_RECT_F a = GridArea();
+    const CameraLayout& l = Layout();
+    float cw = (a.right - a.left) / float(l.cols), ch = (a.bottom - a.top) / float(l.rows);
+    return {std::floor(a.left + cw * col) + 1, std::floor(a.top + ch * row) + 1,
+            std::floor(a.left + cw * (col + w)) - 1, std::floor(a.top + ch * (row + h)) - 1};
+}
+
+bool App::CellAt(POINT pt, int& col, int& row) {
+    D2D1_RECT_F a = GridArea();
+    if (!In(a, pt)) return false;
+    const CameraLayout& l = Layout();
+    col = std::clamp(int((pt.x - a.left) * l.cols / (a.right - a.left)), 0, l.cols - 1);
+    row = std::clamp(int((pt.y - a.top) * l.rows / (a.bottom - a.top)), 0, l.rows - 1);
+    return true;
+}
+
+int App::ChannelAt(POINT pt) {
+    if (focused_ >= 0) return focused_;
+    int col, row;
+    if (!CellAt(pt, col, row)) return -1;
+    int i = Layout().IndexAt(col, row);
+    return i < 0 ? -1 : Layout().cells[size_t(i)].channel;
+}
+
+D2D1_RECT_F App::GearRect() const {
+    RECT rc = Client();
+    float s = Dp(40), m = Dp(8);
+    return {rc.right - s - m, rc.bottom - s - m, rc.right - m, rc.bottom - m};
+}
+
+D2D1_RECT_F App::RemoveButton(const D2D1_RECT_F& r) const {
+    float s = Dp(28), m = Dp(4);
+    return {r.right - s - m, r.top + m, r.right - m, r.top + m + s};
+}
+
+D2D1_RECT_F App::ResizeHandle(const D2D1_RECT_F& r) const {
+    float s = Dp(26);
+    return {r.right - s, r.bottom - s, r.right, r.bottom};
+}
+
+// Lays out the edit toolbar (wrapping on narrow windows); `height` receives its total height.
+std::vector<ToolItem> App::Toolbar(float& height) {
+    EnsureFormats();
+    const CameraLayout& l = Layout();
+    const wchar_t* orient = l.orientation == Orientation::Landscape ? L"Écran horizontal"
+                          : l.orientation == Orientation::Portrait ? L"Écran vertical" : L"Aucune orientation";
+    std::vector<ToolItem> items = {
+        {TB_LAYOUT, L"Disposition : " + l.name + L"  ▾", {}},
+        {TB_COLS_MINUS, L"−", {}}, {TB_NONE, std::to_wstring(l.cols) + (l.cols > 1 ? L" colonnes" : L" colonne"), {}},
+        {TB_COLS_PLUS, L"+", {}},
+        {TB_ROWS_MINUS, L"−", {}}, {TB_NONE, std::to_wstring(l.rows) + (l.rows > 1 ? L" rangées" : L" rangée"), {}},
+        {TB_ROWS_PLUS, L"+", {}},
+        {TB_ORIENT, std::wstring(L"Auto : ") + orient, {}},
+        {TB_RESET, L"Réinitialiser", {}},
+        {TB_DONE, L"Terminé", {}},
+    };
+    RECT rc = Client();
+    float pad = Dp(6), bh = Dp(32), x = pad, y = pad;
+    for (auto& it : items) {
+        ComPtr<IDWriteTextLayout> tl;
+        DWRITE_TEXT_METRICS m = {};
+        if (SUCCEEDED(dwrite_->CreateTextLayout(it.text.c_str(), UINT32(it.text.size()), toolFmt_.Get(), 2000, 100, &tl)))
+            tl->GetMetrics(&m);
+        float w = std::max(Dp(32), m.widthIncludingTrailingWhitespace + (it.id == TB_NONE ? Dp(8) : Dp(24)));
+        if (x + w > rc.right - pad && x > pad) { x = pad; y += bh + pad; }
+        it.rect = {x, y, x + w, y + bh};
+        x += w + (it.id == TB_LAYOUT || it.id == TB_COLS_PLUS || it.id == TB_ROWS_PLUS ? Dp(14) : Dp(4));
     }
-    return out;
-}
-
-RECT App::GearRect() const {
-    RECT rc;
-    GetClientRect(hwnd_, &rc);
-    int s = int(Dp(40));
-    int m = int(Dp(8));
-    return RECT{rc.right - s - m, rc.bottom - s - m, rc.right - m, rc.bottom - m};
-}
-
-int App::TileAt(POINT pt) const {
-    auto rects = TileRects();
-    for (int i = 0; i < int(rects.size()); i++)
-        if (PtInRect(&rects[i], pt)) return i;
-    return -1;
+    height = y + bh + pad;
+    return items;
 }
 
 // ---------------------------------------------------------------- rendering
 
 bool App::CreateDeviceResources() {
     if (rt_) return true;
-    RECT rc;
-    GetClientRect(hwnd_, &rc);
+    RECT rc = Client();
     D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
     props.dpiX = props.dpiY = 96.f;  // we draw in physical pixels
     // PRESENT_OPTIONS_IMMEDIATELY: do not wait for vsync, a frame is shown as soon as it is decoded.
@@ -216,21 +513,52 @@ bool App::CreateDeviceResources() {
     rt_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.8f), &shadow_);
     rt_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.67f), &panel_);
     rt_->CreateSolidColorBrush(D2D1::ColorF(1.f, 0.45f, 0.45f), &red_);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0.36f, 0.66f, 1.f), &accent_);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.22f), &ghost_);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0.3f, 0.85f, 0.4f, 0.35f), &okFill_);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(1.f, 0.3f, 0.3f, 0.35f), &badFill_);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0.22f, 0.24f, 0.29f), &button_);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.45f), &dim_);
     return true;
 }
 
 void App::DiscardDeviceResources() {
     for (Tile& t : tiles_) t.bitmap.Reset();
     white_.Reset(); green_.Reset(); shadow_.Reset(); panel_.Reset(); red_.Reset();
+    accent_.Reset(); ghost_.Reset(); okFill_.Reset(); badFill_.Reset(); button_.Reset(); dim_.Reset();
     rt_.Reset();
+}
+
+void App::EnsureFormats() {
+    if (fmtDpi_ == dpi_) return;
+    auto make = [&](const wchar_t* font, float size, ComPtr<IDWriteTextFormat>& f, DWRITE_TEXT_ALIGNMENT a,
+                    DWRITE_PARAGRAPH_ALIGNMENT p, DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL) {
+        f.Reset();
+        dwrite_->CreateTextFormat(font, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, Dp(size),
+                                  L"fr-ca", &f);
+        f->SetTextAlignment(a);
+        f->SetParagraphAlignment(p);
+        f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    };
+    make(L"Segoe UI", 14, labelFmt_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    make(L"Segoe UI", 13, fpsFmt_, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    make(L"Segoe UI", 16, statusFmt_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    statusFmt_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    make(L"Segoe MDL2 Assets", 20, gearFmt_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    make(L"Segoe UI", 14, toolFmt_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    make(L"Segoe UI", 12.5f, hintFmt_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    make(L"Segoe UI", 30, bigFmt_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+         DWRITE_FONT_WEIGHT_SEMI_LIGHT);
+    fmtDpi_ = dpi_;
 }
 
 void App::UpdateBitmaps() {
     if (!CreateDeviceResources()) return;
-    for (Tile& t : tiles_) {
-        VideoChannel* ch = channels_[t.channel].get();
+    for (int ch = 0; ch < 16; ch++) {
+        Tile& t = tiles_[ch];
+        VideoChannel* vc = channels_[ch].get();
         int w = 0, h = 0;
-        if (!ch || !ch->TakePicture(t.scratch, w, h) || w <= 0 || h <= 0) continue;
+        if (!vc || !vc->TakePicture(t.scratch, w, h) || w <= 0 || h <= 0) continue;
         if (!t.bitmap || w != t.picW || h != t.picH) {
             t.bitmap.Reset();
             D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
@@ -250,66 +578,155 @@ void DrawShadowText(ID2D1RenderTarget* rt, const std::wstring& s, IDWriteTextFor
     rt->DrawText(s.c_str(), UINT32(s.size()), fmt, r, fg);
 }
 
-void App::Render() {
-    if (!CreateDeviceResources()) return;
-    if (fmtDpi_ != dpi_) {
-        labelFmt_.Reset(); fpsFmt_.Reset(); statusFmt_.Reset(); gearFmt_.Reset();
-        dwrite_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                                  DWRITE_FONT_STRETCH_NORMAL, Dp(14), L"fr-ca", &labelFmt_);
-        dwrite_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                                  DWRITE_FONT_STRETCH_NORMAL, Dp(13), L"fr-ca", &fpsFmt_);
-        fpsFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-        dwrite_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                                  DWRITE_FONT_STRETCH_NORMAL, Dp(16), L"fr-ca", &statusFmt_);
-        statusFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        statusFmt_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        dwrite_->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                                  DWRITE_FONT_STRETCH_NORMAL, Dp(20), L"fr-ca", &gearFmt_);
-        gearFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        gearFmt_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        fmtDpi_ = dpi_;
-    }
+void App::DrawTile(int channel, const D2D1_RECT_F& r) {
+    const Tile& t = tiles_[channel];
+    float tw = r.right - r.left, th = r.bottom - r.top;
+    if (tw < 4 || th < 4) return;
+    // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
+    float vw = tw, vh = tw * 3.f / 4.f;
+    if (vh > th) { vh = th; vw = th * 4.f / 3.f; }
+    D2D1_RECT_F video = {r.left + (tw - vw) / 2, r.top + (th - vh) / 2, r.left + (tw + vw) / 2, r.top + (th + vh) / 2};
+    if (t.bitmap) rt_->DrawBitmap(t.bitmap.Get(), video, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 
-    rt_->BeginDraw();
-    rt_->Clear(D2D1::ColorF(D2D1::ColorF::Black));
-    auto rects = TileRects();
-    for (int i = 0; i < int(tiles_.size()); i++) {
-        if (focused_ >= 0 && i != focused_) continue;
-        const Tile& t = tiles_[i];
-        const RECT& r = rects[i];
-        float tw = float(r.right - r.left), th = float(r.bottom - r.top);
-        // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
-        float vw = tw, vh = tw * 3.f / 4.f;
-        if (vh > th) { vh = th; vw = th * 4.f / 3.f; }
-        D2D1_RECT_F video = {r.left + (tw - vw) / 2, r.top + (th - vh) / 2, r.left + (tw + vw) / 2, r.top + (th + vh) / 2};
-        if (t.bitmap) rt_->DrawBitmap(t.bitmap.Get(), video, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-
-        float pad = Dp(6);
-        D2D1_RECT_F labelRect = {r.left + pad, r.top + pad / 2, r.right - pad, r.top + Dp(26)};
-        DrawShadowText(rt_.Get(), L"Caméra " + std::to_wstring(t.channel + 1), labelFmt_.Get(), labelRect,
-                       white_.Get(), shadow_.Get(), Dp(1));
+    rt_->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
+    float pad = Dp(6);
+    D2D1_RECT_F labelRect = {r.left + pad, r.top + pad / 2, r.right - pad, r.top + Dp(26)};
+    DrawShadowText(rt_.Get(), L"Caméra " + std::to_wstring(channel + 1), labelFmt_.Get(), labelRect,
+                   white_.Get(), shadow_.Get(), Dp(1));
+    if (!editing_) {
         std::wstring fps;
-        VideoChannel* ch = channels_[t.channel].get();
+        VideoChannel* vc = channels_[channel].get();
         ID2D1Brush* fpsBrush = green_.Get();
-        if (ch && ch->decoderFailed) { fps = L"Erreur décodeur"; fpsBrush = red_.Get(); }
+        if (vc && vc->decoderFailed) { fps = L"Erreur décodeur"; fpsBrush = red_.Get(); }
         else if (t.rxFps - t.fps > 2) fps = std::to_wstring(t.fps) + L" i/s (reçu " + std::to_wstring(t.rxFps) + L")";
         else if (client_) fps = std::to_wstring(t.fps) + L" i/s";
         DrawShadowText(rt_.Get(), fps, fpsFmt_.Get(), labelRect, fpsBrush, shadow_.Get(), Dp(1));
     }
+    rt_->PopAxisAlignedClip();
+}
 
-    if (!status_.empty()) {
-        RECT rc;
-        GetClientRect(hwnd_, &rc);
+void App::DrawEditOverlay() {
+    CameraLayout& l = Layout();
+    // Empty cells: dashed outline with a "+".
+    for (int r = 0; r < l.rows; r++)
+        for (int c = 0; c < l.cols; c++) {
+            if (l.IndexAt(c, r) >= 0) continue;
+            D2D1_RECT_F cr = CellRect(c, r, 1, 1);
+            D2D1_RECT_F in = {cr.left + Dp(3), cr.top + Dp(3), cr.right - Dp(3), cr.bottom - Dp(3)};
+            rt_->DrawRectangle(in, dim_.Get(), Dp(1.5f), dash_.Get());
+            rt_->DrawText(L"+", 1, bigFmt_.Get(), in, dim_.Get());
+        }
+    // Cameras: outline, remove button, resize handle.
+    for (const auto& c : l.cells) {
+        D2D1_RECT_F r = CellRect(c.col, c.row, c.w, c.h);
+        bool dragged = drag_ != Drag::None && c.channel == dragChannel_;
+        rt_->DrawRectangle({r.left + 1, r.top + 1, r.right - 1, r.bottom - 1}, dragged ? white_.Get() : accent_.Get(), Dp(2));
+        D2D1_RECT_F x = RemoveButton(r);
+        rt_->FillEllipse(D2D1::Ellipse({(x.left + x.right) / 2, (x.top + x.bottom) / 2}, (x.right - x.left) / 2,
+                                       (x.bottom - x.top) / 2), shadow_.Get());
+        rt_->DrawText(L"\xE711", 1, gearFmt_.Get(), x, white_.Get());  // Cancel glyph
+        D2D1_RECT_F h = ResizeHandle(r);
+        ComPtr<ID2D1PathGeometry> tri;
+        if (SUCCEEDED(d2d_->CreatePathGeometry(&tri))) {
+            ComPtr<ID2D1GeometrySink> sink;
+            tri->Open(&sink);
+            sink->BeginFigure({h.right - 2, h.top + 2}, D2D1_FIGURE_BEGIN_FILLED);
+            D2D1_POINT_2F pts[] = {{h.right - 2, h.bottom - 2}, {h.left + 2, h.bottom - 2}};
+            sink->AddLines(pts, 2);
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            rt_->FillGeometry(tri.Get(), accent_.Get());
+        }
+    }
+    // Drag feedback.
+    const CameraCell* src = l.Find(dragChannel_);
+    int col, row;
+    if (drag_ != Drag::None && src && CellAt(dragNow_, col, row)) {
+        if (drag_ == Drag::Resize) {
+            CameraCell n = *src;
+            n.w = std::max(1, col - src->col + 1);
+            n.h = std::max(1, row - src->row + 1);
+            CameraLayout probe = l;
+            rt_->FillRectangle(CellRect(n.col, n.row, n.w, n.h), probe.Place(n) ? okFill_.Get() : badFill_.Get());
+        } else if (std::abs(dragNow_.x - dragStart_.x) + std::abs(dragNow_.y - dragStart_.y) > Dp(6)) {
+            int target = l.IndexAt(col, row);
+            D2D1_RECT_F tr;
+            bool ok = true;
+            if (target >= 0) {
+                const auto& t = l.cells[size_t(target)];
+                tr = CellRect(t.col, t.row, t.w, t.h);
+            } else {
+                CameraCell n = *src;
+                n.col = col; n.row = row;
+                if (!l.Fits(n, src->channel)) { n.w = 1; n.h = 1; }
+                ok = l.Fits(n, src->channel);
+                tr = CellRect(n.col, n.row, n.w, n.h);
+            }
+            rt_->FillRectangle(tr, ok ? okFill_.Get() : badFill_.Get());
+            // Ghost of the dragged camera under the cursor.
+            D2D1_RECT_F sr = CellRect(src->col, src->row, src->w, src->h);
+            float gw = std::min(sr.right - sr.left, Dp(220)), gh = gw * 3 / 4;
+            D2D1_RECT_F g = {dragNow_.x - gw / 2, dragNow_.y - gh / 2, dragNow_.x + gw / 2, dragNow_.y + gh / 2};
+            if (tiles_[src->channel].bitmap) rt_->DrawBitmap(tiles_[src->channel].bitmap.Get(), g, 0.6f);
+            rt_->FillRectangle(g, ghost_.Get());
+            rt_->DrawText((L"Caméra " + std::to_wstring(src->channel + 1)).c_str(),
+                          UINT32(7 + std::to_wstring(src->channel + 1).size()), toolFmt_.Get(), g, white_.Get());
+        }
+    }
+    // Toolbar.
+    RECT rc = Client();
+    float th;
+    auto items = Toolbar(th);
+    rt_->FillRectangle({0, 0, float(rc.right), th}, panel_.Get());
+    for (const auto& it : items) {
+        if (it.id != TB_NONE)
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(it.rect, Dp(5), Dp(5)), it.id == TB_DONE ? accent_.Get() : button_.Get());
+        rt_->DrawText(it.text.c_str(), UINT32(it.text.size()), toolFmt_.Get(), it.rect, white_.Get());
+    }
+    // Hint line.
+    std::wstring hint = L"Glisse une caméra sur une autre pour les échanger  ·  coin ◢ pour l'agrandir  ·  × pour la retirer"
+                        L"  ·  clic sur une case vide pour en ajouter une";
+    D2D1_RECT_F hr = {0, float(rc.bottom) - Dp(28), float(rc.right), float(rc.bottom)};
+    rt_->FillRectangle(hr, panel_.Get());
+    rt_->DrawText(hint.c_str(), UINT32(hint.size()), hintFmt_.Get(), hr, dim_.Get());
+}
+
+void App::Render() {
+    if (!CreateDeviceResources()) return;
+    EnsureFormats();
+    if (!dash_) {
+        float dashes[] = {4, 3};
+        d2d_->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                                                            D2D1_LINE_JOIN_MITER, 10.f, D2D1_DASH_STYLE_CUSTOM, 0.f),
+                                dashes, 2, &dash_);
+    }
+    rt_->BeginDraw();
+    rt_->Clear(D2D1::ColorF(D2D1::ColorF::Black));
+    RECT rc = Client();
+    if (focused_ >= 0) {
+        DrawTile(focused_, ToF(rc));
+    } else {
+        for (const auto& c : Layout().cells) DrawTile(c.channel, CellRect(c.col, c.row, c.w, c.h));
+    }
+    if (editing_) DrawEditOverlay();
+
+    std::wstring status = status_;
+    if (status.empty() && !editing_ && focused_ < 0 && Layout().cells.empty())
+        status = EnabledChannels(settings_.dvr).empty()
+                     ? L"Aucune caméra active : ouvre les réglages (clic droit)"
+                     : L"La disposition « " + Layout().name + L" » est vide : clic droit → Modifier la disposition";
+    if (!status.empty()) {
         float w = std::min(float(rc.right) - Dp(40), Dp(720)), h = Dp(64);
         D2D1_RECT_F box = {(rc.right - w) / 2, (rc.bottom - h) / 2, (rc.right + w) / 2, (rc.bottom + h) / 2};
         rt_->FillRoundedRectangle(D2D1::RoundedRect(box, Dp(8), Dp(8)), shadow_.Get());
-        rt_->DrawText(status_.c_str(), UINT32(status_.size()), statusFmt_.Get(), box, white_.Get());
+        rt_->DrawText(status.c_str(), UINT32(status.size()), statusFmt_.Get(), box, white_.Get());
     }
 
-    RECT g = GearRect();
-    D2D1_RECT_F gr = {float(g.left), float(g.top), float(g.right), float(g.bottom)};
-    rt_->FillRoundedRectangle(D2D1::RoundedRect(gr, Dp(6), Dp(6)), panel_.Get());
-    rt_->DrawText(L"\xE713", 1, gearFmt_.Get(), gr, white_.Get());  // Settings glyph
+    if (!editing_) {
+        D2D1_RECT_F gr = GearRect();
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(gr, Dp(6), Dp(6)), panel_.Get());
+        rt_->DrawText(L"\xE713", 1, gearFmt_.Get(), gr, white_.Get());  // Settings glyph
+    }
 
     if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) DiscardDeviceResources();
 }
@@ -338,6 +755,18 @@ void App::ToggleFullscreen() {
 
 void App::ShowMenu(POINT pt) {
     HMENU m = CreatePopupMenu();
+    HMENU layouts = CreatePopupMenu();
+    auto& ls = settings_.layouts.layouts;
+    for (size_t i = 0; i < ls.size(); i++) {
+        std::wstring label = ls[i].name;
+        if (i < 9) label += L"\tCtrl+" + std::to_wstring(i + 1);
+        AppendMenuW(layouts, MF_STRING | (int(i) == settings_.layouts.current ? MF_CHECKED : 0), ID_LAYOUT_BASE + i, label.c_str());
+    }
+    AppendMenuW(layouts, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(layouts, MF_STRING, ID_NEW_LAYOUT, L"Nouvelle disposition…");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)layouts, L"Disposition");
+    AppendMenuW(m, MF_STRING | (editing_ ? MF_CHECKED : 0), ID_EDIT_LAYOUT, L"Modifier la disposition\tCtrl+E");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Réglages…");
     AppendMenuW(m, MF_STRING | (fullscreen_ ? MF_CHECKED : 0), ID_FULLSCREEN, L"Plein écran\tF11");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -346,8 +775,11 @@ void App::ShowMenu(POINT pt) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_QUIT, L"Quitter");
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
-    DestroyMenu(m);
+    DestroyMenu(m);  // also destroys the submenu
+    if (cmd >= ID_LAYOUT_BASE && cmd < ID_LAYOUT_BASE + int(ls.size())) { SelectLayout(cmd - ID_LAYOUT_BASE); return; }
     switch (cmd) {
+    case ID_NEW_LAYOUT: NewLayout(); break;
+    case ID_EDIT_LAYOUT: SetEditing(!editing_); break;
     case ID_SETTINGS: OpenSettings(); break;
     case ID_FULLSCREEN: ToggleFullscreen(); break;
     case ID_CHECK_UPDATES: StartUpdateCheck(true); break;
@@ -356,7 +788,8 @@ void App::ShowMenu(POINT pt) {
                     APP_NAME L" " APP_VERSION L"\n\nVisionneuse en direct pour DVR Swann SWDVR-81250H.\n"
                     L"Application portable : les réglages sont dans " APP_NAME L".ini à côté du programme.\n\n"
                     L"https://github.com/AliasGprime/HibouDeNuitDVR\n\n"
-                    L"Raccourcis : clic = agrandir une caméra, Échap = revenir, F11 = plein écran, clic droit = menu.",
+                    L"Raccourcis : clic = agrandir une caméra, Échap = revenir, F11 = plein écran, clic droit = menu,\n"
+                    L"Ctrl+E = modifier la disposition, Ctrl+1 à 9 = changer de disposition.",
                     L"À propos", MB_ICONINFORMATION);
         break;
     case ID_QUIT: PostMessageW(hwnd_, WM_CLOSE, 0, 0); break;
@@ -460,6 +893,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
     case WM_SIZE:
         if (rt_) rt_->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)));
+        CheckOrientation();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     case WM_DPICHANGED: {
@@ -469,10 +903,11 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER:
-        for (Tile& t : tiles_) {
-            VideoChannel* ch = channels_[t.channel].get();
-            if (!ch) continue;
-            uint64_t d = ch->decodedFrames, r = ch->receivedFrames;
+        for (int ch = 0; ch < 16; ch++) {
+            Tile& t = tiles_[ch];
+            VideoChannel* vc = channels_[ch].get();
+            if (!vc) continue;
+            uint64_t d = vc->decodedFrames, r = vc->receivedFrames;
             t.fps = int(d - t.lastDecoded);
             t.rxFps = int(r - t.lastReceived);
             t.lastDecoded = d;
@@ -489,22 +924,54 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         case DvrClient::State::Disconnected: status_ = L"Connexion perdue : " + m + L" — nouvelle tentative…"; break;
         case DvrClient::State::AuthFailed: status_ = L"Connexion refusée : vérifie l'identifiant et le mot de passe"; break;
         }
-        if (tiles_.empty()) status_ = L"Aucune caméra active : ouvre les réglages (clic droit)";
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
     case WM_APP_UPDATE:
         OnUpdateResult(reinterpret_cast<UpdateInfo*>(lp), wp != 0);
         return 0;
+    case WM_LBUTTONDOWN:
+        if (editing_) OnEditMouseDown({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        return 0;
+    case WM_MOUSEMOVE:
+        if (editing_ && drag_ != Drag::None) {
+            dragNow_ = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return 0;
+    case WM_SETCURSOR:
+        if (editing_ && LOWORD(lp) == HTCLIENT) {
+            POINT p;
+            GetCursorPos(&p);
+            ScreenToClient(hwnd_, &p);
+            int ch = ChannelAt(p);
+            LPCWSTR cur = IDC_ARROW;
+            if (drag_ == Drag::Resize) cur = IDC_SIZENWSE;
+            else if (drag_ == Drag::Move) cur = IDC_SIZEALL;
+            else if (ch >= 0) {
+                const CameraCell* c = Layout().Find(ch);
+                D2D1_RECT_F r = CellRect(c->col, c->row, c->w, c->h);
+                cur = In(ResizeHandle(r), p) ? IDC_SIZENWSE : In(RemoveButton(r), p) ? IDC_HAND : IDC_SIZEALL;
+            }
+            SetCursor(LoadCursorW(nullptr, cur));
+            return TRUE;
+        }
+        break;
     case WM_LBUTTONUP: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        RECT g = GearRect();
-        if (PtInRect(&g, pt)) { OpenSettings(); return 0; }
-        ToggleFocus(focused_ >= 0 ? focused_ : TileAt(pt));
+        if (swallowUp_) { swallowUp_ = false; return 0; }
+        if (editing_) { OnEditMouseUp(pt); return 0; }
+        if (In(GearRect(), pt)) {
+            POINT s = pt;
+            ClientToScreen(hwnd_, &s);
+            ShowMenu(s);
+            return 0;
+        }
+        ToggleFocus(ChannelAt(pt));
         return 0;
     }
     case WM_LBUTTONDBLCLK:
-        ToggleFullscreen();
+        if (!editing_) ToggleFullscreen();
         return 0;
     case WM_CONTEXTMENU: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -512,12 +979,20 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         ShowMenu(pt);
         return 0;
     }
-    case WM_KEYDOWN:
+    case WM_KEYDOWN: {
+        bool ctrl = GetKeyState(VK_CONTROL) < 0;
         if (wp == VK_F11) ToggleFullscreen();
+        else if (ctrl && wp == 'E') SetEditing(!editing_);
+        else if (ctrl && wp >= '1' && wp <= '9') SelectLayout(int(wp - '1'));
         else if (wp == VK_ESCAPE) {
-            if (focused_ >= 0) ToggleFocus(focused_);
+            if (editing_) SetEditing(false);
+            else if (focused_ >= 0) ToggleFocus(focused_);
             else if (fullscreen_) ToggleFullscreen();
         }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (drag_ != Drag::None && HWND(lp) != hwnd_) { drag_ = Drag::None; InvalidateRect(hwnd_, nullptr, FALSE); }
         return 0;
     case WM_CLOSE:
         SaveWindowPlacement();
@@ -569,8 +1044,16 @@ int App::Run(HINSTANCE inst, int show) {
     if (!settings_.configured) {
         status_ = L"Configure l'accès au DVR";
         InvalidateRect(hwnd_, nullptr, FALSE);
-        if (ShowSettingsDialog(hwnd_, settings_)) SaveSettings(settings_);
+        AppSettings edited = settings_;
+        if (ShowSettingsDialog(hwnd_, edited)) {
+            edited.layouts.UpdateChannels(EnabledChannels(settings_.dvr), EnabledChannels(edited.dvr));
+            settings_ = edited;
+            SaveSettings(settings_);
+        }
+        status_.clear();
     }
+    landscape_ = -1;
+    CheckOrientation();
     StartStreaming();
     if (settings_.checkUpdates) StartUpdateCheck(false);
 

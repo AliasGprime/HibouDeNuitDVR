@@ -19,12 +19,15 @@ Au démarrage, chaque application regarde s'il existe une version plus récente 
 On peut désactiver la vérification dans les réglages, ou ignorer une version précise.
 
 ## Fonctionnalités
-- Grille de toutes les caméras (2 colonnes en portrait, 4 en paysage). Toucher ou cliquer une caméra l'affiche seule ; Retour ou Échap revient à la grille. Pendant ce temps, les autres caméras ne sont plus demandées au DVR.
+- Grille de caméras entièrement personnalisable : nombre de colonnes et de rangées, ordre des caméras, caméras agrandies sur plusieurs cases (par exemple la caméra 1 en grand, les autres autour), cases vides.
+- Plusieurs dispositions nommées (« Salon », « Écran vertical », « Entrée seulement »…). Chacune peut être liée à l'orientation de l'écran : l'application passe d'elle-même à la disposition « horizontale » ou « verticale » quand l'écran ou la fenêtre change de forme. Par défaut : 4 colonnes à l'horizontale, 2 à la verticale.
+- Seules les caméras affichées sont demandées au DVR.
+- Toucher ou cliquer une caméra l'affiche seule ; Retour ou Échap revient à la grille. Pendant ce temps, les autres caméras ne sont plus demandées au DVR.
 - Décodage H.264 sans tampon : chaque image est affichée dès qu'elle est décodée. Si le décodeur prend plus d'environ 330 ms de retard, l'application repart à la prochaine image clé plutôt que d'accumuler du délai.
 - Cadence affichée par caméra.
 - Caméras désactivables dans les réglages : une caméra décochée n'est jamais demandée au DVR et n'utilise aucune bande passante.
 - Reconnexion automatique.
-- Windows : F11 ou double-clic pour le plein écran, clic droit pour le menu, position de la fenêtre mémorisée.
+- Windows : F11 ou double-clic pour le plein écran, clic droit pour le menu, Ctrl+E pour modifier la disposition, Ctrl+1 à 9 pour changer de disposition, position de la fenêtre mémorisée.
 - Aucune dépendance externe : le SDK Android d'un côté, les API de Windows de l'autre (Media Foundation, Direct2D, WinHTTP).
 
 ## Protocole
@@ -59,6 +62,17 @@ Le programme est produit dans `windows\HibouDeNuitDVR.exe`. Il est autonome (bib
 
 ## Utilisation
 Au premier lancement, entre l'adresse du DVR, le port (9000), l'identifiant et le mot de passe, ainsi que le nombre de caméras. La roue dentée en bas à droite rouvre les réglages.
+
+**Modifier la disposition** — sur Android : roue dentée → Modifier la disposition ; sur Windows : clic droit → Modifier la disposition (ou Ctrl+E). Une barre apparaît en haut de l'écran :
+
+- glisser une caméra sur une autre pour les échanger, ou sur une case vide pour l'y déplacer ;
+- glisser le coin bleu ◢ d'une caméra pour l'agrandir ; les caméras recouvertes se déplacent dans les cases libres (ajouter une rangée s'il n'y a pas assez de place) ;
+- × retire une caméra de la disposition ; toucher une case vide pour en ajouter une ;
+- − / + pour le nombre de colonnes et de rangées ;
+- « Auto » choisit l'orientation liée à la disposition (horizontale, verticale ou aucune) ;
+- le bouton « Disposition » permet de changer de disposition, d'en créer une nouvelle (copie de l'actuelle), de la renommer ou de la supprimer.
+
+Tout est enregistré dès qu'on touche « Terminé ».
 
 Le protocole du DVR n'est pas chiffré : à n'utiliser que sur un réseau local de confiance, ou à travers un VPN.
 

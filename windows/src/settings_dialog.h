@@ -3,3 +3,6 @@
 
 // Modal settings window (same fields as the Android app). Returns true if the user saved.
 bool ShowSettingsDialog(HWND owner, AppSettings& settings);
+
+// Small modal window asking for one line of text (layout name). Returns true on OK with a non-empty text.
+bool PromptText(HWND owner, const wchar_t* title, const wchar_t* label, std::wstring& text);
