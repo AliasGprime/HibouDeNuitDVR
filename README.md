@@ -22,12 +22,12 @@ On peut désactiver la vérification dans les réglages, ou ignorer une version 
 - Grille de caméras entièrement personnalisable : nombre de colonnes et de rangées, ordre des caméras, caméras agrandies sur plusieurs cases (par exemple la caméra 1 en grand, les autres autour), cases vides.
 - Plusieurs dispositions nommées (« Salon », « Écran vertical », « Entrée seulement »…). Chacune peut être liée à l'orientation de l'écran : l'application passe d'elle-même à la disposition « horizontale » ou « verticale » quand l'écran ou la fenêtre change de forme. Par défaut : 4 colonnes à l'horizontale, 2 à la verticale.
 - Seules les caméras affichées sont demandées au DVR.
-- Toucher ou cliquer une caméra l'affiche seule ; Retour ou Échap revient à la grille. Pendant ce temps, les autres caméras ne sont plus demandées au DVR.
+- Toucher ou cliquer une caméra l'affiche seule ; Retour ou Échap revient à la grille. Un réglage permet d'exiger plutôt un double toucher ou un double-clic (pour ne pas agrandir une caméra par accident). Pendant ce temps, les autres caméras ne sont plus demandées au DVR.
 - Décodage H.264 sans tampon : chaque image est affichée dès qu'elle est décodée. Si le décodeur prend plus d'environ 330 ms de retard, l'application repart à la prochaine image clé plutôt que d'accumuler du délai.
 - Cadence affichée par caméra.
 - Caméras désactivables dans les réglages : une caméra décochée n'est jamais demandée au DVR et n'utilise aucune bande passante.
 - Reconnexion automatique.
-- Windows : F11 ou double-clic pour le plein écran, clic droit pour le menu, Ctrl+E pour modifier la disposition, Ctrl+1 à 9 pour changer de disposition, position de la fenêtre mémorisée.
+- Windows : F11 ou double-clic pour le plein écran (en mode double-clic, double-cliquer sur une case vide), clic droit pour le menu, Ctrl+E pour modifier la disposition, Ctrl+1 à 9 pour changer de disposition, position de la fenêtre mémorisée.
 - Aucune dépendance externe : le SDK Android d'un côté, les API de Windows de l'autre (Media Foundation, Direct2D, WinHTTP).
 
 ## Protocole

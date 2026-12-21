@@ -13,6 +13,7 @@ import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -47,6 +48,9 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     private lateinit var rowsLabel: TextView
     private lateinit var orientButton: Button
     private var editing = false
+    private var focusDoubleTap = false
+    private var lastTapTile: CameraTile? = null
+    private var lastTapTime = 0L
     private var connectionText: String? = null
     private lateinit var status: TextView
     private var client: DvrClient? = null
@@ -70,9 +74,10 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         enabledChannels = (0 until config.channels).filter { it !in config.disabled }
         layouts = loadLayouts()
+        focusDoubleTap = prefs().getBoolean(KEY_FOCUS_DOUBLE_TAP, false)
         grid = LayoutGrid(this, this)
         tiles = Array(enabledChannels.size) { i ->
-            CameraTile(this, enabledChannels[i], this).apply { setOnClickListener { toggleFocus(this) } }
+            CameraTile(this, enabledChannels[i], this).apply { setOnClickListener { onTileTapped(this) } }
         }
         tileByChannel = arrayOfNulls(config.channels)
         tiles.forEach { tileByChannel[it.channel] = it; grid.addView(it) }
@@ -168,6 +173,19 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
     override fun onTileSurfaceGone(tile: CameraTile) {
         client?.stopChannel(tile.channel)
+    }
+
+    /** One tap (or two quick taps, depending on the settings) shows a camera alone / returns to the grid. */
+    private fun onTileTapped(tile: CameraTile) {
+        if (!focusDoubleTap) { toggleFocus(tile); return }
+        val now = android.os.SystemClock.uptimeMillis()
+        if (lastTapTile === tile && now - lastTapTime <= ViewConfiguration.getDoubleTapTimeout()) {
+            lastTapTile = null
+            toggleFocus(tile)
+        } else {
+            lastTapTile = tile
+            lastTapTime = now
+        }
     }
 
     private fun toggleFocus(tile: CameraTile) {
@@ -558,6 +576,12 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             isChecked = prefs().getBoolean(Updater.KEY_CHECK, true)
             setPadding(paddingLeft, 24, paddingRight, 0)
         }
+        val doubleTap = CheckBox(this).apply {
+            setText(R.string.focus_double_tap)
+            isChecked = focusDoubleTap
+            setPadding(paddingLeft, 24, paddingRight, 0)
+        }
+        box.addView(doubleTap)
         box.addView(checkUpdates)
         box.addView(TextView(this).apply {
             text = getString(R.string.version_label, updater.currentVersion)
@@ -582,6 +606,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
                     .putString(KEY_DISABLED, disabled)
                     .putBoolean(KEY_CONFIGURED, true)
                     .putBoolean(Updater.KEY_CHECK, checkUpdates.isChecked)
+                    .putBoolean(KEY_FOCUS_DOUBLE_TAP, doubleTap.isChecked)
                     .apply()
                 recreate()
             }
@@ -616,6 +641,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         private const val KEY_LAYOUT_LAST_LAND = "layout_last_landscape"
         private const val KEY_LAYOUT_LAST_PORT = "layout_last_portrait"
         private const val STATE_EDITING = "editing"
+        private const val KEY_FOCUS_DOUBLE_TAP = "focus_double_tap"
         private const val MENU_EDIT = 1
         private const val MENU_SETTINGS = 2
         private const val MENU_NEW_LAYOUT = 3

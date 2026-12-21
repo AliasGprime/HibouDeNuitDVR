@@ -788,7 +788,8 @@ void App::ShowMenu(POINT pt) {
                     APP_NAME L" " APP_VERSION L"\n\nVisionneuse en direct pour DVR Swann SWDVR-81250H.\n"
                     L"Application portable : les réglages sont dans " APP_NAME L".ini à côté du programme.\n\n"
                     L"https://github.com/AliasGprime/HibouDeNuitDVR\n\n"
-                    L"Raccourcis : clic = agrandir une caméra, Échap = revenir, F11 = plein écran, clic droit = menu,\n"
+                    L"Raccourcis : clic (ou double-clic, selon les réglages) = afficher une caméra seule, Échap = revenir,\n"
+                    L"F11 = plein écran, clic droit = menu, "
                     L"Ctrl+E = modifier la disposition, Ctrl+1 à 9 = changer de disposition.",
                     L"À propos", MB_ICONINFORMATION);
         break;
@@ -967,12 +968,20 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             ShowMenu(s);
             return 0;
         }
-        ToggleFocus(ChannelAt(pt));
+        if (!settings_.focusDoubleClick) ToggleFocus(ChannelAt(pt));
         return 0;
     }
-    case WM_LBUTTONDBLCLK:
-        if (!editing_) ToggleFullscreen();
+    case WM_LBUTTONDBLCLK: {
+        if (editing_) return 0;
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (In(GearRect(), pt)) return 0;
+        // Double-click mode: a double-click on a camera shows it alone (or returns to the grid);
+        // elsewhere (empty cell), it still toggles full screen.
+        int ch = settings_.focusDoubleClick ? ChannelAt(pt) : -1;
+        if (ch >= 0) ToggleFocus(ch);
+        else ToggleFullscreen();
         return 0;
+    }
     case WM_CONTEXTMENU: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (pt.x == -1 && pt.y == -1) { pt = {0, 0}; ClientToScreen(hwnd_, &pt); }

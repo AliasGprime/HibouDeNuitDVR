@@ -6,7 +6,7 @@
 
 namespace {
 
-enum { IDC_HOST = 100, IDC_PORT, IDC_USER, IDC_PASS, IDC_CHANNELS, IDC_UPDATES, IDC_CHECK0 = 200, IDC_LABEL0 = 300 };
+enum { IDC_HOST = 100, IDC_PORT, IDC_USER, IDC_PASS, IDC_CHANNELS, IDC_UPDATES, IDC_DOUBLECLICK, IDC_CHECK0 = 200, IDC_LABEL0 = 300 };
 
 struct DialogState {
     AppSettings* settings = nullptr;
@@ -16,7 +16,7 @@ struct DialogState {
     HFONT font = nullptr;
     int dpi = 96;
     HWND hwnd = nullptr;
-    HWND host = nullptr, port = nullptr, user = nullptr, pass = nullptr, channels = nullptr, updates = nullptr;
+    HWND host = nullptr, port = nullptr, user = nullptr, pass = nullptr, channels = nullptr, updates = nullptr, doubleClick = nullptr;
     HWND checksLabel = nullptr, save = nullptr, cancel = nullptr;
     std::vector<HWND> checks;
     bool enabled[16];
@@ -79,6 +79,8 @@ void Layout(DialogState* st) {
         MoveWindow(st->checks[i], margin + int(i % 4) * colW, y + int(i / 4) * S(st, 24), colW, S(st, 22), TRUE);
     }
     y += int((st->checks.size() + 3) / 4) * S(st, 24) + gap;
+    MoveWindow(st->doubleClick, margin, y, width - 2 * margin, S(st, 22), TRUE);
+    y += S(st, 22) + S(st, 4);
     MoveWindow(st->updates, margin, y, width - 2 * margin, S(st, 22), TRUE);
     y += S(st, 22) + gap * 2;
     int bw = S(st, 100), bh = S(st, 28);
@@ -105,6 +107,7 @@ void Save(DialogState* st) {
     e.dvr.disabled.clear();
     for (int ch = 0; ch < e.dvr.channels; ch++) if (!st->enabled[ch]) e.dvr.disabled.insert(ch);
     e.checkUpdates = SendMessageW(st->updates, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    e.focusDoubleClick = SendMessageW(st->doubleClick, BM_GETCHECK, 0, 0) == BST_CHECKED;
     e.configured = true;
     *st->settings = e;
     st->saved = true;
@@ -174,6 +177,9 @@ bool ShowSettingsDialog(HWND owner, AppSettings& settings) {
     st.pass = Make(&st, L"EDIT", settings.dvr.password.c_str(), WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, IDC_PASS, WS_EX_CLIENTEDGE);
     st.channels = Make(&st, L"EDIT", std::to_wstring(settings.dvr.channels).c_str(), WS_TABSTOP | ES_NUMBER, IDC_CHANNELS, WS_EX_CLIENTEDGE);
     st.checksLabel = Make(&st, L"STATIC", L"Caméras actives (décocher pour ne rien recevoir)", 0, IDC_LABEL0 + 5);
+    st.doubleClick = Make(&st, L"BUTTON", L"Double-clic pour afficher une caméra seule (sinon un seul clic)",
+                          WS_TABSTOP | BS_AUTOCHECKBOX, IDC_DOUBLECLICK);
+    SendMessageW(st.doubleClick, BM_SETCHECK, settings.focusDoubleClick ? BST_CHECKED : BST_UNCHECKED, 0);
     st.updates = Make(&st, L"BUTTON", L"Vérifier les mises à jour au démarrage", WS_TABSTOP | BS_AUTOCHECKBOX, IDC_UPDATES);
     SendMessageW(st.updates, BM_SETCHECK, settings.checkUpdates ? BST_CHECKED : BST_UNCHECKED, 0);
     st.save = Make(&st, L"BUTTON", L"Enregistrer", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK);

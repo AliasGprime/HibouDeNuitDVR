@@ -120,6 +120,7 @@ AppSettings LoadSettings() {
     s.window.right = ReadInt(p, kApp, L"WindowRight", 0);
     s.window.bottom = ReadInt(p, kApp, L"WindowBottom", 0);
     s.maximized = ReadInt(p, kApp, L"Maximized", 0) != 0;
+    s.focusDoubleClick = ReadInt(p, kApp, L"FocusDoubleClick", 0) != 0;
     // Camera layouts.
     std::vector<int> enabled = EnabledChannels(s.dvr);
     int count = ReadInt(p, kLayouts, L"Count", 0);
@@ -166,6 +167,7 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kApp, L"WindowRight", std::to_wstring(s.window.right));
     WriteStr(p, kApp, L"WindowBottom", std::to_wstring(s.window.bottom));
     WriteStr(p, kApp, L"Maximized", s.maximized ? L"1" : L"0");
+    WriteStr(p, kApp, L"FocusDoubleClick", s.focusDoubleClick ? L"1" : L"0");
     WritePrivateProfileStringW(kLayouts, nullptr, nullptr, p.c_str());  // rewrite the whole section
     const auto& ls = s.layouts.layouts;
     WriteStr(p, kLayouts, L"Count", std::to_wstring(ls.size()));
