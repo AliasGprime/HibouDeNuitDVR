@@ -26,3 +26,7 @@ windows/build/
 # Settings and debug log written next to the exe while testing
 *.ini
 *.log
+
+# Linux build outputs
+linux/build/
+linux/HibouDeNuitDVR-linux-x86_64

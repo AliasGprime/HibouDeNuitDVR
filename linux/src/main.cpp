@@ -1,0 +1,1036 @@
+// HibouDeNuitDVR for Linux: live viewer for the Swann SWDVR-81250H DVR (Qt 6).
+// Same behaviour as the Windows app: cameras arranged by a layout (grid, order, large cameras),
+// several named layouts chosen automatically for horizontal/vertical windows, on-screen layout
+// editor, click (or double-click) a camera for full view, only displayed cameras are requested
+// from the DVR, automatic reconnection, update check on GitHub.
+#include "desktop.h"
+#include "dvr_client.h"
+#include "layout.h"
+#include "settings.h"
+#include "settings_dialog.h"
+#include "updater.h"
+#include "util.h"
+#include "video_channel.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QCloseEvent>
+#include <QFontMetricsF>
+#include <QImage>
+#include <QKeyEvent>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QMenu>
+#include <QMessageBox>
+#include <QMouseEvent>
+#include <QNetworkAccessManager>
+#include <QPainter>
+#include <QPainterPath>
+#include <QProcess>
+#include <QPushButton>
+#include <QTimer>
+#include <QWidget>
+
+#include <unistd.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <vector>
+
+namespace {
+
+QLocalServer* g_server = nullptr;  // single-instance server (closed before an update restarts the app)
+
+// Edit-mode toolbar buttons.
+enum ToolId { TB_NONE = 0, TB_LAYOUT, TB_COLS_MINUS, TB_COLS_PLUS, TB_ROWS_MINUS, TB_ROWS_PLUS, TB_ORIENT, TB_RESET, TB_DONE };
+
+struct ToolItem {
+    ToolId id;
+    QString text;
+    QRectF rect;
+};
+
+struct Tile {
+    std::vector<uint8_t> buf;  // BGRA pixels the image points into
+    QImage image;
+    uint64_t lastDecoded = 0, lastReceived = 0;
+    int fps = 0, rxFps = 0;
+};
+
+constexpr float kHintHeight = 28;
+
+QString W(const std::wstring& s) { return QString::fromStdWString(s); }
+std::wstring W(const QString& s) { return s.toStdWString(); }
+QString CameraName(int ch) { return "Caméra " + QString::number(ch + 1); }
+
+const QColor kWhite(255, 255, 255), kGreen(160, 255, 160), kShadow(0, 0, 0, 204), kPanel(0, 0, 0, 171),
+    kRed(255, 115, 115), kAccent(92, 168, 255), kGhost(255, 255, 255, 56), kOkFill(77, 217, 102, 89),
+    kBadFill(255, 77, 77, 89), kButton(56, 61, 74), kDim(255, 255, 255, 115);
+
+class Viewer : public QWidget, public DvrClient::Listener {
+public:
+    Viewer();
+    ~Viewer() override { StopStreaming(); }
+
+    void Start();
+
+    // DvrClient::Listener (network thread)
+    void OnState(DvrClient::State state, const std::string& message) override {
+        QString m = QString::fromStdString(message);
+        QMetaObject::invokeMethod(this, [this, state, m] { OnStateChanged(state, m); }, Qt::QueuedConnection);
+    }
+    void OnFrame(int channel, std::vector<uint8_t>&& data, bool keyFrame) override {
+        if (channel >= 0 && channel < 16 && channels_[channel]) channels_[channel]->Submit(std::move(data), keyFrame);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override;
+    void resizeEvent(QResizeEvent*) override;
+    void mousePressEvent(QMouseEvent* e) override;
+    void mouseMoveEvent(QMouseEvent* e) override;
+    void mouseReleaseEvent(QMouseEvent* e) override;
+    void mouseDoubleClickEvent(QMouseEvent* e) override;
+    void contextMenuEvent(QContextMenuEvent* e) override;
+    void keyPressEvent(QKeyEvent* e) override;
+    void closeEvent(QCloseEvent* e) override;
+
+private:
+    // streaming
+    void StartStreaming();
+    void StopStreaming();
+    void ApplyLayout();
+    void OpenSettings();
+    void ToggleFocus(int channel);
+    void OnStateChanged(DvrClient::State state, const QString& message);
+    void OnPicture(int channel);
+    void UpdateFps();
+
+    // layouts
+    CameraLayout& Layout() { return settings_.layouts.Current(); }
+    void SelectLayout(int index);
+    void CheckOrientation();
+    void SetEditing(bool on);
+    void LayoutMenu(QPoint globalPos);
+    void NewLayout();
+    void RenameLayout();
+    void DeleteLayout();
+    void OnToolbar(ToolId id);
+    void OnEditMouseDown(QPointF pt);
+    void OnEditMouseUp(QPointF pt);
+    void AddCameraMenu(int col, int row, QPoint globalPos);
+    void UpdateEditCursor(QPointF pt);
+
+    // window
+    void ToggleFullscreen();
+    void ShowMenu(QPoint globalPos);
+    void StartUpdateCheck(bool manual);
+    void OnUpdateResult(const UpdateInfo& info, bool manual);
+    void ShowAbout();
+
+    // geometry
+    QRectF GridArea() const;
+    QRectF CellRect(int col, int row, int w, int h) const;
+    bool CellAt(QPointF pt, int& col, int& row) const;
+    int ChannelAt(QPointF pt) const;
+    QRectF GearRect() const;
+    static QRectF RemoveButton(const QRectF& tile);
+    static QRectF ResizeHandle(const QRectF& tile);
+    std::vector<ToolItem> Toolbar(float& height) const;
+    QRectF TileRect(int channel) const;
+
+    // rendering
+    void DrawTile(QPainter& p, int channel, const QRectF& r);
+    void DrawEditOverlay(QPainter& p);
+    void DrawGear(QPainter& p, const QRectF& r);
+
+    AppSettings settings_;
+    std::unique_ptr<DvrClient> client_;
+    std::array<std::unique_ptr<VideoChannel>, 16> channels_;
+    std::array<Tile, 16> tiles_;
+    std::array<std::atomic<bool>, 16> picturePending_{};
+    std::set<int> streaming_;          // channels currently requested from the DVR
+    int focused_ = -1;                 // channel shown alone, -1 = layout
+    int landscape_ = -1;               // last known window orientation (1 = landscape)
+
+    // layout editor
+    bool editing_ = false;
+    enum class Drag { None, Move, Resize } drag_ = Drag::None;
+    int dragChannel_ = -1;
+    QPointF dragStart_, dragNow_;
+    bool swallowUp_ = false;           // mouse-down already handled (button, menu): ignore its release
+
+    QString status_;                   // connection status overlay, empty = hidden
+    bool wasMaximized_ = false;        // window state before full screen
+    bool updateCheckRunning_ = false;
+    QNetworkAccessManager net_;
+    QTimer fpsTimer_;
+
+    QFont labelFont_, fpsFont_, statusFont_, toolFont_, hintFont_, bigFont_;
+};
+
+Viewer::Viewer() {
+    setWindowTitle(APP_NAME);
+    setAttribute(Qt::WA_OpaquePaintEvent);
+    setFocusPolicy(Qt::StrongFocus);
+    setMinimumSize(320, 240);
+    QPalette pal = palette();
+    pal.setColor(QPalette::Window, Qt::black);
+    setPalette(pal);
+
+    QFont base = font();
+    auto make = [&](float px, int weight = QFont::Normal) {
+        QFont f = base;
+        f.setPixelSize(int(std::lround(px)));
+        f.setWeight(QFont::Weight(weight));
+        return f;
+    };
+    labelFont_ = make(14);
+    fpsFont_ = make(13);
+    statusFont_ = make(16);
+    toolFont_ = make(14);
+    hintFont_ = make(12.5f);
+    bigFont_ = make(30, QFont::Light);
+
+    connect(&fpsTimer_, &QTimer::timeout, this, [this] { UpdateFps(); });
+    fpsTimer_.start(1000);
+}
+
+void Viewer::Start() {
+    settings_ = LoadSettings();
+    if (!settings_.geometry.isEmpty()) restoreGeometry(settings_.geometry);
+    else resize(1280, 720);
+    show();
+
+    if (!settings_.configured) {
+        status_ = "Configure l'accès au DVR";
+        update();
+        AppSettings edited = settings_;
+        if (ShowSettingsDialog(this, edited)) {
+            edited.layouts.UpdateChannels(EnabledChannels(settings_.dvr), EnabledChannels(edited.dvr));
+            settings_ = edited;
+            SaveSettings(settings_);
+        }
+        status_.clear();
+    }
+    landscape_ = -1;
+    CheckOrientation();
+    StartStreaming();
+    if (settings_.checkUpdates) StartUpdateCheck(false);
+}
+
+// ---------------------------------------------------------------- streaming
+
+void Viewer::StartStreaming() {
+    focused_ = -1;
+    for (int ch : EnabledChannels(settings_.dvr))
+        channels_[ch] = std::make_unique<VideoChannel>([this, ch] {
+            // Decoder thread: one queued repaint per camera at a time.
+            if (!picturePending_[ch].exchange(true))
+                QMetaObject::invokeMethod(this, [this, ch] { OnPicture(ch); }, Qt::QueuedConnection);
+        });
+    status_.clear();
+    streaming_.clear();
+    client_ = std::make_unique<DvrClient>(settings_.dvr, this);
+    ApplyLayout();
+    client_->Start();
+}
+
+void Viewer::StopStreaming() {
+    if (client_) client_->Stop();
+    client_.reset();
+    for (auto& c : channels_) c.reset();
+    for (auto& t : tiles_) { t.image = QImage(); t.buf.clear(); t.fps = t.rxFps = 0; t.lastDecoded = t.lastReceived = 0; }
+    for (auto& p : picturePending_) p = false;
+    streaming_.clear();
+}
+
+void Viewer::OnPicture(int ch) {
+    picturePending_[ch] = false;
+    VideoChannel* vc = channels_[ch].get();
+    Tile& t = tiles_[ch];
+    int w = 0, h = 0;
+    if (!vc || !vc->TakePicture(t.buf, w, h) || w <= 0 || h <= 0) return;
+    t.image = QImage(t.buf.data(), w, h, w * 4, QImage::Format_RGB32);
+    if (editing_ && drag_ != Drag::None) { update(); return; }
+    QRectF r = TileRect(ch);
+    if (!r.isEmpty()) update(r.toAlignedRect());
+}
+
+void Viewer::UpdateFps() {
+    for (int ch = 0; ch < 16; ch++) {
+        Tile& t = tiles_[ch];
+        VideoChannel* vc = channels_[ch].get();
+        if (!vc) continue;
+        uint64_t d = vc->decodedFrames, r = vc->receivedFrames;
+        t.fps = int(d - t.lastDecoded);
+        t.rxFps = int(r - t.lastReceived);
+        t.lastDecoded = d;
+        t.lastReceived = r;
+    }
+    update();
+}
+
+// Requests from the DVR exactly the cameras that are visible (the layout's, or the focused one).
+void Viewer::ApplyLayout() {
+    std::set<int> want;
+    if (focused_ >= 0) want.insert(focused_);
+    else for (const auto& c : Layout().cells) if (channels_[c.channel]) want.insert(c.channel);
+    if (client_) {
+        for (int ch : streaming_) if (!want.count(ch)) client_->StopChannel(ch);
+        for (int ch : want) {
+            if (streaming_.count(ch)) continue;
+            channels_[ch]->Reset();
+            client_->StartChannel(ch);  // starts with a key frame right away
+        }
+        streaming_ = want;
+    }
+    setMouseTracking(editing_);
+    if (!editing_) unsetCursor();
+    update();
+}
+
+void Viewer::OpenSettings() {
+    AppSettings edited = settings_;
+    if (!ShowSettingsDialog(this, edited)) return;
+    edited.layouts.UpdateChannels(EnabledChannels(settings_.dvr), EnabledChannels(edited.dvr));
+    StopStreaming();
+    edited.geometry = saveGeometry();
+    settings_ = edited;
+    SaveSettings(settings_);
+    StartStreaming();
+}
+
+void Viewer::ToggleFocus(int channel) {
+    if (!client_ || channel < 0) return;
+    focused_ = focused_ < 0 ? channel : -1;
+    ApplyLayout();
+}
+
+void Viewer::OnStateChanged(DvrClient::State state, const QString& m) {
+    switch (state) {
+    case DvrClient::State::Connected: status_.clear(); break;
+    case DvrClient::State::Connecting: status_ = "Connexion au DVR…"; break;
+    case DvrClient::State::Disconnected: status_ = "Connexion perdue : " + m + " — nouvelle tentative…"; break;
+    case DvrClient::State::AuthFailed: status_ = "Connexion refusée : vérifie l'identifiant et le mot de passe"; break;
+    }
+    update();
+}
+
+// ---------------------------------------------------------------- layouts
+
+void Viewer::SelectLayout(int index) {
+    if (index < 0 || index >= int(settings_.layouts.layouts.size())) return;
+    settings_.layouts.Select(index);
+    focused_ = -1;
+    SaveSettings(settings_);
+    ApplyLayout();
+}
+
+// Switches to the layout tied to the window's orientation when it changes (vertical/horizontal screen).
+void Viewer::CheckOrientation() {
+    if (width() <= 0 || height() <= 0) return;
+    int landscape = width() >= height() ? 1 : 0;
+    if (landscape == landscape_) return;
+    landscape_ = landscape;
+    if (editing_ || settings_.layouts.layouts.empty()) return;
+    if (settings_.layouts.SelectForOrientation(landscape != 0)) {
+        focused_ = -1;
+        ApplyLayout();
+    }
+}
+
+void Viewer::SetEditing(bool on) {
+    editing_ = on;
+    drag_ = Drag::None;
+    if (on) focused_ = -1;
+    else SaveSettings(settings_);
+    ApplyLayout();
+}
+
+void Viewer::LayoutMenu(QPoint pos) {
+    QMenu m(this);
+    auto& ls = settings_.layouts.layouts;
+    for (size_t i = 0; i < ls.size(); i++) {
+        QString label = W(ls[i].name);
+        if (ls[i].orientation == Orientation::Landscape) label += "\t(horizontal)";
+        if (ls[i].orientation == Orientation::Portrait) label += "\t(vertical)";
+        QAction* a = m.addAction(label);
+        a->setCheckable(true);
+        a->setChecked(int(i) == settings_.layouts.current);
+        a->setData(int(i));
+    }
+    m.addSeparator();
+    QAction* add = m.addAction("Nouvelle disposition…");
+    QAction* rename = m.addAction("Renommer…");
+    QAction* del = m.addAction("Supprimer cette disposition");
+    del->setEnabled(ls.size() > 1);
+    QAction* chosen = m.exec(pos);
+    if (!chosen) return;
+    if (chosen == add) NewLayout();
+    else if (chosen == rename) RenameLayout();
+    else if (chosen == del) DeleteLayout();
+    else SelectLayout(chosen->data().toInt());
+}
+
+void Viewer::NewLayout() {
+    QString name = "Disposition " + QString::number(settings_.layouts.layouts.size() + 1);
+    if (!PromptText(this, "Nouvelle disposition", "Nom de la nouvelle disposition (copie de l'actuelle) :", name)) return;
+    CameraLayout copy = Layout();
+    copy.name = W(name);
+    settings_.layouts.layouts.push_back(copy);
+    SelectLayout(int(settings_.layouts.layouts.size()) - 1);
+}
+
+void Viewer::RenameLayout() {
+    QString name = W(Layout().name);
+    if (!PromptText(this, "Renommer la disposition", "Nom de la disposition :", name)) return;
+    Layout().name = W(name);
+    SaveSettings(settings_);
+    update();
+}
+
+void Viewer::DeleteLayout() {
+    if (settings_.layouts.layouts.size() <= 1) return;
+    QString q = "Supprimer la disposition « " + W(Layout().name) + " » ?";
+    if (QMessageBox::question(this, APP_NAME, q, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+    settings_.layouts.Erase(settings_.layouts.current);
+    SelectLayout(settings_.layouts.current);
+}
+
+void Viewer::OnToolbar(ToolId id) {
+    CameraLayout& l = Layout();
+    switch (id) {
+    case TB_LAYOUT: {
+        float h;
+        for (const auto& t : Toolbar(h))
+            if (t.id == TB_LAYOUT) LayoutMenu(mapToGlobal(t.rect.bottomLeft().toPoint()));
+        return;
+    }
+    case TB_COLS_MINUS: l.Resize(l.cols - 1, l.rows); break;
+    case TB_COLS_PLUS: l.Resize(l.cols + 1, l.rows); break;
+    case TB_ROWS_MINUS: l.Resize(l.cols, l.rows - 1); break;
+    case TB_ROWS_PLUS: l.Resize(l.cols, l.rows + 1); break;
+    case TB_ORIENT:
+        l.orientation = l.orientation == Orientation::Landscape ? Orientation::Portrait
+                      : l.orientation == Orientation::Portrait ? Orientation::None : Orientation::Landscape;
+        settings_.layouts.Select(settings_.layouts.current);  // remember it for its new orientation
+        break;
+    case TB_RESET: {
+        Orientation shape = width() >= height() ? Orientation::Landscape : Orientation::Portrait;
+        CameraLayout fresh = CameraLayout::Auto(l.name, shape, EnabledChannels(settings_.dvr));
+        fresh.orientation = l.orientation;
+        l = fresh;
+        break;
+    }
+    case TB_DONE: SetEditing(false); return;
+    default: return;
+    }
+    ApplyLayout();
+}
+
+void Viewer::AddCameraMenu(int col, int row, QPoint pos) {
+    QMenu m(this);
+    for (int ch : EnabledChannels(settings_.dvr)) {
+        if (Layout().Find(ch)) continue;
+        m.addAction(CameraName(ch))->setData(ch);
+    }
+    if (m.actions().isEmpty()) m.addAction("Toutes les caméras sont déjà placées")->setEnabled(false);
+    QAction* a = m.exec(pos);
+    if (!a || !a->data().isValid()) return;
+    Layout().cells.push_back({a->data().toInt(), col, row, 1, 1});
+    ApplyLayout();
+}
+
+void Viewer::OnEditMouseDown(QPointF pt) {
+    swallowUp_ = true;
+    float th;
+    for (const auto& t : Toolbar(th))
+        if (t.id != TB_NONE && t.rect.contains(pt)) { OnToolbar(t.id); return; }
+    if (pt.y() < th) return;
+    int ch = ChannelAt(pt);
+    if (ch >= 0) {
+        const CameraCell* c = Layout().Find(ch);
+        QRectF r = CellRect(c->col, c->row, c->w, c->h);
+        if (RemoveButton(r).contains(pt)) {
+            Layout().Remove(ch);
+            ApplyLayout();
+            return;
+        }
+        swallowUp_ = false;
+        drag_ = ResizeHandle(r).contains(pt) ? Drag::Resize : Drag::Move;
+        dragChannel_ = ch;
+        dragStart_ = dragNow_ = pt;
+        UpdateEditCursor(pt);
+        return;
+    }
+    int col, row;
+    if (CellAt(pt, col, row)) AddCameraMenu(col, row, mapToGlobal(pt.toPoint()));
+}
+
+void Viewer::OnEditMouseUp(QPointF pt) {
+    Drag drag = drag_;
+    drag_ = Drag::None;
+    UpdateEditCursor(pt);
+    CameraLayout& l = Layout();
+    CameraCell* src = l.Find(dragChannel_);
+    int col, row;
+    if (drag == Drag::None || !src || !CellAt(pt, col, row)) { update(); return; }
+    if (drag == Drag::Resize) {
+        CameraCell n = *src;
+        n.w = std::max(1, col - src->col + 1);
+        n.h = std::max(1, row - src->row + 1);
+        l.Place(n);  // cameras under the enlarged one move to free cells
+    } else if ((pt - dragStart_).manhattanLength() > 6) {
+        int target = l.IndexAt(col, row);
+        if (target >= 0 && l.cells[size_t(target)].channel != src->channel) {
+            // Dropped on another camera: the two cameras swap places (each cell keeps its size).
+            std::swap(src->channel, l.cells[size_t(target)].channel);
+        } else if (target < 0) {
+            // Dropped on an empty cell: move there, keeping the size if it fits.
+            CameraCell n = *src;
+            n.col = col;
+            n.row = row;
+            if (!l.Fits(n, src->channel)) { n.w = 1; n.h = 1; }
+            if (l.Fits(n, src->channel)) l.Place(n);
+        }
+    }
+    ApplyLayout();
+}
+
+void Viewer::UpdateEditCursor(QPointF p) {
+    if (!editing_) return;
+    Qt::CursorShape cur = Qt::ArrowCursor;
+    if (drag_ == Drag::Resize) cur = Qt::SizeFDiagCursor;
+    else if (drag_ == Drag::Move) cur = Qt::SizeAllCursor;
+    else {
+        int ch = p.y() >= GridArea().top() ? ChannelAt(p) : -1;
+        float th;
+        for (const auto& t : Toolbar(th))
+            if (t.id != TB_NONE && t.rect.contains(p)) cur = Qt::PointingHandCursor;
+        if (ch >= 0) {
+            const CameraCell* c = Layout().Find(ch);
+            QRectF r = CellRect(c->col, c->row, c->w, c->h);
+            cur = ResizeHandle(r).contains(p) ? Qt::SizeFDiagCursor
+                : RemoveButton(r).contains(p) ? Qt::PointingHandCursor : Qt::SizeAllCursor;
+        }
+    }
+    setCursor(cur);
+}
+
+// ---------------------------------------------------------------- geometry
+
+QRectF Viewer::GridArea() const {
+    QRectF a = rect();
+    if (editing_) {
+        float h;
+        Toolbar(h);
+        a.setTop(a.top() + h);
+        a.setBottom(a.bottom() - kHintHeight);
+    }
+    return a;
+}
+
+QRectF Viewer::CellRect(int col, int row, int w, int h) const {
+    QRectF a = GridArea();
+    const CameraLayout& l = settings_.layouts.Current();
+    double cw = a.width() / l.cols, chh = a.height() / l.rows;
+    double left = std::floor(a.left() + cw * col) + 1, top = std::floor(a.top() + chh * row) + 1;
+    double right = std::floor(a.left() + cw * (col + w)) - 1, bottom = std::floor(a.top() + chh * (row + h)) - 1;
+    return QRectF(QPointF(left, top), QPointF(right, bottom));
+}
+
+bool Viewer::CellAt(QPointF pt, int& col, int& row) const {
+    QRectF a = GridArea();
+    if (!a.contains(pt) || a.width() <= 0 || a.height() <= 0) return false;
+    const CameraLayout& l = settings_.layouts.Current();
+    col = std::clamp(int((pt.x() - a.left()) * l.cols / a.width()), 0, l.cols - 1);
+    row = std::clamp(int((pt.y() - a.top()) * l.rows / a.height()), 0, l.rows - 1);
+    return true;
+}
+
+int Viewer::ChannelAt(QPointF pt) const {
+    if (focused_ >= 0) return focused_;
+    int col, row;
+    if (!CellAt(pt, col, row)) return -1;
+    const CameraLayout& l = settings_.layouts.Current();
+    int i = l.IndexAt(col, row);
+    return i < 0 ? -1 : l.cells[size_t(i)].channel;
+}
+
+QRectF Viewer::TileRect(int channel) const {
+    if (focused_ >= 0) return focused_ == channel ? QRectF(rect()) : QRectF();
+    const CameraCell* c = settings_.layouts.Current().Find(channel);
+    return c ? CellRect(c->col, c->row, c->w, c->h) : QRectF();
+}
+
+QRectF Viewer::GearRect() const {
+    float s = 40, m = 8;
+    return QRectF(width() - s - m, height() - s - m, s, s);
+}
+
+QRectF Viewer::RemoveButton(const QRectF& r) {
+    float s = 28, m = 4;
+    return QRectF(r.right() - s - m, r.top() + m, s, s);
+}
+
+QRectF Viewer::ResizeHandle(const QRectF& r) {
+    float s = 26;
+    return QRectF(r.right() - s, r.bottom() - s, s, s);
+}
+
+// Lays out the edit toolbar (wrapping on narrow windows); `height` receives its total height.
+std::vector<ToolItem> Viewer::Toolbar(float& height) const {
+    const CameraLayout& l = settings_.layouts.Current();
+    QString orient = l.orientation == Orientation::Landscape ? "Écran horizontal"
+                   : l.orientation == Orientation::Portrait ? "Écran vertical" : "Aucune orientation";
+    std::vector<ToolItem> items = {
+        {TB_LAYOUT, "Disposition : " + W(l.name) + "  ▾", {}},
+        {TB_COLS_MINUS, "−", {}}, {TB_NONE, QString::number(l.cols) + (l.cols > 1 ? " colonnes" : " colonne"), {}},
+        {TB_COLS_PLUS, "+", {}},
+        {TB_ROWS_MINUS, "−", {}}, {TB_NONE, QString::number(l.rows) + (l.rows > 1 ? " rangées" : " rangée"), {}},
+        {TB_ROWS_PLUS, "+", {}},
+        {TB_ORIENT, "Auto : " + orient, {}},
+        {TB_RESET, "Réinitialiser", {}},
+        {TB_DONE, "Terminé", {}},
+    };
+    QFontMetricsF fm(toolFont_);
+    float pad = 6, bh = 32, x = pad, y = pad;
+    for (auto& it : items) {
+        float w = std::max(32.f, float(fm.horizontalAdvance(it.text)) + (it.id == TB_NONE ? 8.f : 24.f));
+        if (x + w > width() - pad && x > pad) { x = pad; y += bh + pad; }
+        it.rect = QRectF(x, y, w, bh);
+        x += w + (it.id == TB_LAYOUT || it.id == TB_COLS_PLUS || it.id == TB_ROWS_PLUS ? 14 : 4);
+    }
+    height = y + bh + pad;
+    return items;
+}
+
+// ---------------------------------------------------------------- rendering
+
+void DrawShadowText(QPainter& p, const QRectF& r, int flags, const QString& s, const QColor& fg) {
+    p.setPen(kShadow);
+    p.drawText(r.translated(1, 1), flags, s);
+    p.setPen(fg);
+    p.drawText(r, flags, s);
+}
+
+void Viewer::DrawTile(QPainter& p, int channel, const QRectF& r) {
+    const Tile& t = tiles_[channel];
+    double tw = r.width(), th = r.height();
+    if (tw < 4 || th < 4) return;
+    // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
+    double vw = tw, vh = tw * 3 / 4;
+    if (vh > th) { vh = th; vw = th * 4 / 3; }
+    QRectF video(r.left() + (tw - vw) / 2, r.top() + (th - vh) / 2, vw, vh);
+    if (!t.image.isNull()) p.drawImage(video, t.image);
+
+    p.save();
+    p.setClipRect(r);
+    float pad = 6;
+    QRectF labelRect(r.left() + pad, r.top() + pad / 2, r.width() - 2 * pad, 22);
+    p.setFont(labelFont_);
+    DrawShadowText(p, labelRect, Qt::AlignLeft | Qt::AlignTop, CameraName(channel), kWhite);
+    if (!editing_) {
+        QString fps;
+        QColor color = kGreen;
+        VideoChannel* vc = channels_[channel].get();
+        if (vc && vc->decoderFailed) { fps = "Erreur décodeur"; color = kRed; }
+        else if (t.rxFps - t.fps > 2) fps = QString::number(t.fps) + " i/s (reçu " + QString::number(t.rxFps) + ")";
+        else if (client_) fps = QString::number(t.fps) + " i/s";
+        p.setFont(fpsFont_);
+        DrawShadowText(p, labelRect, Qt::AlignRight | Qt::AlignTop, fps, color);
+    }
+    p.restore();
+}
+
+void Viewer::DrawEditOverlay(QPainter& p) {
+    CameraLayout& l = Layout();
+    // Empty cells: dashed outline with a "+".
+    QPen dash(kDim, 1.5, Qt::CustomDashLine);
+    dash.setDashPattern({4, 3});
+    for (int r = 0; r < l.rows; r++)
+        for (int c = 0; c < l.cols; c++) {
+            if (l.IndexAt(c, r) >= 0) continue;
+            QRectF in = CellRect(c, r, 1, 1).adjusted(3, 3, -3, -3);
+            p.setPen(dash);
+            p.setBrush(Qt::NoBrush);
+            p.drawRect(in);
+            p.setFont(bigFont_);
+            p.setPen(kDim);
+            p.drawText(in, Qt::AlignCenter, "+");
+        }
+    // Cameras: outline, remove button, resize handle.
+    for (const auto& c : l.cells) {
+        QRectF r = CellRect(c.col, c.row, c.w, c.h);
+        bool dragged = drag_ != Drag::None && c.channel == dragChannel_;
+        p.setPen(QPen(dragged ? kWhite : kAccent, 2));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(r.adjusted(1, 1, -1, -1));
+        QRectF x = RemoveButton(r);
+        p.setPen(Qt::NoPen);
+        p.setBrush(kShadow);
+        p.drawEllipse(x);
+        QPointF cx = x.center();
+        p.setPen(QPen(kWhite, 2, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(cx + QPointF(-5, -5), cx + QPointF(5, 5));
+        p.drawLine(cx + QPointF(5, -5), cx + QPointF(-5, 5));
+        QRectF h = ResizeHandle(r);
+        QPainterPath tri;
+        tri.moveTo(h.right() - 2, h.top() + 2);
+        tri.lineTo(h.right() - 2, h.bottom() - 2);
+        tri.lineTo(h.left() + 2, h.bottom() - 2);
+        tri.closeSubpath();
+        p.fillPath(tri, kAccent);
+    }
+    // Drag feedback.
+    const CameraCell* src = l.Find(dragChannel_);
+    int col, row;
+    if (drag_ != Drag::None && src && CellAt(dragNow_, col, row)) {
+        if (drag_ == Drag::Resize) {
+            CameraCell n = *src;
+            n.w = std::max(1, col - src->col + 1);
+            n.h = std::max(1, row - src->row + 1);
+            CameraLayout probe = l;
+            p.fillRect(CellRect(n.col, n.row, n.w, n.h), probe.Place(n) ? kOkFill : kBadFill);
+        } else if ((dragNow_ - dragStart_).manhattanLength() > 6) {
+            int target = l.IndexAt(col, row);
+            QRectF tr;
+            bool ok = true;
+            if (target >= 0) {
+                const auto& t = l.cells[size_t(target)];
+                tr = CellRect(t.col, t.row, t.w, t.h);
+            } else {
+                CameraCell n = *src;
+                n.col = col; n.row = row;
+                if (!l.Fits(n, src->channel)) { n.w = 1; n.h = 1; }
+                ok = l.Fits(n, src->channel);
+                tr = CellRect(n.col, n.row, n.w, n.h);
+            }
+            p.fillRect(tr, ok ? kOkFill : kBadFill);
+            // Ghost of the dragged camera under the cursor.
+            QRectF sr = CellRect(src->col, src->row, src->w, src->h);
+            double gw = std::min(sr.width(), 220.0), gh = gw * 3 / 4;
+            QRectF g(dragNow_.x() - gw / 2, dragNow_.y() - gh / 2, gw, gh);
+            if (!tiles_[src->channel].image.isNull()) {
+                p.setOpacity(0.6);
+                p.drawImage(g, tiles_[src->channel].image);
+                p.setOpacity(1);
+            }
+            p.fillRect(g, kGhost);
+            p.setFont(toolFont_);
+            p.setPen(kWhite);
+            p.drawText(g, Qt::AlignCenter, CameraName(src->channel));
+        }
+    }
+    // Toolbar.
+    float th;
+    auto items = Toolbar(th);
+    p.fillRect(QRectF(0, 0, width(), th), kPanel);
+    p.setFont(toolFont_);
+    for (const auto& it : items) {
+        if (it.id != TB_NONE) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(it.id == TB_DONE ? kAccent : kButton);
+            p.drawRoundedRect(it.rect, 5, 5);
+        }
+        p.setPen(kWhite);
+        p.drawText(it.rect, Qt::AlignCenter, it.text);
+    }
+    // Hint line.
+    QString hint = "Glisse une caméra sur une autre pour les échanger  ·  coin ◢ pour l'agrandir  ·  × pour la retirer"
+                   "  ·  clic sur une case vide pour en ajouter une";
+    QRectF hr(0, height() - kHintHeight, width(), kHintHeight);
+    p.fillRect(hr, kPanel);
+    p.setFont(hintFont_);
+    p.setPen(kDim);
+    p.drawText(hr, Qt::AlignCenter, hint);
+}
+
+void Viewer::DrawGear(QPainter& p, const QRectF& r) {
+    p.setPen(Qt::NoPen);
+    p.setBrush(kPanel);
+    p.drawRoundedRect(r, 6, 6);
+    // Gear: a toothed ring drawn as a path (no icon font needed).
+    QPointF c = r.center();
+    const int teeth = 8;
+    const double outer = 11, inner = 8.5, hole = 3.6;
+    QPainterPath gear;
+    for (int i = 0; i < teeth * 4; i++) {
+        double a = (i / 4 + (i % 4) * 0.25 - 0.125) * 2 * M_PI / teeth;
+        double rad = (i % 4 == 1 || i % 4 == 2) ? outer : inner;
+        QPointF pt(c.x() + rad * std::cos(a), c.y() + rad * std::sin(a));
+        if (i == 0) gear.moveTo(pt); else gear.lineTo(pt);
+    }
+    gear.closeSubpath();
+    gear.addEllipse(c, hole, hole);
+    gear.setFillRule(Qt::OddEvenFill);
+    p.fillPath(gear, kWhite);
+}
+
+void Viewer::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.fillRect(rect(), Qt::black);
+    if (focused_ >= 0) {
+        DrawTile(p, focused_, rect());
+    } else {
+        for (const auto& c : Layout().cells) DrawTile(p, c.channel, CellRect(c.col, c.row, c.w, c.h));
+    }
+    if (editing_) DrawEditOverlay(p);
+
+    QString status = status_;
+    if (status.isEmpty() && !editing_ && focused_ < 0 && Layout().cells.empty())
+        status = EnabledChannels(settings_.dvr).empty()
+                     ? "Aucune caméra active : ouvre les réglages (clic droit)"
+                     : "La disposition « " + W(Layout().name) + " » est vide : clic droit → Modifier la disposition";
+    if (!status.isEmpty()) {
+        double w = std::min(width() - 40.0, 720.0), h = 64;
+        QRectF box((width() - w) / 2, (height() - h) / 2, w, h);
+        p.setPen(Qt::NoPen);
+        p.setBrush(kShadow);
+        p.drawRoundedRect(box, 8, 8);
+        p.setFont(statusFont_);
+        p.setPen(kWhite);
+        p.drawText(box.adjusted(8, 0, -8, 0), Qt::AlignCenter | Qt::TextWordWrap, status);
+    }
+    if (!editing_) DrawGear(p, GearRect());
+}
+
+// ---------------------------------------------------------------- window behaviour
+
+void Viewer::resizeEvent(QResizeEvent*) {
+    CheckOrientation();
+    update();
+}
+
+void Viewer::mousePressEvent(QMouseEvent* e) {
+    if (e->button() == Qt::LeftButton && editing_) OnEditMouseDown(e->position());
+}
+
+void Viewer::mouseMoveEvent(QMouseEvent* e) {
+    if (!editing_) return;
+    if (drag_ != Drag::None) {
+        dragNow_ = e->position();
+        update();
+    }
+    UpdateEditCursor(e->position());
+}
+
+void Viewer::mouseReleaseEvent(QMouseEvent* e) {
+    if (e->button() != Qt::LeftButton) return;
+    QPointF pt = e->position();
+    if (swallowUp_) { swallowUp_ = false; return; }
+    if (editing_) { OnEditMouseUp(pt); return; }
+    if (GearRect().contains(pt)) { ShowMenu(mapToGlobal(pt.toPoint())); return; }
+    if (!settings_.focusDoubleClick) ToggleFocus(ChannelAt(pt));
+}
+
+void Viewer::mouseDoubleClickEvent(QMouseEvent* e) {
+    if (e->button() != Qt::LeftButton) return;
+    // Qt sends the second press of a double-click here instead of to mousePressEvent.
+    if (editing_) { OnEditMouseDown(e->position()); return; }
+    QPointF pt = e->position();
+    if (GearRect().contains(pt)) return;
+    // Double-click mode: a double-click on a camera shows it alone (or returns to the grid);
+    // elsewhere (empty cell), it still toggles full screen.
+    int ch = settings_.focusDoubleClick ? ChannelAt(pt) : -1;
+    if (ch >= 0) ToggleFocus(ch);
+    else ToggleFullscreen();
+}
+
+void Viewer::contextMenuEvent(QContextMenuEvent* e) {
+    if (drag_ != Drag::None) return;
+    ShowMenu(e->globalPos());
+}
+
+void Viewer::keyPressEvent(QKeyEvent* e) {
+    bool ctrl = e->modifiers() & Qt::ControlModifier;
+    int k = e->key();
+    if (k == Qt::Key_F11) ToggleFullscreen();
+    else if (ctrl && k == Qt::Key_E) SetEditing(!editing_);
+    else if (ctrl && k >= Qt::Key_1 && k <= Qt::Key_9) SelectLayout(k - Qt::Key_1);
+    else if (ctrl && k == Qt::Key_Q) close();
+    else if (k == Qt::Key_Escape) {
+        if (editing_) SetEditing(false);
+        else if (focused_ >= 0) ToggleFocus(focused_);
+        else if (isFullScreen()) ToggleFullscreen();
+    } else QWidget::keyPressEvent(e);
+}
+
+void Viewer::closeEvent(QCloseEvent* e) {
+    if (!isFullScreen()) settings_.geometry = saveGeometry();
+    SaveSettings(settings_);
+    StopStreaming();
+    e->accept();
+}
+
+void Viewer::ToggleFullscreen() {
+    if (!isFullScreen()) {
+        wasMaximized_ = isMaximized();
+        settings_.geometry = saveGeometry();
+        showFullScreen();
+    } else if (wasMaximized_) {
+        showMaximized();
+    } else {
+        showNormal();
+    }
+}
+
+void Viewer::ShowMenu(QPoint pos) {
+    QMenu m(this);
+    QMenu* layouts = m.addMenu("Disposition");
+    auto& ls = settings_.layouts.layouts;
+    for (size_t i = 0; i < ls.size(); i++) {
+        QString label = W(ls[i].name);
+        if (i < 9) label += "\tCtrl+" + QString::number(i + 1);
+        QAction* a = layouts->addAction(label);
+        a->setCheckable(true);
+        a->setChecked(int(i) == settings_.layouts.current);
+        a->setData(int(i));
+    }
+    layouts->addSeparator();
+    QAction* add = layouts->addAction("Nouvelle disposition…");
+    QAction* edit = m.addAction("Modifier la disposition\tCtrl+E");
+    edit->setCheckable(true);
+    edit->setChecked(editing_);
+    m.addSeparator();
+    QAction* sets = m.addAction("Réglages…");
+    QAction* full = m.addAction("Plein écran\tF11");
+    full->setCheckable(true);
+    full->setChecked(isFullScreen());
+    m.addSeparator();
+    QAction* upd = m.addAction("Rechercher une mise à jour");
+    upd->setEnabled(!updateCheckRunning_);
+    QAction* about = m.addAction("À propos");
+    m.addSeparator();
+    QAction* quit = m.addAction("Quitter\tCtrl+Q");
+    QAction* chosen = m.exec(pos);
+    if (!chosen) return;
+    if (chosen == add) NewLayout();
+    else if (chosen == edit) SetEditing(!editing_);
+    else if (chosen == sets) OpenSettings();
+    else if (chosen == full) ToggleFullscreen();
+    else if (chosen == upd) StartUpdateCheck(true);
+    else if (chosen == about) ShowAbout();
+    else if (chosen == quit) close();
+    else if (chosen->data().isValid()) SelectLayout(chosen->data().toInt());
+}
+
+void Viewer::ShowAbout() {
+    QMessageBox::about(this, "À propos",
+                       APP_NAME " " APP_VERSION "\n\nVisionneuse en direct pour DVR Swann SWDVR-81250H.\n"
+                       "Réglages : " + SettingsPath() + "\n\n"
+                       "https://github.com/AliasGprime/HibouDeNuitDVR\n\n"
+                       "Raccourcis : clic (ou double-clic, selon les réglages) = afficher une caméra seule, "
+                       "Échap = revenir, F11 = plein écran, clic droit = menu, Ctrl+E = modifier la disposition, "
+                       "Ctrl+1 à 9 = changer de disposition, Ctrl+Q = quitter.\n\n"
+                       "Décodage vidéo : FFmpeg (LGPL), interface : Qt (LGPL).");
+}
+
+void Viewer::StartUpdateCheck(bool manual) {
+    if (updateCheckRunning_) return;
+    updateCheckRunning_ = true;
+    CheckForUpdate(&net_, [this, manual](const UpdateInfo& info) { OnUpdateResult(info, manual); });
+}
+
+void Viewer::OnUpdateResult(const UpdateInfo& info, bool manual) {
+    updateCheckRunning_ = false;
+    if (!info.ok) {
+        if (manual) QMessageBox::warning(this, APP_NAME, "Impossible de vérifier les mises à jour : " + info.error);
+        return;
+    }
+    if (!info.available) {
+        if (manual) QMessageBox::information(this, APP_NAME, "Tu as la dernière version (" APP_VERSION ").");
+        return;
+    }
+    if (!manual && info.version == settings_.skippedVersion) return;
+
+    QMessageBox box(this);
+    box.setWindowTitle(APP_NAME);
+    box.setIcon(QMessageBox::Information);
+    box.setText("Mise à jour disponible");
+    box.setInformativeText("La version " + info.version + " est disponible (tu as la " APP_VERSION ").");
+    QPushButton* now = box.addButton("Mettre à jour maintenant", QMessageBox::AcceptRole);
+    box.addButton("Plus tard", QMessageBox::RejectRole);
+    QPushButton* skip = manual ? nullptr : box.addButton("Ignorer cette version", QMessageBox::DestructiveRole);
+    box.setDefaultButton(now);
+    box.exec();
+    if (skip && box.clickedButton() == skip) {
+        settings_.skippedVersion = info.version;
+        SaveSettings(settings_);
+        return;
+    }
+    if (box.clickedButton() != now) return;
+
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    status_ = "Téléchargement de la version " + info.version + "…";
+    update();
+    InstallUpdate(&net_, info, [this](const QString& exe, const QString& error) {
+        QApplication::restoreOverrideCursor();
+        status_.clear();
+        update();
+        if (exe.isEmpty()) {
+            QMessageBox::critical(this, APP_NAME, "La mise à jour a échoué : " + error);
+            return;
+        }
+        // Restart on the new version.
+        if (!isFullScreen()) settings_.geometry = saveGeometry();
+        SaveSettings(settings_);
+        StopStreaming();
+        if (g_server) g_server->close();  // the new process takes over the instance socket
+        QProcess::startDetached(exe, {"--updated"});
+        QApplication::quit();
+    });
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    // Desktop integration (used by the install script), before any window exists.
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--install-desktop") return InstallDesktopEntry() ? 0 : 1;
+        if (a == "--uninstall") return Uninstall() ? 0 : 1;
+        if (a == "--version") { std::printf("%s %s\n", APP_NAME, APP_VERSION); return 0; }
+    }
+    bool updated = false;
+    for (int i = 1; i < argc; i++) if (std::string(argv[i]) == "--updated") updated = true;
+
+    QApplication app(argc, argv);
+    QApplication::setApplicationName(APP_NAME);
+    QApplication::setApplicationVersion(APP_VERSION);
+    QApplication::setDesktopFileName(kDesktopId);  // Wayland app id: matches the menu entry and its icon
+    QApplication::setWindowIcon(QIcon(":/hiboudenuitdvr.png"));
+
+    // One instance per user is enough: a second launch shows the first one.
+    QString serverName = QString(APP_NAME "-%1").arg(getuid());
+    {
+        QLocalSocket probe;
+        probe.connectToServer(serverName);
+        if (!updated && probe.waitForConnected(500)) {
+            probe.write("show\n");
+            probe.waitForBytesWritten(500);
+            return 0;
+        }
+    }
+    QLocalServer server;
+    QLocalServer::removeServer(serverName);  // stale socket of a crashed instance, or the one being replaced
+    server.listen(serverName);
+    g_server = &server;
+
+    Viewer viewer;
+    QObject::connect(&server, &QLocalServer::newConnection, &viewer, [&] {
+        while (QLocalSocket* s = server.nextPendingConnection()) s->deleteLater();
+        if (viewer.isMinimized()) viewer.showNormal();
+        viewer.raise();
+        viewer.activateWindow();
+    });
+    viewer.Start();
+    return app.exec();
+}

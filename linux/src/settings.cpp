@@ -1,0 +1,134 @@
+#include "settings.h"
+#include "util.h"
+
+#include <QDir>
+#include <QFile>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QStringList>
+#include <algorithm>
+
+namespace {
+
+QString Str(const std::string& s) { return QString::fromStdString(s); }
+std::string Std(const QString& s) { return s.toStdString(); }
+
+// Base64 with a fixed prefix: keeps the password from being read at a glance, nothing more.
+QString Encode(const std::string& plain) {
+    if (plain.empty()) return {};
+    return "b64:" + QString::fromLatin1(QByteArray::fromStdString(plain).toBase64());
+}
+
+std::string Decode(const QString& stored) {
+    if (stored.startsWith("b64:")) return QByteArray::fromBase64(stored.mid(4).toLatin1()).toStdString();
+    return Std(stored);
+}
+
+}  // namespace
+
+QString SettingsPath() {
+    QString dir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/" APP_NAME;
+    return dir + "/" APP_NAME ".ini";
+}
+
+AppSettings LoadSettings() {
+    QSettings q(SettingsPath(), QSettings::IniFormat);
+    AppSettings s;
+    q.beginGroup("DVR");
+    s.configured = q.value("Configured", 0).toInt() != 0;
+    s.dvr.host = Std(q.value("Host", Str(s.dvr.host)).toString());
+    s.dvr.port = q.value("Port", 9000).toInt();
+    if (s.dvr.port <= 0 || s.dvr.port > 65535) s.dvr.port = 9000;
+    s.dvr.user = Std(q.value("User", "admin").toString());
+    s.dvr.password = Decode(q.value("Password", "").toString());
+    s.dvr.channels = std::clamp(q.value("Channels", 8).toInt(), 1, 16);
+    // Written as text "1,3": QSettings may also read it back as a list.
+    QVariant dis = q.value("Disabled", "");
+    QStringList items = dis.typeId() == QMetaType::QStringList ? dis.toStringList() : dis.toString().split(',');
+    for (const QString& item : items) {
+        bool ok = false;
+        int ch = item.trimmed().toInt(&ok);
+        if (ok) s.dvr.disabled.insert(ch);
+    }
+    q.endGroup();
+
+    q.beginGroup("Application");
+    s.checkUpdates = q.value("CheckUpdates", 1).toInt() != 0;
+    s.skippedVersion = q.value("SkippedVersion", "").toString();
+    s.geometry = QByteArray::fromBase64(q.value("Geometry", "").toString().toLatin1());
+    s.focusDoubleClick = q.value("FocusDoubleClick", 0).toInt() != 0;
+    q.endGroup();
+
+    // Camera layouts.
+    std::vector<int> enabled = EnabledChannels(s.dvr);
+    q.beginGroup("Layouts");
+    int count = q.value("Count", 0).toInt();
+    for (int i = 0; i < count && i < 64; i++) {
+        CameraLayout l;
+        if (CameraLayout::Parse(q.value("L" + QString::number(i), "").toString().toStdWString(), l)) {
+            l.Prune(enabled);
+            s.layouts.layouts.push_back(l);
+        }
+    }
+    if (s.layouts.layouts.empty()) {
+        s.layouts = LayoutSet::Defaults(enabled);
+    } else {
+        int n = int(s.layouts.layouts.size());
+        auto idx = [&](const char* key, int def) { int v = q.value(key, def).toInt(); return v < n ? v : def; };
+        s.layouts.current = std::max(0, idx("Current", 0));
+        s.layouts.lastLandscape = idx("LastLandscape", -1);
+        s.layouts.lastPortrait = idx("LastPortrait", -1);
+    }
+    q.endGroup();
+    return s;
+}
+
+void SaveSettings(const AppSettings& s) {
+    QString path = SettingsPath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    if (!QFile::exists(path)) {
+        // Created private before anything is written to it (QSettings keeps the permissions).
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly)) f.close();
+    }
+    QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner);
+    {
+        QSettings q(path, QSettings::IniFormat);
+        q.beginGroup("DVR");
+        q.setValue("Configured", s.configured ? 1 : 0);
+        q.setValue("Host", Str(s.dvr.host));
+        q.setValue("Port", s.dvr.port);
+        q.setValue("User", Str(s.dvr.user));
+        q.setValue("Password", Encode(s.dvr.password));
+        q.setValue("Channels", s.dvr.channels);
+        QStringList dis;
+        for (int ch : s.dvr.disabled) if (ch < s.dvr.channels) dis << QString::number(ch);
+        q.setValue("Disabled", dis.join(','));
+        q.endGroup();
+
+        q.beginGroup("Application");
+        q.setValue("CheckUpdates", s.checkUpdates ? 1 : 0);
+        q.setValue("SkippedVersion", s.skippedVersion);
+        q.setValue("Geometry", QString::fromLatin1(s.geometry.toBase64()));
+        q.setValue("FocusDoubleClick", s.focusDoubleClick ? 1 : 0);
+        q.endGroup();
+
+        q.remove("Layouts");  // rewrite the whole section
+        q.beginGroup("Layouts");
+        const auto& ls = s.layouts.layouts;
+        q.setValue("Count", int(ls.size()));
+        q.setValue("Current", s.layouts.current);
+        q.setValue("LastLandscape", s.layouts.lastLandscape);
+        q.setValue("LastPortrait", s.layouts.lastPortrait);
+        for (size_t i = 0; i < ls.size(); i++) q.setValue("L" + QString::number(i), QString::fromStdWString(ls[i].Serialize()));
+        q.endGroup();
+        q.sync();
+    }
+    QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner);
+}
+
+std::vector<int> EnabledChannels(const DvrConfig& c) {
+    std::vector<int> v;
+    for (int ch = 0; ch < c.channels; ch++) if (!c.disabled.count(ch)) v.push_back(ch);
+    return v;
+}

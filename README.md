@@ -1,19 +1,28 @@
 # HibouDeNuitDVR
 
-Visionneuse en direct pour un vieux DVR Swann **SWDVR-81250H** (modèle interne DVR5208, 8 canaux, vers 2013), pour **Android** et **Windows**. Elle affiche les 8 caméras à 30 i/s, sans délai perceptible.
+Visionneuse en direct pour un vieux DVR Swann **SWDVR-81250H** (modèle interne DVR5208, 8 canaux, vers 2013), pour **Android**, **Windows** et **Linux**. Elle affiche les 8 caméras à 30 i/s, sans délai perceptible.
 
 L'application officielle n'existe qu'en 32 bits et ne s'installe plus sur les téléphones récents. Le client web exige un plugin NPAPI 32 bits qui ne tourne que dans une ancienne version de Firefox. Les applications génériques comme TinyCam ajoutent un tampon et du délai.
 
 ## Télécharger
-Les deux applications sont publiées ensemble, avec le même numéro de version, dans les [versions GitHub](https://github.com/AliasGprime/HibouDeNuitDVR/releases/latest) :
+Les trois applications sont publiées ensemble, avec le même numéro de version, dans les [versions GitHub](https://github.com/AliasGprime/HibouDeNuitDVR/releases/latest) :
 
 - **HibouDeNuitDVR.apk** — Android 8.0 ou plus récent.
 - **HibouDeNuitDVR.exe** — Windows 10 ou 11, 64 bits. Portable : aucun installateur. Les réglages sont enregistrés dans `HibouDeNuitDVR.ini`, à côté du programme (ou dans `%APPDATA%\HibouDeNuitDVR` si ce dossier est en lecture seule). Le mot de passe y est chiffré avec DPAPI : il ne peut être lu que par ta session Windows.
+- **Linux** (CachyOS, Arch, Ubuntu 24.04 ou plus récent, Fedora…, PC 64 bits) — installation en une commande, dans un terminal :
+
+  ```
+  curl -fsSL https://github.com/AliasGprime/HibouDeNuitDVR/releases/latest/download/install-linux.sh | sh
+  ```
+
+  Le script installe le programme dans `~/.local/bin/hiboudenuitdvr` et l'ajoute au menu des applications, sans droits d'administrateur. Il faut Qt 6, déjà présent avec KDE Plasma (le bureau par défaut de CachyOS) ; s'il manque, le script l'installe avec le gestionnaire de paquets et demande alors le mot de passe administrateur. On peut aussi télécharger `HibouDeNuitDVR-linux-x86_64` à la main, le rendre exécutable et le lancer.
+
+  Les réglages sont dans `~/.config/HibouDeNuitDVR/HibouDeNuitDVR.ini`, lisible seulement par ton compte. Le mot de passe y est encodé, pas chiffré. Pour désinstaller : `~/.local/bin/hiboudenuitdvr --uninstall` (les réglages restent).
 
 ## Mises à jour
 Au démarrage, chaque application regarde s'il existe une version plus récente sur GitHub et propose de l'installer.
 
-- **Windows** : le programme se télécharge, vérifie l'empreinte SHA-256 publiée par GitHub, se remplace lui-même et redémarre.
+- **Windows** et **Linux** : le programme se télécharge, vérifie l'empreinte SHA-256 publiée par GitHub, se remplace lui-même et redémarre.
 - **Android** : l'APK est téléchargé et vérifié de la même façon, puis Android demande de confirmer l'installation. La première fois, Android demande aussi d'autoriser HibouDeNuitDVR à installer des applications, et Play Protect peut proposer d'analyser l'application.
 
 On peut désactiver la vérification dans les réglages, ou ignorer une version précise.
@@ -27,8 +36,8 @@ On peut désactiver la vérification dans les réglages, ou ignorer une version 
 - Cadence affichée par caméra.
 - Caméras désactivables dans les réglages : une caméra décochée n'est jamais demandée au DVR et n'utilise aucune bande passante.
 - Reconnexion automatique.
-- Windows : F11 ou double-clic pour le plein écran (en mode double-clic, double-cliquer sur une case vide), clic droit pour le menu, Ctrl+E pour modifier la disposition, Ctrl+1 à 9 pour changer de disposition, position de la fenêtre mémorisée.
-- Aucune dépendance externe : le SDK Android d'un côté, les API de Windows de l'autre (Media Foundation, Direct2D, WinHTTP).
+- Windows et Linux : F11 ou double-clic pour le plein écran (en mode double-clic, double-cliquer sur une case vide), clic droit pour le menu, Ctrl+E pour modifier la disposition, Ctrl+1 à 9 pour changer de disposition, position de la fenêtre mémorisée.
+- Peu de dépendances : le SDK Android ; les API de Windows (Media Foundation, Direct2D, WinHTTP) ; sous Linux, Qt 6 du système et un FFmpeg réduit au décodeur H.264, intégré au programme.
 
 ## Protocole
 Le DVR ne parle ni RTSP ni ONVIF. Son protocole propriétaire sur le port TCP 9000 a été décodé à partir d'une capture réseau du plugin officiel. Il est décrit dans **[PROTOCOL.md](PROTOCOL.md)**. D'autres DVR de la même famille, au firmware de même origine, utilisent probablement le même protocole.
@@ -38,7 +47,8 @@ Le DVR ne parle ni RTSP ni ONVIF. Son protocole propriétaire sur le port TCP 90
 |---|---|
 | `android/` | Application Android (Kotlin) |
 | `windows/` | Application Windows (C++17, Win32) |
-| `VERSION` | Numéro de version commun aux deux applications |
+| `linux/` | Application Linux (C++17, Qt 6). Elle reprend le modèle des dispositions de `windows/src` |
+| `VERSION` | Numéro de version commun aux trois applications |
 
 ## Compiler
 **Android** — il faut Android Studio, ou le SDK Android avec un JDK 17 ou plus récent :
@@ -58,12 +68,20 @@ windows\build.bat
 
 Le programme est produit dans `windows\HibouDeNuitDVR.exe`. Il est autonome (bibliothèque C++ liée statiquement).
 
-**Publier une version** — changer `VERSION`, compiler les deux applications, puis créer sur GitHub une version `vX.Y.Z` qui contient `HibouDeNuitDVR.apk` et `HibouDeNuitDVR.exe`. Ces noms de fichiers sont ceux que cherchent les mises à jour automatiques.
+**Linux** — il faut un compilateur C++, CMake, NASM, curl et les fichiers de développement de Qt 6 (sur Ubuntu : `sudo apt install build-essential cmake nasm curl qt6-base-dev` ; sur Arch/CachyOS : `sudo pacman -S --needed base-devel cmake nasm curl qt6-base`) :
+
+```
+sh linux/build.sh
+```
+
+Le script télécharge le code source de FFmpeg (empreinte vérifiée), le compile avec le seul décodeur H.264, puis produit `linux/HibouDeNuitDVR-linux-x86_64`. Les versions publiées sont compilées sur Ubuntu 24.04 : le programme demande alors glibc 2.39 et Qt 6.4 ou plus récents, et fonctionne sur les distributions plus récentes (CachyOS et Arch compris). Sous WSL, `HIBOU_BUILD_DIR=~/hibou-build sh linux/build.sh` compile beaucoup plus vite qu'à travers `/mnt`.
+
+**Publier une version** — changer `VERSION`, compiler les trois applications, puis créer sur GitHub une version `vX.Y.Z` qui contient `HibouDeNuitDVR.apk`, `HibouDeNuitDVR.exe`, `HibouDeNuitDVR-linux-x86_64` et `install-linux.sh` (copie de `linux/install.sh`). Ces noms de fichiers sont ceux que cherchent les mises à jour automatiques et la commande d'installation.
 
 ## Utilisation
 Au premier lancement, entre l'adresse du DVR, le port (9000), l'identifiant et le mot de passe, ainsi que le nombre de caméras. La roue dentée en bas à droite rouvre les réglages.
 
-**Modifier la disposition** — sur Android : roue dentée → Modifier la disposition ; sur Windows : clic droit → Modifier la disposition (ou Ctrl+E). Une barre apparaît en haut de l'écran :
+**Modifier la disposition** — sur Android : roue dentée → Modifier la disposition ; sur Windows et Linux : clic droit → Modifier la disposition (ou Ctrl+E). Une barre apparaît en haut de l'écran :
 
 - glisser une caméra sur une autre pour les échanger, ou sur une case vide pour l'y déplacer ;
 - glisser le coin bleu ◢ d'une caméra pour l'agrandir ; les caméras recouvertes se déplacent dans les cases libres (ajouter une rangée s'il n'y a pas assez de place) ;

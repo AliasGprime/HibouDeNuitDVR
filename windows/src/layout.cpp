@@ -1,6 +1,7 @@
 #include "layout.h"
 
 #include <algorithm>
+#include <cwchar>
 #include <sstream>
 
 const CameraCell* CameraLayout::Find(int channel) const {
@@ -141,6 +142,9 @@ bool CameraLayout::Parse(const std::wstring& s, CameraLayout& out) {
         std::wstring item;
         while (std::getline(cs, item, L';')) {
             CameraCell c{};
+#ifndef _WIN32
+#define swscanf_s swscanf  // also compiled by the Linux app
+#endif
             if (swscanf_s(item.c_str(), L"%d:%d,%d,%d,%d", &c.channel, &c.col, &c.row, &c.w, &c.h) == 5)
                 l.cells.push_back(c);
         }
