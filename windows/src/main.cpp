@@ -36,9 +36,9 @@ namespace {
 
 enum MenuId {
     ID_SETTINGS = 1, ID_FULLSCREEN, ID_CHECK_UPDATES, ID_ABOUT, ID_QUIT, ID_EDIT_LAYOUT,
-    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT,
+    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS,
     ID_LAYOUT_BASE = 1000,   // + layout index
-    ID_ADD_CAMERA = 2000,    // + channel
+    ID_ADD_CAMERA = 2000,    // + channel (or kPerfWidget)
 };
 
 // Edit-mode toolbar buttons.
@@ -57,6 +57,10 @@ struct Tile {
     uint64_t lastDecoded = 0, lastReceived = 0;
     int fps = 0, rxFps = 0;
 };
+
+std::wstring TileName(int channel) {
+    return channel == kPerfWidget ? L"Performances" : L"Caméra " + std::to_wstring(channel + 1);
+}
 
 D2D1_RECT_F ToF(const RECT& r) { return {float(r.left), float(r.top), float(r.right), float(r.bottom)}; }
 bool In(const D2D1_RECT_F& r, POINT p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
@@ -86,6 +90,7 @@ private:
     void StopStreaming();
     void ApplyLayout();
     void OpenSettings();
+    void OpenPerfSettings();
     void ToggleFocus(int channel);
 
     // layouts
@@ -117,6 +122,7 @@ private:
     int ChannelAt(POINT pt);
     D2D1_RECT_F GearRect() const;
     D2D1_RECT_F RemoveButton(const D2D1_RECT_F& tile) const;
+    bool OnPerfGear(POINT pt);
     D2D1_RECT_F ResizeHandle(const D2D1_RECT_F& tile) const;
     std::vector<ToolItem> Toolbar(float& height);
     float Dp(float v) const { return v * float(dpi_) / 96.f; }
@@ -128,6 +134,7 @@ private:
     void UpdateBitmaps();
     void Render();
     void DrawTile(int channel, const D2D1_RECT_F& r);
+    void DrawPerf(const D2D1_RECT_F& r);
     void DrawEditOverlay();
 
     HWND hwnd_ = nullptr;
@@ -136,6 +143,7 @@ private:
     std::unique_ptr<DvrClient> client_;
     std::array<std::unique_ptr<VideoChannel>, 16> channels_;
     std::array<Tile, 16> tiles_;
+    PerfMonitor perf_;                 // "Performances" widget
     std::set<int> streaming_;          // channels currently requested from the DVR
     int focused_ = -1;                 // channel shown alone, -1 = layout
     int landscape_ = -1;               // last known window orientation (1 = landscape)
@@ -159,10 +167,12 @@ private:
     ComPtr<ID2D1Factory> d2d_;
     ComPtr<IDWriteFactory> dwrite_;
     ComPtr<ID2D1HwndRenderTarget> rt_;
-    ComPtr<ID2D1SolidColorBrush> white_, green_, shadow_, panel_, red_, accent_, ghost_, okFill_, badFill_, button_, dim_;
+    ComPtr<ID2D1SolidColorBrush> white_, green_, shadow_, panel_, red_, accent_, ghost_, okFill_, badFill_, button_, dim_, card_, track_, orange_;
     ComPtr<ID2D1StrokeStyle> dash_;
     ComPtr<IDWriteTextFormat> labelFmt_, fpsFmt_, statusFmt_, gearFmt_, toolFmt_, hintFmt_, bigFmt_;
     int fmtDpi_ = 0;
+    ComPtr<IDWriteTextFormat> perfLeft_, perfRight_;   // widget rows, at size perfFont_
+    float perfFont_ = 0;
 };
 
 App* g_app = nullptr;
@@ -191,7 +201,12 @@ void App::StopStreaming() {
 void App::ApplyLayout() {
     std::set<int> want;
     if (focused_ >= 0) want.insert(focused_);
-    else for (const auto& c : Layout().cells) if (channels_[c.channel]) want.insert(c.channel);
+    else for (const auto& c : Layout().cells) want.insert(c.channel);
+    want.erase(kPerfWidget);
+    for (auto it = want.begin(); it != want.end();) it = channels_[*it] ? std::next(it) : want.erase(it);
+    // The widget measures only while it is in the layout (kept running behind a camera shown alone).
+    if (Layout().Find(kPerfWidget)) perf_.Start();
+    else perf_.Stop();
     if (client_) {
         for (int ch : streaming_) if (!want.count(ch)) client_->StopChannel(ch);
         for (int ch : want) {
@@ -207,11 +222,19 @@ void App::ApplyLayout() {
 void App::OpenSettings() {
     AppSettings edited = settings_;
     if (!ShowSettingsDialog(hwnd_, edited)) return;
-    edited.layouts.UpdateChannels(EnabledChannels(settings_.dvr), EnabledChannels(edited.dvr));
+    UpdateLayouts(settings_, edited);
     StopStreaming();
     settings_ = edited;
     SaveSettings(settings_);
     StartStreaming();
+}
+
+void App::OpenPerfSettings() {
+    PerfConfig edited = settings_.perf;
+    if (!ShowPerfDialog(hwnd_, edited)) return;
+    settings_.perf = edited;
+    SaveSettings(settings_);
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void App::ToggleFocus(int channel) {
@@ -344,11 +367,16 @@ void App::AddCameraMenu(int col, int row) {
         n++;
     }
     if (n == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Toutes les caméras sont déjà placées");
+    if (!Layout().Find(kPerfWidget)) {
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, ID_ADD_CAMERA + kPerfWidget, L"Widget « Performances »");
+    }
     POINT p;
     GetCursorPos(&p);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd_, nullptr);
     DestroyMenu(m);
-    if (cmd >= ID_ADD_CAMERA && cmd < ID_ADD_CAMERA + 16) {
+    if (cmd >= ID_ADD_CAMERA && cmd <= ID_ADD_CAMERA + kPerfWidget) {
+        if (cmd == ID_ADD_CAMERA + kPerfWidget) settings_.perf.enabled = true;
         Layout().cells.push_back({cmd - ID_ADD_CAMERA, col, row, 1, 1});
         ApplyLayout();
     }
@@ -459,6 +487,14 @@ D2D1_RECT_F App::RemoveButton(const D2D1_RECT_F& r) const {
     return {r.right - s - m, r.top + m, r.right - m, r.top + m + s};
 }
 
+// The widget's own settings button: top right corner of its tile (the remove button while editing).
+bool App::OnPerfGear(POINT pt) {
+    if (editing_ || ChannelAt(pt) != kPerfWidget) return false;
+    const CameraCell* c = Layout().Find(kPerfWidget);
+    if (focused_ < 0 && !c) return false;
+    return In(RemoveButton(focused_ >= 0 ? ToF(Client()) : CellRect(c->col, c->row, c->w, c->h)), pt);
+}
+
 D2D1_RECT_F App::ResizeHandle(const D2D1_RECT_F& r) const {
     float s = Dp(26);
     return {r.right - s, r.bottom - s, r.right, r.bottom};
@@ -519,6 +555,9 @@ bool App::CreateDeviceResources() {
     rt_->CreateSolidColorBrush(D2D1::ColorF(1.f, 0.3f, 0.3f, 0.35f), &badFill_);
     rt_->CreateSolidColorBrush(D2D1::ColorF(0.22f, 0.24f, 0.29f), &button_);
     rt_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.45f), &dim_);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0.075f, 0.085f, 0.11f), &card_);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.13f), &track_);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(1.f, 0.72f, 0.3f), &orange_);
     return true;
 }
 
@@ -526,6 +565,7 @@ void App::DiscardDeviceResources() {
     for (Tile& t : tiles_) t.bitmap.Reset();
     white_.Reset(); green_.Reset(); shadow_.Reset(); panel_.Reset(); red_.Reset();
     accent_.Reset(); ghost_.Reset(); okFill_.Reset(); badFill_.Reset(); button_.Reset(); dim_.Reset();
+    card_.Reset(); track_.Reset(); orange_.Reset();
     rt_.Reset();
 }
 
@@ -578,7 +618,54 @@ void DrawShadowText(ID2D1RenderTarget* rt, const std::wstring& s, IDWriteTextFor
     rt->DrawText(s.c_str(), UINT32(s.size()), fmt, r, fg);
 }
 
+void App::DrawPerf(const D2D1_RECT_F& r) {
+    if (r.right - r.left < 4 || r.bottom - r.top < 4) return;
+    rt_->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
+    rt_->FillRectangle(r, card_.Get());
+    float pad = Dp(6);
+    D2D1_RECT_F label = {r.left + pad, r.top + pad / 2, r.right - pad, r.top + Dp(26)};
+    std::wstring name = TileName(kPerfWidget);
+    rt_->DrawText(name.c_str(), UINT32(name.size()), labelFmt_.Get(), label, white_.Get());
+    if (!editing_) rt_->DrawText(L"\xE713", 1, gearFmt_.Get(), RemoveButton(r), dim_.Get());
+
+    std::vector<PerfRow> rows = PerfRows(perf_.Latest(), settings_.perf);
+    D2D1_RECT_F a = {r.left + Dp(12), r.top + Dp(34), r.right - Dp(12), r.bottom - Dp(8)};
+    PerfFit f = FitPerfRows(rows, a.right - a.left, a.bottom - a.top, Dp(30));
+    if (f.font > 0 && f.font != perfFont_) {
+        perfLeft_.Reset();
+        perfRight_.Reset();
+        for (auto* fmt : {std::addressof(perfLeft_), std::addressof(perfRight_)}) {
+            dwrite_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                      DWRITE_FONT_STRETCH_NORMAL, f.font, L"fr-ca", fmt->GetAddressOf());
+            if (!*fmt) continue;
+            (*fmt)->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            (*fmt)->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        if (perfRight_) perfRight_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        perfFont_ = f.font;
+    }
+    float y = a.top + f.top;
+    for (const auto& row : rows) {
+        if (!perfLeft_ || !perfRight_) break;
+        ID2D1Brush* color = row.level == 2 ? red_.Get() : row.level == 1 ? orange_.Get() : row.level < 0 ? dim_.Get() : green_.Get();
+        D2D1_RECT_F line = {a.left, y, a.right, y + f.line};
+        rt_->DrawText(row.label.c_str(), UINT32(row.label.size()), perfLeft_.Get(), line, white_.Get());
+        rt_->DrawText(row.value.c_str(), UINT32(row.value.size()), perfRight_.Get(), line, color);
+        y += f.line;
+        if (row.fraction >= 0) {
+            D2D1_RECT_F bar = {a.left, y, a.right, y + f.bar};
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(bar, f.bar / 2, f.bar / 2), track_.Get());
+            bar.right = a.left + (a.right - a.left) * float(row.fraction);
+            if (bar.right - bar.left >= 1) rt_->FillRoundedRectangle(D2D1::RoundedRect(bar, f.bar / 2, f.bar / 2), color);
+            y += f.barRow;
+        }
+    }
+    if (rows.empty()) rt_->DrawText(L"Aucune information choisie", 26, toolFmt_.Get(), a, dim_.Get());
+    rt_->PopAxisAlignedClip();
+}
+
 void App::DrawTile(int channel, const D2D1_RECT_F& r) {
+    if (channel == kPerfWidget) { DrawPerf(r); return; }
     const Tile& t = tiles_[channel];
     float tw = r.right - r.left, th = r.bottom - r.top;
     if (tw < 4 || th < 4) return;
@@ -591,7 +678,7 @@ void App::DrawTile(int channel, const D2D1_RECT_F& r) {
     rt_->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
     float pad = Dp(6);
     D2D1_RECT_F labelRect = {r.left + pad, r.top + pad / 2, r.right - pad, r.top + Dp(26)};
-    DrawShadowText(rt_.Get(), L"Caméra " + std::to_wstring(channel + 1), labelFmt_.Get(), labelRect,
+    DrawShadowText(rt_.Get(), TileName(channel), labelFmt_.Get(), labelRect,
                    white_.Get(), shadow_.Get(), Dp(1));
     if (!editing_) {
         std::wstring fps;
@@ -667,10 +754,10 @@ void App::DrawEditOverlay() {
             D2D1_RECT_F sr = CellRect(src->col, src->row, src->w, src->h);
             float gw = std::min(sr.right - sr.left, Dp(220)), gh = gw * 3 / 4;
             D2D1_RECT_F g = {dragNow_.x - gw / 2, dragNow_.y - gh / 2, dragNow_.x + gw / 2, dragNow_.y + gh / 2};
-            if (tiles_[src->channel].bitmap) rt_->DrawBitmap(tiles_[src->channel].bitmap.Get(), g, 0.6f);
+            if (src->channel < 16 && tiles_[src->channel].bitmap) rt_->DrawBitmap(tiles_[src->channel].bitmap.Get(), g, 0.6f);
             rt_->FillRectangle(g, ghost_.Get());
-            rt_->DrawText((L"Caméra " + std::to_wstring(src->channel + 1)).c_str(),
-                          UINT32(7 + std::to_wstring(src->channel + 1).size()), toolFmt_.Get(), g, white_.Get());
+            std::wstring name = TileName(src->channel);
+            rt_->DrawText(name.c_str(), UINT32(name.size()), toolFmt_.Get(), g, white_.Get());
         }
     }
     // Toolbar.
@@ -768,6 +855,7 @@ void App::ShowMenu(POINT pt) {
     AppendMenuW(m, MF_STRING | (editing_ ? MF_CHECKED : 0), ID_EDIT_LAYOUT, L"Modifier la disposition\tCtrl+E");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Réglages…");
+    if (settings_.perf.enabled) AppendMenuW(m, MF_STRING, ID_PERF_SETTINGS, L"Widget Performances…");
     AppendMenuW(m, MF_STRING | (fullscreen_ ? MF_CHECKED : 0), ID_FULLSCREEN, L"Plein écran\tF11");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (updateCheckRunning_ ? MF_GRAYED : 0), ID_CHECK_UPDATES, L"Rechercher une mise à jour");
@@ -781,6 +869,7 @@ void App::ShowMenu(POINT pt) {
     case ID_NEW_LAYOUT: NewLayout(); break;
     case ID_EDIT_LAYOUT: SetEditing(!editing_); break;
     case ID_SETTINGS: OpenSettings(); break;
+    case ID_PERF_SETTINGS: OpenPerfSettings(); break;
     case ID_FULLSCREEN: ToggleFullscreen(); break;
     case ID_CHECK_UPDATES: StartUpdateCheck(true); break;
     case ID_ABOUT:
@@ -968,13 +1057,14 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             ShowMenu(s);
             return 0;
         }
+        if (OnPerfGear(pt)) { OpenPerfSettings(); return 0; }
         if (!settings_.focusDoubleClick) ToggleFocus(ChannelAt(pt));
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
         if (editing_) return 0;
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (In(GearRect(), pt)) return 0;
+        if (In(GearRect(), pt) || OnPerfGear(pt)) return 0;
         // Double-click mode: a double-click on a camera shows it alone (or returns to the grid);
         // elsewhere (empty cell), it still toggles full screen.
         int ch = settings_.focusDoubleClick ? ChannelAt(pt) : -1;
@@ -1055,7 +1145,7 @@ int App::Run(HINSTANCE inst, int show) {
         InvalidateRect(hwnd_, nullptr, FALSE);
         AppSettings edited = settings_;
         if (ShowSettingsDialog(hwnd_, edited)) {
-            edited.layouts.UpdateChannels(EnabledChannels(settings_.dvr), EnabledChannels(edited.dvr));
+            UpdateLayouts(settings_, edited);
             settings_ = edited;
             SaveSettings(settings_);
         }

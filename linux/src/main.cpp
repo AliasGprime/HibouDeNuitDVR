@@ -65,11 +65,12 @@ constexpr float kHintHeight = 28;
 
 QString W(const std::wstring& s) { return QString::fromStdWString(s); }
 std::wstring W(const QString& s) { return s.toStdWString(); }
-QString CameraName(int ch) { return "Caméra " + QString::number(ch + 1); }
+QString TileName(int ch) { return ch == kPerfWidget ? QString("Performances") : "Caméra " + QString::number(ch + 1); }
 
 const QColor kWhite(255, 255, 255), kGreen(160, 255, 160), kShadow(0, 0, 0, 204), kPanel(0, 0, 0, 171),
     kRed(255, 115, 115), kAccent(92, 168, 255), kGhost(255, 255, 255, 56), kOkFill(77, 217, 102, 89),
-    kBadFill(255, 77, 77, 89), kButton(56, 61, 74), kDim(255, 255, 255, 115);
+    kBadFill(255, 77, 77, 89), kButton(56, 61, 74), kDim(255, 255, 255, 115),
+    kCard(19, 22, 28), kTrack(255, 255, 255, 33), kOrange(255, 184, 77);
 
 class Viewer : public QWidget, public DvrClient::Listener {
 public:
@@ -104,6 +105,7 @@ private:
     void StopStreaming();
     void ApplyLayout();
     void OpenSettings();
+    void OpenPerfSettings();
     void ToggleFocus(int channel);
     void OnStateChanged(DvrClient::State state, const QString& message);
     void OnPicture(int channel);
@@ -138,6 +140,7 @@ private:
     int ChannelAt(QPointF pt) const;
     QRectF GearRect() const;
     static QRectF RemoveButton(const QRectF& tile);
+    bool OnPerfGear(QPointF pt) const;
     static QRectF ResizeHandle(const QRectF& tile);
     std::vector<ToolItem> Toolbar(float& height) const;
     QRectF TileRect(int channel) const;
@@ -145,13 +148,16 @@ private:
     // rendering
     void DrawTile(QPainter& p, int channel, const QRectF& r);
     void DrawEditOverlay(QPainter& p);
+    void DrawPerf(QPainter& p, const QRectF& r);
     void DrawGear(QPainter& p, const QRectF& r);
+    void DrawGearShape(QPainter& p, QPointF c, double scale, const QColor& color);
 
     AppSettings settings_;
     std::unique_ptr<DvrClient> client_;
     std::array<std::unique_ptr<VideoChannel>, 16> channels_;
     std::array<Tile, 16> tiles_;
     std::array<std::atomic<bool>, 16> picturePending_{};
+    PerfMonitor perf_;                 // "Performances" widget
     std::set<int> streaming_;          // channels currently requested from the DVR
     int focused_ = -1;                 // channel shown alone, -1 = layout
     int landscape_ = -1;               // last known window orientation (1 = landscape)
@@ -210,7 +216,7 @@ void Viewer::Start() {
         update();
         AppSettings edited = settings_;
         if (ShowSettingsDialog(this, edited)) {
-            edited.layouts.UpdateChannels(EnabledChannels(settings_.dvr), EnabledChannels(edited.dvr));
+            UpdateLayouts(settings_, edited);
             settings_ = edited;
             SaveSettings(settings_);
         }
@@ -278,7 +284,12 @@ void Viewer::UpdateFps() {
 void Viewer::ApplyLayout() {
     std::set<int> want;
     if (focused_ >= 0) want.insert(focused_);
-    else for (const auto& c : Layout().cells) if (channels_[c.channel]) want.insert(c.channel);
+    else for (const auto& c : Layout().cells) want.insert(c.channel);
+    want.erase(kPerfWidget);
+    for (auto it = want.begin(); it != want.end();) it = channels_[*it] ? std::next(it) : want.erase(it);
+    // The widget measures only while it is in the layout (kept running behind a camera shown alone).
+    if (Layout().Find(kPerfWidget)) perf_.Start();
+    else perf_.Stop();
     if (client_) {
         for (int ch : streaming_) if (!want.count(ch)) client_->StopChannel(ch);
         for (int ch : want) {
@@ -296,12 +307,20 @@ void Viewer::ApplyLayout() {
 void Viewer::OpenSettings() {
     AppSettings edited = settings_;
     if (!ShowSettingsDialog(this, edited)) return;
-    edited.layouts.UpdateChannels(EnabledChannels(settings_.dvr), EnabledChannels(edited.dvr));
+    UpdateLayouts(settings_, edited);
     StopStreaming();
     edited.geometry = saveGeometry();
     settings_ = edited;
     SaveSettings(settings_);
     StartStreaming();
+}
+
+void Viewer::OpenPerfSettings() {
+    PerfConfig edited = settings_.perf;
+    if (!ShowPerfDialog(this, edited)) return;
+    settings_.perf = edited;
+    SaveSettings(settings_);
+    update();
 }
 
 void Viewer::ToggleFocus(int channel) {
@@ -437,11 +456,16 @@ void Viewer::AddCameraMenu(int col, int row, QPoint pos) {
     QMenu m(this);
     for (int ch : EnabledChannels(settings_.dvr)) {
         if (Layout().Find(ch)) continue;
-        m.addAction(CameraName(ch))->setData(ch);
+        m.addAction(TileName(ch))->setData(ch);
     }
     if (m.actions().isEmpty()) m.addAction("Toutes les caméras sont déjà placées")->setEnabled(false);
+    if (!Layout().Find(kPerfWidget)) {
+        m.addSeparator();
+        m.addAction("Widget « Performances »")->setData(kPerfWidget);
+    }
     QAction* a = m.exec(pos);
     if (!a || !a->data().isValid()) return;
+    if (a->data().toInt() == kPerfWidget) settings_.perf.enabled = true;
     Layout().cells.push_back({a->data().toInt(), col, row, 1, 1});
     ApplyLayout();
 }
@@ -578,6 +602,11 @@ QRectF Viewer::RemoveButton(const QRectF& r) {
     return QRectF(r.right() - s - m, r.top() + m, s, s);
 }
 
+// The widget's own settings button: top right corner of its tile (the remove button while editing).
+bool Viewer::OnPerfGear(QPointF pt) const {
+    return !editing_ && ChannelAt(pt) == kPerfWidget && RemoveButton(TileRect(kPerfWidget)).contains(pt);
+}
+
 QRectF Viewer::ResizeHandle(const QRectF& r) {
     float s = 26;
     return QRectF(r.right() - s, r.bottom() - s, s, s);
@@ -619,7 +648,51 @@ void DrawShadowText(QPainter& p, const QRectF& r, int flags, const QString& s, c
     p.drawText(r, flags, s);
 }
 
+void Viewer::DrawPerf(QPainter& p, const QRectF& r) {
+    if (r.width() < 4 || r.height() < 4) return;
+    p.save();
+    p.setClipRect(r);
+    p.fillRect(r, kCard);
+    p.setFont(labelFont_);
+    p.setPen(kWhite);
+    p.drawText(QRectF(r.left() + 6, r.top() + 3, r.width() - 12, 22), Qt::AlignLeft | Qt::AlignTop, TileName(kPerfWidget));
+    if (!editing_) DrawGearShape(p, RemoveButton(r).center(), 0.8, kDim);
+
+    std::vector<PerfRow> rows = PerfRows(perf_.Latest(), settings_.perf);
+    QRectF a = r.adjusted(12, 34, -12, -8);
+    PerfFit f = FitPerfRows(rows, float(a.width()), float(a.height()), 30);
+    QFont font = labelFont_;
+    font.setPixelSize(std::max(1, int(f.font)));
+    p.setFont(font);
+    double y = a.top() + f.top;
+    for (const auto& row : rows) {
+        QColor color = row.level == 2 ? kRed : row.level == 1 ? kOrange : row.level < 0 ? kDim : kGreen;
+        QRectF line(a.left(), y, a.width(), f.line);
+        p.setPen(kWhite);
+        p.drawText(line, Qt::AlignLeft | Qt::AlignVCenter, W(row.label));
+        p.setPen(color);
+        p.drawText(line, Qt::AlignRight | Qt::AlignVCenter, W(row.value));
+        y += f.line;
+        if (row.fraction >= 0) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(kTrack);
+            p.drawRoundedRect(QRectF(a.left(), y, a.width(), f.bar), f.bar / 2, f.bar / 2);
+            p.setBrush(color);
+            if (a.width() * row.fraction >= 1)
+                p.drawRoundedRect(QRectF(a.left(), y, a.width() * row.fraction, f.bar), f.bar / 2, f.bar / 2);
+            y += f.barRow;
+        }
+    }
+    if (rows.empty()) {
+        p.setFont(toolFont_);
+        p.setPen(kDim);
+        p.drawText(a, Qt::AlignCenter, "Aucune information choisie");
+    }
+    p.restore();
+}
+
 void Viewer::DrawTile(QPainter& p, int channel, const QRectF& r) {
+    if (channel == kPerfWidget) { DrawPerf(p, r); return; }
     const Tile& t = tiles_[channel];
     double tw = r.width(), th = r.height();
     if (tw < 4 || th < 4) return;
@@ -634,7 +707,7 @@ void Viewer::DrawTile(QPainter& p, int channel, const QRectF& r) {
     float pad = 6;
     QRectF labelRect(r.left() + pad, r.top() + pad / 2, r.width() - 2 * pad, 22);
     p.setFont(labelFont_);
-    DrawShadowText(p, labelRect, Qt::AlignLeft | Qt::AlignTop, CameraName(channel), kWhite);
+    DrawShadowText(p, labelRect, Qt::AlignLeft | Qt::AlignTop, TileName(channel), kWhite);
     if (!editing_) {
         QString fps;
         QColor color = kGreen;
@@ -716,7 +789,7 @@ void Viewer::DrawEditOverlay(QPainter& p) {
             QRectF sr = CellRect(src->col, src->row, src->w, src->h);
             double gw = std::min(sr.width(), 220.0), gh = gw * 3 / 4;
             QRectF g(dragNow_.x() - gw / 2, dragNow_.y() - gh / 2, gw, gh);
-            if (!tiles_[src->channel].image.isNull()) {
+            if (src->channel < 16 && !tiles_[src->channel].image.isNull()) {
                 p.setOpacity(0.6);
                 p.drawImage(g, tiles_[src->channel].image);
                 p.setOpacity(1);
@@ -724,7 +797,7 @@ void Viewer::DrawEditOverlay(QPainter& p) {
             p.fillRect(g, kGhost);
             p.setFont(toolFont_);
             p.setPen(kWhite);
-            p.drawText(g, Qt::AlignCenter, CameraName(src->channel));
+            p.drawText(g, Qt::AlignCenter, TileName(src->channel));
         }
     }
     // Toolbar.
@@ -755,10 +828,13 @@ void Viewer::DrawGear(QPainter& p, const QRectF& r) {
     p.setPen(Qt::NoPen);
     p.setBrush(kPanel);
     p.drawRoundedRect(r, 6, 6);
+    DrawGearShape(p, r.center(), 1, kWhite);
+}
+
+void Viewer::DrawGearShape(QPainter& p, QPointF c, double scale, const QColor& color) {
     // Gear: a toothed ring drawn as a path (no icon font needed).
-    QPointF c = r.center();
     const int teeth = 8;
-    const double outer = 11, inner = 8.5, hole = 3.6;
+    const double outer = 11 * scale, inner = 8.5 * scale, hole = 3.6 * scale;
     QPainterPath gear;
     for (int i = 0; i < teeth * 4; i++) {
         double a = (i / 4 + (i % 4) * 0.25 - 0.125) * 2 * M_PI / teeth;
@@ -769,7 +845,7 @@ void Viewer::DrawGear(QPainter& p, const QRectF& r) {
     gear.closeSubpath();
     gear.addEllipse(c, hole, hole);
     gear.setFillRule(Qt::OddEvenFill);
-    p.fillPath(gear, kWhite);
+    p.fillPath(gear, color);
 }
 
 void Viewer::paintEvent(QPaintEvent*) {
@@ -828,6 +904,7 @@ void Viewer::mouseReleaseEvent(QMouseEvent* e) {
     if (swallowUp_) { swallowUp_ = false; return; }
     if (editing_) { OnEditMouseUp(pt); return; }
     if (GearRect().contains(pt)) { ShowMenu(mapToGlobal(pt.toPoint())); return; }
+    if (OnPerfGear(pt)) { OpenPerfSettings(); return; }
     if (!settings_.focusDoubleClick) ToggleFocus(ChannelAt(pt));
 }
 
@@ -836,7 +913,7 @@ void Viewer::mouseDoubleClickEvent(QMouseEvent* e) {
     // Qt sends the second press of a double-click here instead of to mousePressEvent.
     if (editing_) { OnEditMouseDown(e->position()); return; }
     QPointF pt = e->position();
-    if (GearRect().contains(pt)) return;
+    if (GearRect().contains(pt) || OnPerfGear(pt)) return;
     // Double-click mode: a double-click on a camera shows it alone (or returns to the grid);
     // elsewhere (empty cell), it still toggles full screen.
     int ch = settings_.focusDoubleClick ? ChannelAt(pt) : -1;
@@ -901,6 +978,7 @@ void Viewer::ShowMenu(QPoint pos) {
     edit->setChecked(editing_);
     m.addSeparator();
     QAction* sets = m.addAction("Réglages…");
+    QAction* perf = settings_.perf.enabled ? m.addAction("Widget Performances…") : nullptr;
     QAction* full = m.addAction("Plein écran\tF11");
     full->setCheckable(true);
     full->setChecked(isFullScreen());
@@ -915,6 +993,7 @@ void Viewer::ShowMenu(QPoint pos) {
     if (chosen == add) NewLayout();
     else if (chosen == edit) SetEditing(!editing_);
     else if (chosen == sets) OpenSettings();
+    else if (chosen == perf) OpenPerfSettings();
     else if (chosen == full) ToggleFullscreen();
     else if (chosen == upd) StartUpdateCheck(true);
     else if (chosen == about) ShowAbout();

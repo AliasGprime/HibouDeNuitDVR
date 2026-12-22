@@ -35,6 +35,7 @@ On peut désactiver la vérification dans les réglages, ou ignorer une version 
 - Décodage H.264 sans tampon : chaque image est affichée dès qu'elle est décodée. Si le décodeur prend plus d'environ 330 ms de retard, l'application repart à la prochaine image clé plutôt que d'accumuler du délai.
 - Cadence affichée par caméra.
 - Caméras désactivables dans les réglages : une caméra décochée n'est jamais demandée au DVR et n'utilise aucune bande passante.
+- Widget « Performances » (Windows et Linux) : une case de la disposition peut afficher l'état de l'ordinateur à la place d'une caméra.
 - Reconnexion automatique.
 - Windows et Linux : F11 ou double-clic pour le plein écran (en mode double-clic, double-cliquer sur une case vide), clic droit pour le menu, Ctrl+E pour modifier la disposition, Ctrl+1 à 9 pour changer de disposition, position de la fenêtre mémorisée.
 - Peu de dépendances : le SDK Android ; les API de Windows (Media Foundation, Direct2D, WinHTTP) ; sous Linux, Qt 6 du système et un FFmpeg réduit au décodeur H.264, intégré au programme.
@@ -47,7 +48,7 @@ Le DVR ne parle ni RTSP ni ONVIF. Son protocole propriétaire sur le port TCP 90
 |---|---|
 | `android/` | Application Android (Kotlin) |
 | `windows/` | Application Windows (C++17, Win32) |
-| `linux/` | Application Linux (C++17, Qt 6). Elle reprend le modèle des dispositions de `windows/src` |
+| `linux/` | Application Linux (C++17, Qt 6). Elle reprend de `windows/src` le modèle des dispositions et du widget |
 | `VERSION` | Numéro de version commun aux trois applications |
 
 ## Compiler
@@ -91,6 +92,18 @@ Au premier lancement, entre l'adresse du DVR, le port (9000), l'identifiant et l
 - le bouton « Disposition » permet de changer de disposition, d'en créer une nouvelle (copie de l'actuelle), de la renommer ou de la supprimer.
 
 Tout est enregistré dès qu'on touche « Terminé ».
+
+**Widget « Performances »** (Windows et Linux) — il n'est pas affiché par défaut. Pour l'ajouter : modifier la disposition, cliquer une case vide, puis « Widget « Performances » » ; ou cocher le widget dans les réglages. Il se déplace, s'agrandit et se retire comme une caméra ; le décocher dans les réglages le retire de toutes les dispositions. Sa petite roue dentée (en haut à droite) permet de choisir ce qu'il affiche :
+
+- utilisation, température et fréquence du CPU ; mémoire RAM ;
+- utilisation, mémoire, température et consommation de la carte graphique ;
+- débit réseau, espace du disque système ;
+- barres de progression de 0 à 100 % sous les pourcentages.
+
+Les valeurs passent à l'orange, puis au rouge, quand elles sont élevées. « n/d » veut dire que l'ordinateur ne fournit pas cette information :
+
+- **Température du CPU sous Windows** : Windows ne la donne pas sans pilote spécial. Le widget la lit quand [HWiNFO](https://www.hwinfo.com/) (avec l'option « Shared Memory Support ») ou [Core Temp](https://www.alcpu.com/CoreTemp/) est ouvert. Sous Linux, elle vient directement du système.
+- **Carte graphique** : NVIDIA sur les deux systèmes ; les autres marques par les compteurs de Windows (sans la consommation), et AMD par le pilote `amdgpu` sous Linux. Les puces Intel ne sont pas prises en charge sous Linux.
 
 Le protocole du DVR n'est pas chiffré : à n'utiliser que sur un réseau local de confiance, ou à travers un VPN.
 

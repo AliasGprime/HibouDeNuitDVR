@@ -6,7 +6,7 @@
 
 namespace {
 
-enum { IDC_HOST = 100, IDC_PORT, IDC_USER, IDC_PASS, IDC_CHANNELS, IDC_UPDATES, IDC_DOUBLECLICK, IDC_CHECK0 = 200, IDC_LABEL0 = 300 };
+enum { IDC_HOST = 100, IDC_PORT, IDC_USER, IDC_PASS, IDC_CHANNELS, IDC_UPDATES, IDC_DOUBLECLICK, IDC_PERF, IDC_CHECK0 = 200, IDC_LABEL0 = 300 };
 
 struct DialogState {
     AppSettings* settings = nullptr;
@@ -16,7 +16,7 @@ struct DialogState {
     HFONT font = nullptr;
     int dpi = 96;
     HWND hwnd = nullptr;
-    HWND host = nullptr, port = nullptr, user = nullptr, pass = nullptr, channels = nullptr, updates = nullptr, doubleClick = nullptr;
+    HWND host = nullptr, port = nullptr, user = nullptr, pass = nullptr, channels = nullptr, updates = nullptr, doubleClick = nullptr, perf = nullptr;
     HWND checksLabel = nullptr, save = nullptr, cancel = nullptr;
     std::vector<HWND> checks;
     bool enabled[16];
@@ -79,6 +79,8 @@ void Layout(DialogState* st) {
         MoveWindow(st->checks[i], margin + int(i % 4) * colW, y + int(i / 4) * S(st, 24), colW, S(st, 22), TRUE);
     }
     y += int((st->checks.size() + 3) / 4) * S(st, 24) + gap;
+    MoveWindow(st->perf, margin, y, width - 2 * margin, S(st, 22), TRUE);
+    y += S(st, 22) + S(st, 4);
     MoveWindow(st->doubleClick, margin, y, width - 2 * margin, S(st, 22), TRUE);
     y += S(st, 22) + S(st, 4);
     MoveWindow(st->updates, margin, y, width - 2 * margin, S(st, 22), TRUE);
@@ -108,6 +110,7 @@ void Save(DialogState* st) {
     for (int ch = 0; ch < e.dvr.channels; ch++) if (!st->enabled[ch]) e.dvr.disabled.insert(ch);
     e.checkUpdates = SendMessageW(st->updates, BM_GETCHECK, 0, 0) == BST_CHECKED;
     e.focusDoubleClick = SendMessageW(st->doubleClick, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    e.perf.enabled = SendMessageW(st->perf, BM_GETCHECK, 0, 0) == BST_CHECKED;
     e.configured = true;
     *st->settings = e;
     st->saved = true;
@@ -177,6 +180,8 @@ bool ShowSettingsDialog(HWND owner, AppSettings& settings) {
     st.pass = Make(&st, L"EDIT", settings.dvr.password.c_str(), WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, IDC_PASS, WS_EX_CLIENTEDGE);
     st.channels = Make(&st, L"EDIT", std::to_wstring(settings.dvr.channels).c_str(), WS_TABSTOP | ES_NUMBER, IDC_CHANNELS, WS_EX_CLIENTEDGE);
     st.checksLabel = Make(&st, L"STATIC", L"Caméras actives (décocher pour ne rien recevoir)", 0, IDC_LABEL0 + 5);
+    st.perf = Make(&st, L"BUTTON", L"Widget « Performances » (état de l'ordinateur)", WS_TABSTOP | BS_AUTOCHECKBOX, IDC_PERF);
+    SendMessageW(st.perf, BM_SETCHECK, settings.perf.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
     st.doubleClick = Make(&st, L"BUTTON", L"Double-clic pour afficher une caméra seule (sinon un seul clic)",
                           WS_TABSTOP | BS_AUTOCHECKBOX, IDC_DOUBLECLICK);
     SendMessageW(st.doubleClick, BM_SETCHECK, settings.focusDoubleClick ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -211,6 +216,110 @@ bool ShowSettingsDialog(HWND owner, AppSettings& settings) {
     DeleteObject(st.font);
     if (owner) SetForegroundWindow(owner);
     return st.saved;
+}
+
+// ---------------------------------------------------------------- "Performances" widget
+
+namespace {
+
+struct PerfDialogState { bool done = false, ok = false; };
+
+LRESULT CALLBACK PerfProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<PerfDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+    } else if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
+        st->ok = LOWORD(wp) == IDOK;
+        st->done = true;
+        return 0;
+    } else if (msg == WM_CLOSE) {
+        st->done = true;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+}  // namespace
+
+bool ShowPerfDialog(HWND owner, PerfConfig& config) {
+    static bool registered = false;
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    if (!registered) {
+        WNDCLASSEXW wc = {sizeof(wc)};
+        wc.lpfnWndProc = PerfProc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"HibouPerf";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    int dpi = owner ? int(GetDpiForWindow(owner)) : 96;
+    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
+    NONCLIENTMETRICSW ncm = {sizeof(ncm)};
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi);
+    HFONT font = CreateFontIndirectW(&ncm.lfMessageFont);
+
+    PerfDialogState st;
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    const int width = S(360), margin = S(16), rowH = S(25), noteH = S(50), bw = S(100), bh = S(28);
+    const int height = margin + S(22) + PERF_ITEM_COUNT * rowH + S(8) + rowH + S(8) + noteH + S(8) + bh + margin;
+    RECT r = {0, 0, width, height};
+    AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_DLGMODALFRAME, dpi);
+    RECT ro;
+    if (owner) GetWindowRect(owner, &ro); else SystemParametersInfoW(SPI_GETWORKAREA, 0, &ro, 0);
+    int w = r.right - r.left, h = r.bottom - r.top;
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HibouPerf", L"Widget Performances", style,
+                                ro.left + (ro.right - ro.left - w) / 2, ro.top + (ro.bottom - ro.top - h) / 2, w, h,
+                                owner, nullptr, inst, &st);
+    int y = margin;
+    auto make = [&](const wchar_t* cls, const wchar_t* t, DWORD s, int id, int x, int cw, int ch) {
+        HWND c = CreateWindowExW(0, cls, t, WS_CHILD | WS_VISIBLE | s, x, y, cw, ch, hwnd, (HMENU)(INT_PTR)id, inst, nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+        return c;
+    };
+    auto check = [&](const wchar_t* t, int id, bool on) {
+        HWND c = make(L"BUTTON", t, WS_TABSTOP | BS_AUTOCHECKBOX, id, margin, width - 2 * margin, S(22));
+        SendMessageW(c, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+        y += rowH;
+        return c;
+    };
+    make(L"STATIC", L"Informations à afficher :", 0, 300, margin, width - 2 * margin, S(20));
+    y += S(22);
+    HWND items[PERF_ITEM_COUNT];
+    for (int i = 0; i < PERF_ITEM_COUNT; i++) items[i] = check(PerfItemName(i), 400 + i, (config.items >> i) & 1);
+    y += S(8);
+    HWND bars = check(L"Barres de progression (0 à 100 %)", 450, config.bars);
+    y += S(8);
+    make(L"STATIC", L"La température du CPU n'est lisible sous Windows que si HWiNFO (option « Shared Memory Support ») ou Core Temp est ouvert.", 0, 301,
+         margin, width - 2 * margin, noteH);
+    y += noteH + S(8);
+    make(L"BUTTON", L"Enregistrer", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, width - margin - 2 * bw - S(8), bw, bh);
+    make(L"BUTTON", L"Annuler", WS_TABSTOP, IDCANCEL, width - margin - bw, bw, bh);
+
+    if (owner) EnableWindow(owner, FALSE);
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    SetFocus(items[0]);
+    MSG m;
+    while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+        if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) { st.done = true; continue; }
+        if (!IsDialogMessageW(hwnd, &m)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    if (st.ok) {
+        config.items = 0;
+        for (int i = 0; i < PERF_ITEM_COUNT; i++)
+            if (SendMessageW(items[i], BM_GETCHECK, 0, 0) == BST_CHECKED) config.items |= 1u << i;
+        config.bars = SendMessageW(bars, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    }
+    if (owner) EnableWindow(owner, TRUE);
+    DestroyWindow(hwnd);
+    DeleteObject(font);
+    if (owner) SetForegroundWindow(owner);
+    return st.ok;
 }
 
 // ---------------------------------------------------------------- one-line text prompt

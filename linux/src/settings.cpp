@@ -59,6 +59,12 @@ AppSettings LoadSettings() {
     s.focusDoubleClick = q.value("FocusDoubleClick", 0).toInt() != 0;
     q.endGroup();
 
+    q.beginGroup("Performances");
+    s.perf.enabled = q.value("Enabled", 0).toInt() != 0;
+    s.perf.items = q.value("Items", kPerfDefaultItems).toUInt();
+    s.perf.bars = q.value("Bars", 1).toInt() != 0;
+    q.endGroup();
+
     // Camera layouts.
     std::vector<int> enabled = EnabledChannels(s.dvr);
     q.beginGroup("Layouts");
@@ -67,6 +73,7 @@ AppSettings LoadSettings() {
         CameraLayout l;
         if (CameraLayout::Parse(q.value("L" + QString::number(i), "").toString().toStdWString(), l)) {
             l.Prune(enabled);
+            if (!s.perf.enabled) l.Remove(kPerfWidget);
             s.layouts.layouts.push_back(l);
         }
     }
@@ -113,6 +120,12 @@ void SaveSettings(const AppSettings& s) {
         q.setValue("FocusDoubleClick", s.focusDoubleClick ? 1 : 0);
         q.endGroup();
 
+        q.beginGroup("Performances");
+        q.setValue("Enabled", s.perf.enabled ? 1 : 0);
+        q.setValue("Items", s.perf.items);
+        q.setValue("Bars", s.perf.bars ? 1 : 0);
+        q.endGroup();
+
         q.remove("Layouts");  // rewrite the whole section
         q.beginGroup("Layouts");
         const auto& ls = s.layouts.layouts;
@@ -125,6 +138,11 @@ void SaveSettings(const AppSettings& s) {
         q.sync();
     }
     QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner);
+}
+
+void UpdateLayouts(const AppSettings& before, AppSettings& edited) {
+    edited.layouts.UpdateChannels(EnabledChannels(before.dvr), EnabledChannels(edited.dvr));
+    if (edited.perf.enabled != before.perf.enabled) edited.layouts.EnablePerfWidget(edited.perf.enabled);
 }
 
 std::vector<int> EnabledChannels(const DvrConfig& c) {

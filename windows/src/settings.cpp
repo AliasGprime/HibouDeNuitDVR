@@ -12,6 +12,7 @@ namespace {
 const wchar_t* kSection = L"DVR";
 const wchar_t* kApp = L"Application";
 const wchar_t* kLayouts = L"Layouts";
+const wchar_t* kPerf = L"Performances";
 
 bool CanWriteIn(const std::wstring& dir) {
     std::wstring probe = dir + L"\\.hibou_write_test";
@@ -121,6 +122,9 @@ AppSettings LoadSettings() {
     s.window.bottom = ReadInt(p, kApp, L"WindowBottom", 0);
     s.maximized = ReadInt(p, kApp, L"Maximized", 0) != 0;
     s.focusDoubleClick = ReadInt(p, kApp, L"FocusDoubleClick", 0) != 0;
+    s.perf.enabled = ReadInt(p, kPerf, L"Enabled", 0) != 0;
+    s.perf.items = unsigned(ReadInt(p, kPerf, L"Items", int(kPerfDefaultItems)));
+    s.perf.bars = ReadInt(p, kPerf, L"Bars", 1) != 0;
     // Camera layouts.
     std::vector<int> enabled = EnabledChannels(s.dvr);
     int count = ReadInt(p, kLayouts, L"Count", 0);
@@ -128,6 +132,7 @@ AppSettings LoadSettings() {
         CameraLayout l;
         if (CameraLayout::Parse(ReadStr(p, kLayouts, (L"L" + std::to_wstring(i)).c_str(), L""), l)) {
             l.Prune(enabled);
+            if (!s.perf.enabled) l.Remove(kPerfWidget);
             s.layouts.layouts.push_back(l);
         }
     }
@@ -168,6 +173,9 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kApp, L"WindowBottom", std::to_wstring(s.window.bottom));
     WriteStr(p, kApp, L"Maximized", s.maximized ? L"1" : L"0");
     WriteStr(p, kApp, L"FocusDoubleClick", s.focusDoubleClick ? L"1" : L"0");
+    WriteStr(p, kPerf, L"Enabled", s.perf.enabled ? L"1" : L"0");
+    WriteStr(p, kPerf, L"Items", std::to_wstring(s.perf.items));
+    WriteStr(p, kPerf, L"Bars", s.perf.bars ? L"1" : L"0");
     WritePrivateProfileStringW(kLayouts, nullptr, nullptr, p.c_str());  // rewrite the whole section
     const auto& ls = s.layouts.layouts;
     WriteStr(p, kLayouts, L"Count", std::to_wstring(ls.size()));
@@ -175,6 +183,11 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kLayouts, L"LastLandscape", std::to_wstring(s.layouts.lastLandscape));
     WriteStr(p, kLayouts, L"LastPortrait", std::to_wstring(s.layouts.lastPortrait));
     for (size_t i = 0; i < ls.size(); i++) WriteStr(p, kLayouts, (L"L" + std::to_wstring(i)).c_str(), ls[i].Serialize());
+}
+
+void UpdateLayouts(const AppSettings& before, AppSettings& edited) {
+    edited.layouts.UpdateChannels(EnabledChannels(before.dvr), EnabledChannels(edited.dvr));
+    if (edited.perf.enabled != before.perf.enabled) edited.layouts.EnablePerfWidget(edited.perf.enabled);
 }
 
 std::vector<int> EnabledChannels(const DvrConfig& c) {

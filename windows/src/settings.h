@@ -4,6 +4,7 @@
 #pragma once
 #include "dvr_client.h"
 #include "layout.h"
+#include "perf.h"
 
 struct AppSettings {
     DvrConfig dvr;
@@ -14,10 +15,14 @@ struct AppSettings {
     bool maximized = false;
     bool focusDoubleClick = false; // show a camera alone on double-click instead of a single click
     LayoutSet layouts;             // camera layouts ([Layouts] section)
+    PerfConfig perf;               // "Performances" widget ([Performances] section)
 };
 
 // Enabled cameras (0-based), in order.
 std::vector<int> EnabledChannels(const DvrConfig& c);
+
+// After the settings dialog: brings `edited.layouts` in line with the cameras and widget now enabled.
+void UpdateLayouts(const AppSettings& before, AppSettings& edited);
 
 std::wstring SettingsPath();
 AppSettings LoadSettings();

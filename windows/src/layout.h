@@ -6,10 +6,13 @@
 #include <string>
 #include <vector>
 
+// Cell occupied by the "Performances" widget instead of a camera (Windows and Linux only).
+constexpr int kPerfWidget = 100;
+
 enum class Orientation { None = 0, Landscape = 1, Portrait = 2 };
 
 struct CameraCell {
-    int channel;     // 0-based DVR channel
+    int channel;     // 0-based DVR channel, or kPerfWidget
     int col, row;    // top-left cell
     int w, h;        // size in cells
 };
@@ -36,7 +39,7 @@ struct CameraLayout {
     void Remove(int channel);
     // Changes the grid size; cameras that no longer fit are shrunk, or removed when they start outside.
     void Resize(int cols, int rows);
-    // Drops cameras that are not in `enabled` (and duplicates/invalid cells).
+    // Drops cameras that are not in `enabled` (and duplicates/invalid cells). Keeps the widget.
     void Prune(const std::vector<int>& enabled);
 
     // "orientation|cols|rows|ch:col,row,w,h;...|name" (name last: it may contain anything but a newline).
@@ -63,4 +66,6 @@ struct LayoutSet {
     static LayoutSet Defaults(const std::vector<int>& channels);
     // After the camera settings changed: removes disabled cameras, adds newly enabled ones.
     void UpdateChannels(const std::vector<int>& before, const std::vector<int>& after);
+    // Widget turned on: placed in the current layout unless one already has it. Off: removed from all.
+    void EnablePerfWidget(bool on);
 };

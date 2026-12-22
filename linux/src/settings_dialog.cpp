@@ -57,11 +57,14 @@ bool ShowSettingsDialog(QWidget* parent, AppSettings& settings) {
     rebuild();
     QObject::connect(channels, &QSpinBox::valueChanged, &dlg, [&] { rebuild(); });
 
+    auto* perf = new QCheckBox("Widget « Performances » (état de l'ordinateur)");
+    perf->setChecked(settings.perf.enabled);
     auto* doubleClick = new QCheckBox("Double-clic pour afficher une caméra seule (sinon un seul clic)");
     doubleClick->setChecked(settings.focusDoubleClick);
     auto* updates = new QCheckBox("Vérifier les mises à jour au démarrage");
     updates->setChecked(settings.checkUpdates);
     root->addSpacing(6);
+    root->addWidget(perf);
     root->addWidget(doubleClick);
     root->addWidget(updates);
 
@@ -86,8 +89,38 @@ bool ShowSettingsDialog(QWidget* parent, AppSettings& settings) {
     for (int ch = 0; ch < e.dvr.channels; ch++) if (!enabled[ch]) e.dvr.disabled.insert(ch);
     e.checkUpdates = updates->isChecked();
     e.focusDoubleClick = doubleClick->isChecked();
+    e.perf.enabled = perf->isChecked();
     e.configured = true;
     settings = e;
+    return true;
+}
+
+bool ShowPerfDialog(QWidget* parent, PerfConfig& config) {
+    QDialog dlg(parent);
+    dlg.setWindowTitle("Widget Performances");
+    auto* root = new QVBoxLayout(&dlg);
+    root->addWidget(new QLabel("Informations à afficher :"));
+    QCheckBox* items[PERF_ITEM_COUNT];
+    for (int i = 0; i < PERF_ITEM_COUNT; i++) {
+        items[i] = new QCheckBox(QString::fromWCharArray(PerfItemName(i)));
+        items[i]->setChecked((config.items >> i) & 1);
+        root->addWidget(items[i]);
+    }
+    root->addSpacing(8);
+    auto* bars = new QCheckBox("Barres de progression (0 à 100 %)");
+    bars->setChecked(config.bars);
+    root->addWidget(bars);
+    auto* buttons = new QDialogButtonBox;
+    buttons->addButton("Enregistrer", QDialogButtonBox::AcceptRole)->setDefault(true);
+    buttons->addButton("Annuler", QDialogButtonBox::RejectRole);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    root->addSpacing(6);
+    root->addWidget(buttons);
+    if (dlg.exec() != QDialog::Accepted) return false;
+    config.items = 0;
+    for (int i = 0; i < PERF_ITEM_COUNT; i++) if (items[i]->isChecked()) config.items |= 1u << i;
+    config.bars = bars->isChecked();
     return true;
 }
 

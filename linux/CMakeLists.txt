@@ -17,12 +17,12 @@ set(FFMPEG_PREFIX "" CACHE PATH "Static minimal FFmpeg (include/ and lib/libavco
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network)
 
-# Shared with the Windows app: layout model and missing-frame detection.
+# Shared with the Windows app: layout model, missing-frame detection, "Performances" widget.
 set(SHARED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../windows/src")
 
 add_executable(hiboudenuitdvr
   src/main.cpp src/dvr_client.cpp src/video_channel.cpp src/settings.cpp src/settings_dialog.cpp
-  src/updater.cpp src/desktop.cpp ${SHARED_DIR}/layout.cpp)
+  src/updater.cpp src/desktop.cpp src/perf_source.cpp ${SHARED_DIR}/layout.cpp ${SHARED_DIR}/perf.cpp)
 qt_add_resources(hiboudenuitdvr "icon" PREFIX "/" BASE res FILES res/hiboudenuitdvr.png)
 
 target_include_directories(hiboudenuitdvr PRIVATE src ${SHARED_DIR} "${FFMPEG_PREFIX}/include")
@@ -30,6 +30,6 @@ target_compile_definitions(hiboudenuitdvr PRIVATE APP_VERSION="${APP_VERSION}" Q
 target_compile_options(hiboudenuitdvr PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(hiboudenuitdvr PRIVATE
   Qt6::Widgets Qt6::Network
-  "${FFMPEG_PREFIX}/lib/libavcodec.a" "${FFMPEG_PREFIX}/lib/libavutil.a" pthread m)
+  "${FFMPEG_PREFIX}/lib/libavcodec.a" "${FFMPEG_PREFIX}/lib/libavutil.a" pthread m ${CMAKE_DL_LIBS})
 # FFmpeg is linked in: the program only needs glibc, libstdc++ and Qt 6 from the system.
 target_link_options(hiboudenuitdvr PRIVATE -Wl,--as-needed -s)

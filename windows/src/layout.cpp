@@ -97,7 +97,7 @@ void CameraLayout::Prune(const std::vector<int>& enabled) {
     cols = std::clamp(cols, 1, kMaxGrid);
     rows = std::clamp(rows, 1, kMaxGrid);
     for (auto c : cells) {
-        if (std::find(enabled.begin(), enabled.end(), c.channel) == enabled.end()) continue;
+        if (c.channel != kPerfWidget && std::find(enabled.begin(), enabled.end(), c.channel) == enabled.end()) continue;
         bool dup = false;
         for (const auto& k : kept) if (k.channel == c.channel) dup = true;
         if (dup) continue;
@@ -208,6 +208,15 @@ LayoutSet LayoutSet::Defaults(const std::vector<int>& channels) {
     s.lastLandscape = 0;
     s.lastPortrait = 1;
     return s;
+}
+
+void LayoutSet::EnablePerfWidget(bool on) {
+    bool placed = false;
+    for (auto& l : layouts) {
+        if (!on) l.Remove(kPerfWidget);
+        else if (l.Find(kPerfWidget)) placed = true;
+    }
+    if (on && !placed) Current().Add(kPerfWidget);
 }
 
 void LayoutSet::UpdateChannels(const std::vector<int>& before, const std::vector<int>& after) {
