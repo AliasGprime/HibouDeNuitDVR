@@ -1,6 +1,7 @@
 #include "settings_dialog.h"
 
 #include <QCheckBox>
+#include <QColorDialog>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -60,12 +61,15 @@ bool ShowSettingsDialog(QWidget* parent, AppSettings& settings) {
 
     auto* perf = new QCheckBox("Widget « Performances » (état de l'ordinateur)");
     perf->setChecked(settings.perf.enabled);
+    auto* hideText = new QCheckBox("Masquer les textes sur les images (nom, images/s)");
+    hideText->setChecked(settings.hideText);
     auto* doubleClick = new QCheckBox("Double-clic pour afficher une caméra seule (sinon un seul clic)");
     doubleClick->setChecked(settings.focusDoubleClick);
     auto* updates = new QCheckBox("Vérifier les mises à jour au démarrage");
     updates->setChecked(settings.checkUpdates);
     root->addSpacing(6);
     root->addWidget(perf);
+    root->addWidget(hideText);
     root->addWidget(doubleClick);
     root->addWidget(updates);
 
@@ -89,6 +93,7 @@ bool ShowSettingsDialog(QWidget* parent, AppSettings& settings) {
     e.dvr.disabled.clear();
     for (int ch = 0; ch < e.dvr.channels; ch++) if (!enabled[ch]) e.dvr.disabled.insert(ch);
     e.checkUpdates = updates->isChecked();
+    e.hideText = hideText->isChecked();
     e.focusDoubleClick = doubleClick->isChecked();
     e.perf.enabled = perf->isChecked();
     e.configured = true;
@@ -135,6 +140,29 @@ bool ShowPerfDialog(QWidget* parent, PerfConfig& config) {
     auto* bars = new QCheckBox("Barres de progression (0 à 100 %)");
     bars->setChecked(config.bars);
     root->addWidget(bars);
+    QColor background = QColor::fromRgb(QRgb(config.background));
+    auto* colors = new QHBoxLayout;
+    auto* choose = new QPushButton("Couleur du fond…");
+    auto* swatch = new QLabel;
+    auto* black = new QPushButton("Noir");
+    choose->setAutoDefault(false);
+    black->setAutoDefault(false);
+    swatch->setFixedWidth(40);
+    colors->addWidget(choose);
+    colors->addWidget(swatch);
+    colors->addWidget(black);
+    colors->addStretch();
+    root->addLayout(colors);
+    auto setBackground = [&background, swatch](const QColor& c) {
+        background = c;
+        swatch->setStyleSheet("background-color: " + c.name() + "; border: 1px solid gray;");
+    };
+    setBackground(background);
+    QObject::connect(choose, &QPushButton::clicked, &dlg, [&] {
+        QColor c = QColorDialog::getColor(background, &dlg, "Couleur du fond du widget");
+        if (c.isValid()) setBackground(c);
+    });
+    QObject::connect(black, &QPushButton::clicked, &dlg, [&] { setBackground(Qt::black); });
     auto* buttons = new QDialogButtonBox;
     buttons->addButton("Enregistrer", QDialogButtonBox::AcceptRole)->setDefault(true);
     buttons->addButton("Annuler", QDialogButtonBox::RejectRole);
@@ -151,6 +179,7 @@ bool ShowPerfDialog(QWidget* parent, PerfConfig& config) {
         if (list->item(row)->checkState() == Qt::Checked) config.items |= 1u << i;
     }
     config.bars = bars->isChecked();
+    config.background = background.rgb() & 0xFFFFFF;
     return true;
 }
 

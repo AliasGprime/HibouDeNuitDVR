@@ -121,6 +121,7 @@ AppSettings LoadSettings() {
     s.window.right = ReadInt(p, kApp, L"WindowRight", 0);
     s.window.bottom = ReadInt(p, kApp, L"WindowBottom", 0);
     s.maximized = ReadInt(p, kApp, L"Maximized", 0) != 0;
+    s.hideText = ReadInt(p, kApp, L"HideText", 0) != 0;
     s.focusDoubleClick = ReadInt(p, kApp, L"FocusDoubleClick", 0) != 0;
     s.perf.enabled = ReadInt(p, kPerf, L"Enabled", 0) != 0;
     s.perf.items = unsigned(ReadInt(p, kPerf, L"Items", int(kPerfDefaultItems)));
@@ -128,6 +129,7 @@ AppSettings LoadSettings() {
     std::string digits;
     for (wchar_t c : order) digits += c < 128 ? char(c) : ' ';
     s.perf.order = ParsePerfOrder(digits);
+    s.perf.background = unsigned(ReadInt(p, kPerf, L"Background", 0)) & 0xFFFFFF;
     s.perf.bars = ReadInt(p, kPerf, L"Bars", 1) != 0;
     // Camera layouts.
     std::vector<int> enabled = EnabledChannels(s.dvr);
@@ -176,11 +178,13 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kApp, L"WindowRight", std::to_wstring(s.window.right));
     WriteStr(p, kApp, L"WindowBottom", std::to_wstring(s.window.bottom));
     WriteStr(p, kApp, L"Maximized", s.maximized ? L"1" : L"0");
+    WriteStr(p, kApp, L"HideText", s.hideText ? L"1" : L"0");
     WriteStr(p, kApp, L"FocusDoubleClick", s.focusDoubleClick ? L"1" : L"0");
     WriteStr(p, kPerf, L"Enabled", s.perf.enabled ? L"1" : L"0");
     WriteStr(p, kPerf, L"Items", std::to_wstring(s.perf.items));
     std::string order = PerfOrderText(s.perf.order);
     WriteStr(p, kPerf, L"Order", std::wstring(order.begin(), order.end()));
+    WriteStr(p, kPerf, L"Background", std::to_wstring(s.perf.background));
     WriteStr(p, kPerf, L"Bars", s.perf.bars ? L"1" : L"0");
     WritePrivateProfileStringW(kLayouts, nullptr, nullptr, p.c_str());  // rewrite the whole section
     const auto& ls = s.layouts.layouts;

@@ -2,11 +2,12 @@
 #include "util.h"
 
 #include <commctrl.h>
+#include <commdlg.h>
 #include <vector>
 
 namespace {
 
-enum { IDC_HOST = 100, IDC_PORT, IDC_USER, IDC_PASS, IDC_CHANNELS, IDC_UPDATES, IDC_DOUBLECLICK, IDC_PERF, IDC_CHECK0 = 200, IDC_LABEL0 = 300 };
+enum { IDC_HOST = 100, IDC_PORT, IDC_USER, IDC_PASS, IDC_CHANNELS, IDC_UPDATES, IDC_DOUBLECLICK, IDC_PERF, IDC_HIDETEXT, IDC_CHECK0 = 200, IDC_LABEL0 = 300 };
 
 struct DialogState {
     AppSettings* settings = nullptr;
@@ -16,7 +17,7 @@ struct DialogState {
     HFONT font = nullptr;
     int dpi = 96;
     HWND hwnd = nullptr;
-    HWND host = nullptr, port = nullptr, user = nullptr, pass = nullptr, channels = nullptr, updates = nullptr, doubleClick = nullptr, perf = nullptr;
+    HWND host = nullptr, port = nullptr, user = nullptr, pass = nullptr, channels = nullptr, updates = nullptr, doubleClick = nullptr, perf = nullptr, hideText = nullptr;
     HWND checksLabel = nullptr, save = nullptr, cancel = nullptr;
     std::vector<HWND> checks;
     bool enabled[16];
@@ -81,6 +82,8 @@ void Layout(DialogState* st) {
     y += int((st->checks.size() + 3) / 4) * S(st, 24) + gap;
     MoveWindow(st->perf, margin, y, width - 2 * margin, S(st, 22), TRUE);
     y += S(st, 22) + S(st, 4);
+    MoveWindow(st->hideText, margin, y, width - 2 * margin, S(st, 22), TRUE);
+    y += S(st, 22) + S(st, 4);
     MoveWindow(st->doubleClick, margin, y, width - 2 * margin, S(st, 22), TRUE);
     y += S(st, 22) + S(st, 4);
     MoveWindow(st->updates, margin, y, width - 2 * margin, S(st, 22), TRUE);
@@ -109,6 +112,7 @@ void Save(DialogState* st) {
     e.dvr.disabled.clear();
     for (int ch = 0; ch < e.dvr.channels; ch++) if (!st->enabled[ch]) e.dvr.disabled.insert(ch);
     e.checkUpdates = SendMessageW(st->updates, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    e.hideText = SendMessageW(st->hideText, BM_GETCHECK, 0, 0) == BST_CHECKED;
     e.focusDoubleClick = SendMessageW(st->doubleClick, BM_GETCHECK, 0, 0) == BST_CHECKED;
     e.perf.enabled = SendMessageW(st->perf, BM_GETCHECK, 0, 0) == BST_CHECKED;
     e.configured = true;
@@ -182,6 +186,8 @@ bool ShowSettingsDialog(HWND owner, AppSettings& settings) {
     st.checksLabel = Make(&st, L"STATIC", L"Caméras actives (décocher pour ne rien recevoir)", 0, IDC_LABEL0 + 5);
     st.perf = Make(&st, L"BUTTON", L"Widget « Performances » (état de l'ordinateur)", WS_TABSTOP | BS_AUTOCHECKBOX, IDC_PERF);
     SendMessageW(st.perf, BM_SETCHECK, settings.perf.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    st.hideText = Make(&st, L"BUTTON", L"Masquer les textes sur les images (nom, images/s)", WS_TABSTOP | BS_AUTOCHECKBOX, IDC_HIDETEXT);
+    SendMessageW(st.hideText, BM_SETCHECK, settings.hideText ? BST_CHECKED : BST_UNCHECKED, 0);
     st.doubleClick = Make(&st, L"BUTTON", L"Double-clic pour afficher une caméra seule (sinon un seul clic)",
                           WS_TABSTOP | BS_AUTOCHECKBOX, IDC_DOUBLECLICK);
     SendMessageW(st.doubleClick, BM_SETCHECK, settings.focusDoubleClick ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -222,13 +228,35 @@ bool ShowSettingsDialog(HWND owner, AppSettings& settings) {
 
 namespace {
 
-enum { IDC_PERF_LIST = 400, IDC_PERF_UP, IDC_PERF_DOWN };
+enum { IDC_PERF_LIST = 400, IDC_PERF_UP, IDC_PERF_DOWN, IDC_PERF_COLOR, IDC_PERF_BLACK, IDC_PERF_SWATCH };
 
 struct PerfDialogState {
     bool done = false, ok = false;
     HWND list = nullptr;
     int dragged = -1;   // row being dragged, -1 = none
+    HWND swatch = nullptr;
+    HBRUSH brush = nullptr;             // color of the swatch
+    unsigned background = 0;            // 0xRRGGBB
 };
+
+void SetPerfBackground(PerfDialogState* st, unsigned rgb) {
+    st->background = rgb;
+    if (st->brush) DeleteObject(st->brush);
+    st->brush = CreateSolidBrush(RGB(rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255));
+    if (st->swatch) InvalidateRect(st->swatch, nullptr, TRUE);
+}
+
+void ChoosePerfBackground(HWND owner, PerfDialogState* st) {
+    static COLORREF custom[16] = {RGB(0, 0, 0), RGB(19, 22, 28), RGB(16, 28, 48), RGB(18, 40, 26), RGB(48, 18, 22)};
+    unsigned c = st->background;
+    CHOOSECOLORW cc = {sizeof(cc)};
+    cc.hwndOwner = owner;
+    cc.rgbResult = RGB(c >> 16 & 255, c >> 8 & 255, c & 255);
+    cc.lpCustColors = custom;
+    cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+    if (ChooseColorW(&cc))
+        SetPerfBackground(st, unsigned(GetRValue(cc.rgbResult)) << 16 | unsigned(GetGValue(cc.rgbResult)) << 8 | GetBValue(cc.rgbResult));
+}
 
 int PerfRowItem(HWND list, int row) {
     LVITEMW it = {};
@@ -274,6 +302,14 @@ LRESULT CALLBACK PerfProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int row = ListView_GetNextItem(st->list, -1, LVNI_SELECTED);
         MovePerfRow(st->list, row, row + (LOWORD(wp) == IDC_PERF_UP ? -1 : 1));
         return 0;
+    } else if (msg == WM_COMMAND && LOWORD(wp) == IDC_PERF_COLOR) {
+        ChoosePerfBackground(hwnd, st);
+        return 0;
+    } else if (msg == WM_COMMAND && LOWORD(wp) == IDC_PERF_BLACK) {
+        SetPerfBackground(st, 0);
+        return 0;
+    } else if (msg == WM_CTLCOLORSTATIC && GetDlgCtrlID(HWND(lp)) == IDC_PERF_SWATCH) {
+        return LRESULT(st->brush);
     } else if (msg == WM_NOTIFY && reinterpret_cast<NMHDR*>(lp)->code == LVN_BEGINDRAG) {
         st->dragged = reinterpret_cast<NMLISTVIEW*>(lp)->iItem;
         SetCapture(hwnd);
@@ -330,7 +366,7 @@ bool ShowPerfDialog(HWND owner, PerfConfig& config) {
     DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     const int width = S(360), margin = S(16), rowH = S(25), noteH = S(50), bw = S(100), bh = S(28);
     const int listH = PERF_ITEM_COUNT * rowH + S(4);
-    const int height = margin + S(22) + listH + S(8) + bh + S(12) + rowH + S(8) + noteH + S(8) + bh + margin;
+    const int height = margin + S(22) + listH + S(8) + bh + S(12) + rowH + S(4) + bh + S(12) + noteH + S(8) + bh + margin;
     RECT r = {0, 0, width, height};
     AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_DLGMODALFRAME, dpi);
     RECT ro;
@@ -375,7 +411,12 @@ bool ShowPerfDialog(HWND owner, PerfConfig& config) {
     make(L"BUTTON", L"▼ Descendre", WS_TABSTOP, IDC_PERF_DOWN, margin + bw + S(8), bw, bh);
     y += bh + S(12);
     HWND bars = check(L"Barres de progression (0 à 100 %)", 450, config.bars);
-    y += S(8);
+    y += S(4);
+    SetPerfBackground(&st, config.background);
+    make(L"BUTTON", L"Couleur du fond…", WS_TABSTOP, IDC_PERF_COLOR, margin, S(130), bh);
+    st.swatch = make(L"STATIC", L"", WS_BORDER, IDC_PERF_SWATCH, margin + S(138), S(40), bh);
+    make(L"BUTTON", L"Noir", WS_TABSTOP, IDC_PERF_BLACK, margin + S(186), S(70), bh);
+    y += bh + S(12);
     make(L"STATIC", L"La température du CPU n'est lisible sous Windows que si HWiNFO (option « Shared Memory Support ») ou Core Temp est ouvert.", 0, 301,
          margin, width - 2 * margin, noteH);
     y += noteH + S(8);
@@ -403,9 +444,11 @@ bool ShowPerfDialog(HWND owner, PerfConfig& config) {
             if (ListView_GetCheckState(list, row)) config.items |= 1u << i;
         }
         config.bars = SendMessageW(bars, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        config.background = st.background;
     }
     if (owner) EnableWindow(owner, TRUE);
     DestroyWindow(hwnd);
+    DeleteObject(st.brush);
     DeleteObject(font);
     if (owner) SetForegroundWindow(owner);
     return st.ok;

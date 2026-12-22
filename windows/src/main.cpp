@@ -122,7 +122,6 @@ private:
     int ChannelAt(POINT pt);
     D2D1_RECT_F GearRect() const;
     D2D1_RECT_F RemoveButton(const D2D1_RECT_F& tile) const;
-    bool OnPerfGear(POINT pt);
     D2D1_RECT_F ResizeHandle(const D2D1_RECT_F& tile) const;
     std::vector<ToolItem> Toolbar(float& height);
     float Dp(float v) const { return v * float(dpi_) / 96.f; }
@@ -167,7 +166,7 @@ private:
     ComPtr<ID2D1Factory> d2d_;
     ComPtr<IDWriteFactory> dwrite_;
     ComPtr<ID2D1HwndRenderTarget> rt_;
-    ComPtr<ID2D1SolidColorBrush> white_, green_, shadow_, panel_, red_, accent_, ghost_, okFill_, badFill_, button_, dim_, card_, track_, orange_;
+    ComPtr<ID2D1SolidColorBrush> white_, green_, shadow_, panel_, red_, accent_, ghost_, okFill_, badFill_, button_, dim_, perfBrush_;
     ComPtr<ID2D1StrokeStyle> dash_;
     ComPtr<IDWriteTextFormat> labelFmt_, fpsFmt_, statusFmt_, gearFmt_, toolFmt_, hintFmt_, bigFmt_;
     int fmtDpi_ = 0;
@@ -487,14 +486,6 @@ D2D1_RECT_F App::RemoveButton(const D2D1_RECT_F& r) const {
     return {r.right - s - m, r.top + m, r.right - m, r.top + m + s};
 }
 
-// The widget's own settings button: top right corner of its tile (the remove button while editing).
-bool App::OnPerfGear(POINT pt) {
-    if (editing_ || ChannelAt(pt) != kPerfWidget) return false;
-    const CameraCell* c = Layout().Find(kPerfWidget);
-    if (focused_ < 0 && !c) return false;
-    return In(RemoveButton(focused_ >= 0 ? ToF(Client()) : CellRect(c->col, c->row, c->w, c->h)), pt);
-}
-
 D2D1_RECT_F App::ResizeHandle(const D2D1_RECT_F& r) const {
     float s = Dp(26);
     return {r.right - s, r.bottom - s, r.right, r.bottom};
@@ -555,9 +546,7 @@ bool App::CreateDeviceResources() {
     rt_->CreateSolidColorBrush(D2D1::ColorF(1.f, 0.3f, 0.3f, 0.35f), &badFill_);
     rt_->CreateSolidColorBrush(D2D1::ColorF(0.22f, 0.24f, 0.29f), &button_);
     rt_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.45f), &dim_);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0.075f, 0.085f, 0.11f), &card_);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.13f), &track_);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(1.f, 0.72f, 0.3f), &orange_);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::Black), &perfBrush_);
     return true;
 }
 
@@ -565,7 +554,7 @@ void App::DiscardDeviceResources() {
     for (Tile& t : tiles_) t.bitmap.Reset();
     white_.Reset(); green_.Reset(); shadow_.Reset(); panel_.Reset(); red_.Reset();
     accent_.Reset(); ghost_.Reset(); okFill_.Reset(); badFill_.Reset(); button_.Reset(); dim_.Reset();
-    card_.Reset(); track_.Reset(); orange_.Reset();
+    perfBrush_.Reset();
     rt_.Reset();
 }
 
@@ -621,15 +610,20 @@ void DrawShadowText(ID2D1RenderTarget* rt, const std::wstring& s, IDWriteTextFor
 void App::DrawPerf(const D2D1_RECT_F& r) {
     if (r.right - r.left < 4 || r.bottom - r.top < 4) return;
     rt_->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
-    rt_->FillRectangle(r, card_.Get());
+    const PerfColors colors = PerfPalette(settings_.perf.background);
+    auto brush = [this](unsigned argb) {
+        perfBrush_->SetColor(D2D1::ColorF(argb & 0xFFFFFF, float(argb >> 24) / 255.f));
+        return perfBrush_.Get();
+    };
+    rt_->FillRectangle(r, brush(0xFF000000 | settings_.perf.background));
+    const bool title = !settings_.hideText || editing_;
     float pad = Dp(6);
     D2D1_RECT_F label = {r.left + pad, r.top + pad / 2, r.right - pad, r.top + Dp(26)};
     std::wstring name = TileName(kPerfWidget);
-    rt_->DrawText(name.c_str(), UINT32(name.size()), labelFmt_.Get(), label, white_.Get());
-    if (!editing_) rt_->DrawText(L"\xE713", 1, gearFmt_.Get(), RemoveButton(r), dim_.Get());
+    if (title) rt_->DrawText(name.c_str(), UINT32(name.size()), labelFmt_.Get(), label, brush(colors.text));
 
     std::vector<PerfRow> rows = PerfRows(perf_.Latest(), settings_.perf);
-    D2D1_RECT_F a = {r.left + Dp(12), r.top + Dp(34), r.right - Dp(12), r.bottom - Dp(8)};
+    D2D1_RECT_F a = {r.left + Dp(12), r.top + Dp(title ? 34.f : 8.f), r.right - Dp(12), r.bottom - Dp(8)};
     PerfFit f = FitPerfRows(rows, a.right - a.left, a.bottom - a.top, Dp(30));
     if (f.font > 0 && f.font != perfFont_) {
         perfLeft_.Reset();
@@ -647,20 +641,20 @@ void App::DrawPerf(const D2D1_RECT_F& r) {
     float y = a.top + f.top;
     for (const auto& row : rows) {
         if (!perfLeft_ || !perfRight_) break;
-        ID2D1Brush* color = row.level == 2 ? red_.Get() : row.level == 1 ? orange_.Get() : row.level < 0 ? dim_.Get() : green_.Get();
+        unsigned color = row.level < 0 ? colors.dim : colors.level[row.level];
         D2D1_RECT_F line = {a.left, y, a.right, y + f.line};
-        rt_->DrawText(row.label.c_str(), UINT32(row.label.size()), perfLeft_.Get(), line, white_.Get());
-        rt_->DrawText(row.value.c_str(), UINT32(row.value.size()), perfRight_.Get(), line, color);
+        rt_->DrawText(row.label.c_str(), UINT32(row.label.size()), perfLeft_.Get(), line, brush(colors.text));
+        rt_->DrawText(row.value.c_str(), UINT32(row.value.size()), perfRight_.Get(), line, brush(color));
         y += f.line;
         if (row.fraction >= 0) {
             D2D1_RECT_F bar = {a.left, y, a.right, y + f.bar};
-            rt_->FillRoundedRectangle(D2D1::RoundedRect(bar, f.bar / 2, f.bar / 2), track_.Get());
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(bar, f.bar / 2, f.bar / 2), brush(colors.track));
             bar.right = a.left + (a.right - a.left) * float(row.fraction);
-            if (bar.right - bar.left >= 1) rt_->FillRoundedRectangle(D2D1::RoundedRect(bar, f.bar / 2, f.bar / 2), color);
+            if (bar.right - bar.left >= 1) rt_->FillRoundedRectangle(D2D1::RoundedRect(bar, f.bar / 2, f.bar / 2), brush(color));
             y += f.barRow;
         }
     }
-    if (rows.empty()) rt_->DrawText(L"Aucune information choisie", 26, toolFmt_.Get(), a, dim_.Get());
+    if (rows.empty()) rt_->DrawText(L"Aucune information choisie", 26, toolFmt_.Get(), a, brush(colors.dim));
     rt_->PopAxisAlignedClip();
 }
 
@@ -678,13 +672,16 @@ void App::DrawTile(int channel, const D2D1_RECT_F& r) {
     rt_->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
     float pad = Dp(6);
     D2D1_RECT_F labelRect = {r.left + pad, r.top + pad / 2, r.right - pad, r.top + Dp(26)};
-    DrawShadowText(rt_.Get(), TileName(channel), labelFmt_.Get(), labelRect,
-                   white_.Get(), shadow_.Get(), Dp(1));
+    // Names stay visible while editing the layout, and a decoder error is always reported.
+    if (!settings_.hideText || editing_)
+        DrawShadowText(rt_.Get(), TileName(channel), labelFmt_.Get(), labelRect,
+                       white_.Get(), shadow_.Get(), Dp(1));
     if (!editing_) {
         std::wstring fps;
         VideoChannel* vc = channels_[channel].get();
         ID2D1Brush* fpsBrush = green_.Get();
         if (vc && vc->decoderFailed) { fps = L"Erreur décodeur"; fpsBrush = red_.Get(); }
+        else if (settings_.hideText) {}
         else if (t.rxFps - t.fps > 2) fps = std::to_wstring(t.fps) + L" i/s (reçu " + std::to_wstring(t.rxFps) + L")";
         else if (client_) fps = std::to_wstring(t.fps) + L" i/s";
         DrawShadowText(rt_.Get(), fps, fpsFmt_.Get(), labelRect, fpsBrush, shadow_.Get(), Dp(1));
@@ -1057,14 +1054,13 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             ShowMenu(s);
             return 0;
         }
-        if (OnPerfGear(pt)) { OpenPerfSettings(); return 0; }
         if (!settings_.focusDoubleClick) ToggleFocus(ChannelAt(pt));
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
         if (editing_) return 0;
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (In(GearRect(), pt) || OnPerfGear(pt)) return 0;
+        if (In(GearRect(), pt)) return 0;
         // Double-click mode: a double-click on a camera shows it alone (or returns to the grid);
         // elsewhere (empty cell), it still toggles full screen.
         int ch = settings_.focusDoubleClick ? ChannelAt(pt) : -1;

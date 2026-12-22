@@ -33,7 +33,7 @@ On peut désactiver la vérification dans les réglages, ou ignorer une version 
 - Seules les caméras affichées sont demandées au DVR.
 - Toucher ou cliquer une caméra l'affiche seule ; Retour ou Échap revient à la grille. Un réglage permet d'exiger plutôt un double toucher ou un double-clic (pour ne pas agrandir une caméra par accident). Pendant ce temps, les autres caméras ne sont plus demandées au DVR.
 - Décodage H.264 sans tampon : chaque image est affichée dès qu'elle est décodée. Si le décodeur prend plus d'environ 330 ms de retard, l'application repart à la prochaine image clé plutôt que d'accumuler du délai.
-- Cadence affichée par caméra.
+- Cadence affichée par caméra. Sous Windows et Linux, un réglage masque tous les textes sur les images (noms des caméras et cadence).
 - Caméras désactivables dans les réglages : une caméra décochée n'est jamais demandée au DVR et n'utilise aucune bande passante.
 - Widget « Performances » (Windows et Linux) : une case de la disposition peut afficher l'état de l'ordinateur à la place d'une caméra.
 - Reconnexion automatique.
@@ -93,14 +93,14 @@ Au premier lancement, entre l'adresse du DVR, le port (9000), l'identifiant et l
 
 Tout est enregistré dès qu'on touche « Terminé ».
 
-**Widget « Performances »** (Windows et Linux) — il n'est pas affiché par défaut. Pour l'ajouter : modifier la disposition, cliquer une case vide, puis « Widget « Performances » » ; ou cocher le widget dans les réglages. Il se déplace, s'agrandit et se retire comme une caméra ; le décocher dans les réglages le retire de toutes les dispositions. Sa petite roue dentée (en haut à droite) permet de choisir ce qu'il affiche :
+**Widget « Performances »** (Windows et Linux) — il n'est pas affiché par défaut. Pour l'ajouter : modifier la disposition, cliquer une case vide, puis « Widget « Performances » » ; ou cocher le widget dans les réglages. Il se déplace, s'agrandit et se retire comme une caméra ; le décocher dans les réglages le retire de toutes les dispositions. Roue dentée en bas à droite (ou clic droit) → Widget Performances… permet de choisir ce qu'il affiche :
 
 - utilisation, température et fréquence du CPU ; mémoire RAM ;
 - utilisation, mémoire, température et consommation de la carte graphique ;
 - débit réseau, espace du disque système ;
 - barres de progression de 0 à 100 % sous les pourcentages.
 
-Dans la même fenêtre, glisser une ligne (ou les boutons « Monter » et « Descendre ») change l'ordre d'affichage.
+Dans la même fenêtre, glisser une ligne (ou les boutons « Monter » et « Descendre ») change l'ordre d'affichage, et « Couleur du fond… » change la couleur du widget (noir par défaut).
 
 Les valeurs passent à l'orange, puis au rouge, quand elles sont élevées. « n/d » veut dire que l'ordinateur ne fournit pas cette information :
 

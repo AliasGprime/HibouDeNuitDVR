@@ -56,6 +56,7 @@ AppSettings LoadSettings() {
     s.checkUpdates = q.value("CheckUpdates", 1).toInt() != 0;
     s.skippedVersion = q.value("SkippedVersion", "").toString();
     s.geometry = QByteArray::fromBase64(q.value("Geometry", "").toString().toLatin1());
+    s.hideText = q.value("HideText", 0).toInt() != 0;
     s.focusDoubleClick = q.value("FocusDoubleClick", 0).toInt() != 0;
     q.endGroup();
 
@@ -65,6 +66,7 @@ AppSettings LoadSettings() {
     // Same as "Disabled": QSettings may read the text back as a list.
     QVariant order = q.value("Order", "");
     s.perf.order = ParsePerfOrder(Std(order.typeId() == QMetaType::QStringList ? order.toStringList().join(',') : order.toString()));
+    s.perf.background = q.value("Background", 0).toUInt() & 0xFFFFFF;
     s.perf.bars = q.value("Bars", 1).toInt() != 0;
     q.endGroup();
 
@@ -120,6 +122,7 @@ void SaveSettings(const AppSettings& s) {
         q.setValue("CheckUpdates", s.checkUpdates ? 1 : 0);
         q.setValue("SkippedVersion", s.skippedVersion);
         q.setValue("Geometry", QString::fromLatin1(s.geometry.toBase64()));
+        q.setValue("HideText", s.hideText ? 1 : 0);
         q.setValue("FocusDoubleClick", s.focusDoubleClick ? 1 : 0);
         q.endGroup();
 
@@ -127,6 +130,7 @@ void SaveSettings(const AppSettings& s) {
         q.setValue("Enabled", s.perf.enabled ? 1 : 0);
         q.setValue("Items", s.perf.items);
         q.setValue("Order", Str(PerfOrderText(s.perf.order)));
+        q.setValue("Background", s.perf.background);
         q.setValue("Bars", s.perf.bars ? 1 : 0);
         q.endGroup();
 

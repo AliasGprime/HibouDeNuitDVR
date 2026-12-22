@@ -116,6 +116,12 @@ std::vector<PerfRow> PerfRows(const PerfSample& s, const PerfConfig& config) {
     return rows;
 }
 
+PerfColors PerfPalette(unsigned background) {
+    double luma = 0.299 * (background >> 16 & 255) + 0.587 * (background >> 8 & 255) + 0.114 * (background & 255);
+    if (luma < 128) return {0xFFFFFFFF, 0x8CFFFFFF, 0x38FFFFFF, {0xFFA0FFA0, 0xFFFFB84D, 0xFFFF7373}};
+    return {0xFF101010, 0x99000000, 0x30000000, {0xFF0A5C14, 0xFF7A3D00, 0xFFA00000}};
+}
+
 PerfFit FitPerfRows(const std::vector<PerfRow>& rows, float w, float h, float maxFont) {
     const float kBarRow = 0.45f;   // in text lines
     float units = 0;

@@ -16,6 +16,7 @@ struct AppSettings {
     QString skippedVersion;        // "ignore this version" from the update prompt
     QByteArray geometry;           // QWidget::saveGeometry()
     bool focusDoubleClick = false; // show a camera alone on double-click instead of a single click
+    bool hideText = false;         // no camera names nor frame rates on the pictures
     LayoutSet layouts;             // camera layouts ([Layouts] section)
     PerfConfig perf;               // "Performances" widget ([Performances] section)
 };

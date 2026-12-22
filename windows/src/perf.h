@@ -25,6 +25,7 @@ struct PerfConfig {
     unsigned items = kPerfDefaultItems;
     std::vector<int> order = DefaultPerfOrder();   // every item once, top to bottom
     bool bars = true;       // progress bars under the percentages
+    unsigned background = 0;   // 0xRRGGBB, black like the rest of the window
 };
 
 // Order as saved in the settings: "0,3,1,...". Parsing always gives every item once: unknown
@@ -54,6 +55,13 @@ struct PerfRow {
 
 // Lines to draw for the selected items.
 std::vector<PerfRow> PerfRows(const PerfSample& s, const PerfConfig& config);
+
+// Colors (0xAARRGGBB) that stay readable on the chosen background, light or dark.
+struct PerfColors {
+    unsigned text, dim, track;
+    unsigned level[3];      // normal, high, very high
+};
+PerfColors PerfPalette(unsigned background);
 
 // Sizes that make the rows fit in a w x h area.
 struct PerfFit {
