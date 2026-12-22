@@ -4,6 +4,32 @@
 #include <chrono>
 #include <cmath>
 #include <cwchar>
+#include <sstream>
+
+std::vector<int> DefaultPerfOrder() {
+    std::vector<int> v;
+    for (int i = 0; i < PERF_ITEM_COUNT; i++) v.push_back(i);
+    return v;
+}
+
+std::string PerfOrderText(const std::vector<int>& order) {
+    std::string s;
+    for (int i : order) s += (s.empty() ? "" : ",") + std::to_string(i);
+    return s;
+}
+
+std::vector<int> ParsePerfOrder(const std::string& text) {
+    std::vector<int> v;
+    auto add = [&](int i) {
+        if (i >= 0 && i < PERF_ITEM_COUNT && std::find(v.begin(), v.end(), i) == v.end()) v.push_back(i);
+    };
+    std::stringstream ss(text);
+    for (std::string item; std::getline(ss, item, ',');) {
+        try { add(std::stoi(item)); } catch (...) {}
+    }
+    for (int i : DefaultPerfOrder()) add(i);
+    return v;
+}
 
 const wchar_t* PerfItemName(int item) {
     switch (item) {
@@ -62,7 +88,7 @@ std::wstring Rate(double bytes) {
 
 std::vector<PerfRow> PerfRows(const PerfSample& s, const PerfConfig& config) {
     std::vector<PerfRow> rows;
-    for (int i = 0; i < PERF_ITEM_COUNT; i++) {
+    for (int i : config.order) {
         if (!(config.items & (1u << i))) continue;
         switch (i) {
         case PERF_CPU: rows.push_back(Percent(L"CPU", s.cpuLoad)); break;

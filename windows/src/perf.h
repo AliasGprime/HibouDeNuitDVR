@@ -16,12 +16,21 @@ enum PerfItem { PERF_CPU = 0, PERF_CPU_TEMP, PERF_CPU_FREQ, PERF_RAM, PERF_GPU, 
 constexpr unsigned kPerfDefaultItems = 1u << PERF_CPU | 1u << PERF_CPU_TEMP | 1u << PERF_RAM | 1u << PERF_GPU |
                                        1u << PERF_VRAM | 1u << PERF_GPU_TEMP;
 
+// All items, in their original order.
+std::vector<int> DefaultPerfOrder();
+
 // What the user chose for the widget ([Performances] section of the settings).
 struct PerfConfig {
     bool enabled = false;
     unsigned items = kPerfDefaultItems;
+    std::vector<int> order = DefaultPerfOrder();   // every item once, top to bottom
     bool bars = true;       // progress bars under the percentages
 };
+
+// Order as saved in the settings: "0,3,1,...". Parsing always gives every item once: unknown
+// numbers and duplicates are dropped, missing items (added by a newer version) go at the end.
+std::string PerfOrderText(const std::vector<int>& order);
+std::vector<int> ParsePerfOrder(const std::string& text);
 
 // Full name of an item, for the settings dialog.
 const wchar_t* PerfItemName(int item);

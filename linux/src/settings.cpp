@@ -62,6 +62,9 @@ AppSettings LoadSettings() {
     q.beginGroup("Performances");
     s.perf.enabled = q.value("Enabled", 0).toInt() != 0;
     s.perf.items = q.value("Items", kPerfDefaultItems).toUInt();
+    // Same as "Disabled": QSettings may read the text back as a list.
+    QVariant order = q.value("Order", "");
+    s.perf.order = ParsePerfOrder(Std(order.typeId() == QMetaType::QStringList ? order.toStringList().join(',') : order.toString()));
     s.perf.bars = q.value("Bars", 1).toInt() != 0;
     q.endGroup();
 
@@ -123,6 +126,7 @@ void SaveSettings(const AppSettings& s) {
         q.beginGroup("Performances");
         q.setValue("Enabled", s.perf.enabled ? 1 : 0);
         q.setValue("Items", s.perf.items);
+        q.setValue("Order", Str(PerfOrderText(s.perf.order)));
         q.setValue("Bars", s.perf.bars ? 1 : 0);
         q.endGroup();
 

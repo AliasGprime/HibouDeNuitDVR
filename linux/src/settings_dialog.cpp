@@ -8,6 +8,7 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QVBoxLayout>
@@ -99,13 +100,37 @@ bool ShowPerfDialog(QWidget* parent, PerfConfig& config) {
     QDialog dlg(parent);
     dlg.setWindowTitle("Widget Performances");
     auto* root = new QVBoxLayout(&dlg);
-    root->addWidget(new QLabel("Informations à afficher :"));
-    QCheckBox* items[PERF_ITEM_COUNT];
-    for (int i = 0; i < PERF_ITEM_COUNT; i++) {
-        items[i] = new QCheckBox(QString::fromWCharArray(PerfItemName(i)));
-        items[i]->setChecked((config.items >> i) & 1);
-        root->addWidget(items[i]);
+    root->addWidget(new QLabel("Informations à afficher (glisser une ligne pour changer l'ordre) :"));
+    auto* list = new QListWidget;
+    list->setDragDropMode(QAbstractItemView::InternalMove);
+    list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    for (int i : config.order) {
+        auto* item = new QListWidgetItem(QString::fromWCharArray(PerfItemName(i)), list);
+        item->setData(Qt::UserRole, i);
+        // Not a drop target itself: a dragged line goes between two lines, never onto one.
+        item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable | Qt::ItemIsDragEnabled);
+        item->setCheckState((config.items >> i) & 1 ? Qt::Checked : Qt::Unchecked);
     }
+    list->setCurrentRow(0);
+    list->setMinimumSize(list->sizeHintForColumn(0) + 40, list->sizeHintForRow(0) * PERF_ITEM_COUNT + 2 * list->frameWidth() + 2);
+    root->addWidget(list);
+    auto* moves = new QHBoxLayout;
+    auto* up = new QPushButton("▲ Monter");
+    auto* down = new QPushButton("▼ Descendre");
+    up->setAutoDefault(false);
+    down->setAutoDefault(false);
+    moves->addWidget(up);
+    moves->addWidget(down);
+    moves->addStretch();
+    root->addLayout(moves);
+    auto move = [list](int step) {
+        int row = list->currentRow(), to = row + step;
+        if (row < 0 || to < 0 || to >= list->count()) return;
+        list->insertItem(to, list->takeItem(row));
+        list->setCurrentRow(to);
+    };
+    QObject::connect(up, &QPushButton::clicked, &dlg, [move] { move(-1); });
+    QObject::connect(down, &QPushButton::clicked, &dlg, [move] { move(1); });
     root->addSpacing(8);
     auto* bars = new QCheckBox("Barres de progression (0 à 100 %)");
     bars->setChecked(config.bars);
@@ -119,7 +144,12 @@ bool ShowPerfDialog(QWidget* parent, PerfConfig& config) {
     root->addWidget(buttons);
     if (dlg.exec() != QDialog::Accepted) return false;
     config.items = 0;
-    for (int i = 0; i < PERF_ITEM_COUNT; i++) if (items[i]->isChecked()) config.items |= 1u << i;
+    config.order.clear();
+    for (int row = 0; row < list->count(); row++) {
+        int i = list->item(row)->data(Qt::UserRole).toInt();
+        config.order.push_back(i);
+        if (list->item(row)->checkState() == Qt::Checked) config.items |= 1u << i;
+    }
     config.bars = bars->isChecked();
     return true;
 }

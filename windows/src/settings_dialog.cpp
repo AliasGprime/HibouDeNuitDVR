@@ -222,7 +222,45 @@ bool ShowSettingsDialog(HWND owner, AppSettings& settings) {
 
 namespace {
 
-struct PerfDialogState { bool done = false, ok = false; };
+enum { IDC_PERF_LIST = 400, IDC_PERF_UP, IDC_PERF_DOWN };
+
+struct PerfDialogState {
+    bool done = false, ok = false;
+    HWND list = nullptr;
+    int dragged = -1;   // row being dragged, -1 = none
+};
+
+int PerfRowItem(HWND list, int row) {
+    LVITEMW it = {};
+    it.mask = LVIF_PARAM;
+    it.iItem = row;
+    ListView_GetItem(list, &it);
+    return int(it.lParam);
+}
+
+void SetPerfRow(HWND list, int row, int item, bool checked) {
+    LVITEMW it = {};
+    it.mask = LVIF_PARAM | LVIF_TEXT;
+    it.iItem = row;
+    it.lParam = item;
+    it.pszText = const_cast<wchar_t*>(PerfItemName(item));
+    ListView_SetItem(list, &it);
+    ListView_SetCheckState(list, row, checked);
+}
+
+// Moves a row to another position, one step at a time so that the others keep their order.
+void MovePerfRow(HWND list, int row, int to) {
+    if (row < 0 || to < 0 || to >= ListView_GetItemCount(list)) return;
+    while (row != to) {
+        int next = row + (to > row ? 1 : -1);
+        int a = PerfRowItem(list, row), b = PerfRowItem(list, next);
+        bool ca = ListView_GetCheckState(list, row) != 0, cb = ListView_GetCheckState(list, next) != 0;
+        SetPerfRow(list, row, b, cb);
+        SetPerfRow(list, next, a, ca);
+        row = next;
+    }
+    ListView_SetItemState(list, to, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+}
 
 LRESULT CALLBACK PerfProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<PerfDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -231,6 +269,34 @@ LRESULT CALLBACK PerfProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     } else if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
         st->ok = LOWORD(wp) == IDOK;
         st->done = true;
+        return 0;
+    } else if (msg == WM_COMMAND && (LOWORD(wp) == IDC_PERF_UP || LOWORD(wp) == IDC_PERF_DOWN)) {
+        int row = ListView_GetNextItem(st->list, -1, LVNI_SELECTED);
+        MovePerfRow(st->list, row, row + (LOWORD(wp) == IDC_PERF_UP ? -1 : 1));
+        return 0;
+    } else if (msg == WM_NOTIFY && reinterpret_cast<NMHDR*>(lp)->code == LVN_BEGINDRAG) {
+        st->dragged = reinterpret_cast<NMLISTVIEW*>(lp)->iItem;
+        SetCapture(hwnd);
+        SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+        return 0;
+    } else if (msg == WM_MOUSEMOVE && st->dragged >= 0) {
+        // The dragged line follows the mouse; above or below the list, it goes to the end.
+        POINT p = {short(LOWORD(lp)), short(HIWORD(lp))};
+        MapWindowPoints(hwnd, st->list, &p, 1);
+        RECT first = {};
+        ListView_GetItemRect(st->list, 0, &first, LVIR_BOUNDS);
+        int rowH = first.bottom > first.top ? first.bottom - first.top : 1;
+        int row = p.y < first.top ? 0 : int((p.y - first.top) / rowH);
+        int last = ListView_GetItemCount(st->list) - 1;
+        if (row > last) row = last;
+        MovePerfRow(st->list, st->dragged, row);
+        st->dragged = row;
+        return 0;
+    } else if (msg == WM_LBUTTONUP && st->dragged >= 0) {
+        ReleaseCapture();
+        return 0;
+    } else if (msg == WM_CAPTURECHANGED && st) {
+        st->dragged = -1;
         return 0;
     } else if (msg == WM_CLOSE) {
         st->done = true;
@@ -263,7 +329,8 @@ bool ShowPerfDialog(HWND owner, PerfConfig& config) {
     PerfDialogState st;
     DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     const int width = S(360), margin = S(16), rowH = S(25), noteH = S(50), bw = S(100), bh = S(28);
-    const int height = margin + S(22) + PERF_ITEM_COUNT * rowH + S(8) + rowH + S(8) + noteH + S(8) + bh + margin;
+    const int listH = PERF_ITEM_COUNT * rowH + S(4);
+    const int height = margin + S(22) + listH + S(8) + bh + S(12) + rowH + S(8) + noteH + S(8) + bh + margin;
     RECT r = {0, 0, width, height};
     AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_DLGMODALFRAME, dpi);
     RECT ro;
@@ -284,11 +351,29 @@ bool ShowPerfDialog(HWND owner, PerfConfig& config) {
         y += rowH;
         return c;
     };
-    make(L"STATIC", L"Informations à afficher :", 0, 300, margin, width - 2 * margin, S(20));
+    make(L"STATIC", L"Informations à afficher (glisser une ligne pour l'ordre) :", 0, 300, margin, width - 2 * margin, S(20));
     y += S(22);
-    HWND items[PERF_ITEM_COUNT];
-    for (int i = 0; i < PERF_ITEM_COUNT; i++) items[i] = check(PerfItemName(i), 400 + i, (config.items >> i) & 1);
-    y += S(8);
+    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_LISTVIEW_CLASSES};
+    InitCommonControlsEx(&icc);
+    HWND list = make(WC_LISTVIEWW, L"", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                     IDC_PERF_LIST, margin, width - 2 * margin, listH);
+    st.list = list;
+    ListView_SetExtendedListViewStyle(list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    LVCOLUMNW col = {};
+    col.mask = LVCF_WIDTH;
+    col.cx = width - 2 * margin - S(4);
+    ListView_InsertColumn(list, 0, &col);
+    for (int row = 0; row < int(config.order.size()); row++) {
+        LVITEMW it = {};
+        it.iItem = row;
+        ListView_InsertItem(list, &it);
+        SetPerfRow(list, row, config.order[size_t(row)], (config.items >> config.order[size_t(row)]) & 1);
+    }
+    ListView_SetItemState(list, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    y += listH + S(8);
+    make(L"BUTTON", L"▲ Monter", WS_TABSTOP, IDC_PERF_UP, margin, bw, bh);
+    make(L"BUTTON", L"▼ Descendre", WS_TABSTOP, IDC_PERF_DOWN, margin + bw + S(8), bw, bh);
+    y += bh + S(12);
     HWND bars = check(L"Barres de progression (0 à 100 %)", 450, config.bars);
     y += S(8);
     make(L"STATIC", L"La température du CPU n'est lisible sous Windows que si HWiNFO (option « Shared Memory Support ») ou Core Temp est ouvert.", 0, 301,
@@ -300,7 +385,7 @@ bool ShowPerfDialog(HWND owner, PerfConfig& config) {
     if (owner) EnableWindow(owner, FALSE);
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
-    SetFocus(items[0]);
+    SetFocus(list);
     MSG m;
     while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
         if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) { st.done = true; continue; }
@@ -311,8 +396,12 @@ bool ShowPerfDialog(HWND owner, PerfConfig& config) {
     }
     if (st.ok) {
         config.items = 0;
-        for (int i = 0; i < PERF_ITEM_COUNT; i++)
-            if (SendMessageW(items[i], BM_GETCHECK, 0, 0) == BST_CHECKED) config.items |= 1u << i;
+        config.order.clear();
+        for (int row = 0; row < ListView_GetItemCount(list); row++) {
+            int i = PerfRowItem(list, row);
+            config.order.push_back(i);
+            if (ListView_GetCheckState(list, row)) config.items |= 1u << i;
+        }
         config.bars = SendMessageW(bars, BM_GETCHECK, 0, 0) == BST_CHECKED;
     }
     if (owner) EnableWindow(owner, TRUE);

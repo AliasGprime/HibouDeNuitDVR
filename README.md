@@ -100,6 +100,8 @@ Tout est enregistré dès qu'on touche « Terminé ».
 - débit réseau, espace du disque système ;
 - barres de progression de 0 à 100 % sous les pourcentages.
 
+Dans la même fenêtre, glisser une ligne (ou les boutons « Monter » et « Descendre ») change l'ordre d'affichage.
+
 Les valeurs passent à l'orange, puis au rouge, quand elles sont élevées. « n/d » veut dire que l'ordinateur ne fournit pas cette information :
 
 - **Température du CPU sous Windows** : Windows ne la donne pas sans pilote spécial. Le widget la lit quand [HWiNFO](https://www.hwinfo.com/) (avec l'option « Shared Memory Support ») ou [Core Temp](https://www.alcpu.com/CoreTemp/) est ouvert. Sous Linux, elle vient directement du système.

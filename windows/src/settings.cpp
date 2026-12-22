@@ -124,6 +124,10 @@ AppSettings LoadSettings() {
     s.focusDoubleClick = ReadInt(p, kApp, L"FocusDoubleClick", 0) != 0;
     s.perf.enabled = ReadInt(p, kPerf, L"Enabled", 0) != 0;
     s.perf.items = unsigned(ReadInt(p, kPerf, L"Items", int(kPerfDefaultItems)));
+    std::wstring order = ReadStr(p, kPerf, L"Order", L"");
+    std::string digits;
+    for (wchar_t c : order) digits += c < 128 ? char(c) : ' ';
+    s.perf.order = ParsePerfOrder(digits);
     s.perf.bars = ReadInt(p, kPerf, L"Bars", 1) != 0;
     // Camera layouts.
     std::vector<int> enabled = EnabledChannels(s.dvr);
@@ -175,6 +179,8 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kApp, L"FocusDoubleClick", s.focusDoubleClick ? L"1" : L"0");
     WriteStr(p, kPerf, L"Enabled", s.perf.enabled ? L"1" : L"0");
     WriteStr(p, kPerf, L"Items", std::to_wstring(s.perf.items));
+    std::string order = PerfOrderText(s.perf.order);
+    WriteStr(p, kPerf, L"Order", std::wstring(order.begin(), order.end()));
     WriteStr(p, kPerf, L"Bars", s.perf.bars ? L"1" : L"0");
     WritePrivateProfileStringW(kLayouts, nullptr, nullptr, p.c_str());  // rewrite the whole section
     const auto& ls = s.layouts.layouts;
