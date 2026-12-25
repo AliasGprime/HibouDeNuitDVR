@@ -5,6 +5,7 @@
 // automatic reconnection, update check on GitHub.
 #include "dvr_client.h"
 #include "layout.h"
+#include "ptz_client.h"
 #include "settings.h"
 #include "settings_dialog.h"
 #include "updater.h"
@@ -36,8 +37,9 @@ namespace {
 
 enum MenuId {
     ID_SETTINGS = 1, ID_FULLSCREEN, ID_CHECK_UPDATES, ID_ABOUT, ID_QUIT, ID_EDIT_LAYOUT,
-    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS,
+    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_IPCAM_SETTINGS,
     ID_LAYOUT_BASE = 1000,   // + layout index
+    ID_FORMAT_BASE = 3000,   // + (channel + 1) * kPictureFormats + format; channel -1 = all
     ID_ADD_CAMERA = 2000,    // + channel (or kPerfWidget)
 };
 
@@ -59,6 +61,7 @@ struct Tile {
 };
 
 std::wstring TileName(int channel) {
+    if (channel == kIpCamera) return L"Caméra IP";
     return channel == kPerfWidget ? L"Performances" : L"Caméra " + std::to_wstring(channel + 1);
 }
 
@@ -78,7 +81,7 @@ public:
         PostMessageW(hwnd_, WM_APP_STATE, WPARAM(state), 0);
     }
     void OnFrame(int channel, std::vector<uint8_t>&& data, bool keyFrame) override {
-        if (channel >= 0 && channel < 16 && channels_[channel]) channels_[channel]->Submit(std::move(data), keyFrame);
+        if (channel >= 0 && channel < kMaxChannels && channels_[channel]) channels_[channel]->Submit(std::move(data), keyFrame);
     }
 
 private:
@@ -91,7 +94,11 @@ private:
     void ApplyLayout();
     void OpenSettings();
     void OpenPerfSettings();
+    void OpenIpCamSettings();
     void ToggleFocus(int channel);
+    bool PtzShown() const { return ptz_ && focused_ == kIpCamera && !editing_; }
+    PtzMove PtzAt(POINT pt);           // on-screen button under the mouse
+    void PtzHold(PtzMove move);        // turns the IP camera until PtzHold(None)
 
     // layouts
     CameraLayout& Layout() { return settings_.layouts.Current(); }
@@ -109,7 +116,8 @@ private:
 
     // window
     void ToggleFullscreen();
-    void ShowMenu(POINT screenPt);
+    void ShowMenu(POINT screenPt, int channel = -1);   // channel: camera under the mouse
+    void SetFormat(int channel, int format);           // channel -1: all the cameras
     void StartUpdateCheck(bool manual);
     void OnUpdateResult(UpdateInfo* info, bool manual);
     void SaveWindowPlacement();
@@ -135,13 +143,19 @@ private:
     void DrawTile(int channel, const D2D1_RECT_F& r);
     void DrawPerf(const D2D1_RECT_F& r);
     void DrawEditOverlay();
+    void DrawPtz();
 
     HWND hwnd_ = nullptr;
     int dpi_ = 96;
     AppSettings settings_;
     std::unique_ptr<DvrClient> client_;
-    std::array<std::unique_ptr<VideoChannel>, 16> channels_;
-    std::array<Tile, 16> tiles_;
+    std::array<std::unique_ptr<VideoChannel>, kMaxChannels> channels_;
+    std::unique_ptr<RtspClient> ipCam_;  // feeds channels_[kIpCamera]; declared after it: stopped first
+    std::unique_ptr<PtzClient> ptz_;     // turns and zooms the IP camera (XiongMai only)
+    PtzMove ptzHeld_ = PtzMove::None;
+    WPARAM ptzKey_ = 0;                // key holding the move, 0 = mouse
+    ULONGLONG ptzMouseAt_ = 0;         // the buttons hide when the mouse rests
+    std::array<Tile, kMaxChannels> tiles_;
     PerfMonitor perf_;                 // "Performances" widget
     std::set<int> streaming_;          // channels currently requested from the DVR
     int focused_ = -1;                 // channel shown alone, -1 = layout
@@ -157,6 +171,8 @@ private:
 
     std::mutex stateLock_;
     std::wstring stateMsg_;
+    std::wstring ptzError_;
+    std::wstring ipStatus_;    // shown in the IP camera's cell, empty = playing
     std::wstring status_;      // connection status overlay, empty = hidden
 
     bool fullscreen_ = false;
@@ -180,10 +196,34 @@ App* g_app = nullptr;
 
 void App::StartStreaming() {
     focused_ = -1;
-    for (int ch : EnabledChannels(settings_.dvr)) channels_[ch] = std::make_unique<VideoChannel>(hwnd_, &redrawPending_);
+    for (int ch : EnabledChannels(settings_)) channels_[ch] = std::make_unique<VideoChannel>(hwnd_, &redrawPending_);
     status_.clear();
     streaming_.clear();
     client_ = std::make_unique<DvrClient>(settings_.dvr, this);
+    if (settings_.ipCam.enabled) {
+        ipCam_ = std::make_unique<RtspClient>(
+            settings_.ipCam,
+            [this](RtspClient::State state, const std::string& message) {
+                {
+                    std::lock_guard<std::mutex> g(stateLock_);
+                    ipStatus_ = state == RtspClient::State::Connected ? L"" : state == RtspClient::State::Connecting && !ipStatus_.empty() ? ipStatus_
+                              : state == RtspClient::State::Connecting ? L"Connexion…" : FromUtf8(message);
+                }
+                PostMessageW(hwnd_, WM_APP_REDRAW, 0, 0);
+            },
+            [this](std::vector<uint8_t>&& data, bool keyFrame, bool h265) {
+                channels_[kIpCamera]->Submit(std::move(data), keyFrame, h265);
+            });
+    }
+    if (settings_.ipCam.enabled && settings_.ipCam.path.empty()) {
+        ptz_ = std::make_unique<PtzClient>(settings_.ipCam, [this](const std::string& error) {
+            {
+                std::lock_guard<std::mutex> g(stateLock_);
+                ptzError_ = FromUtf8(error);
+            }
+            PostMessageW(hwnd_, WM_APP_REDRAW, 0, 0);
+        });
+    }
     ApplyLayout();
     client_->Start();
 }
@@ -191,6 +231,11 @@ void App::StartStreaming() {
 void App::StopStreaming() {
     if (client_) client_->Stop();
     client_.reset();
+    PtzHold(PtzMove::None);
+    ptz_.reset();
+    ptzError_.clear();
+    ipCam_.reset();
+    ipStatus_.clear();
     for (auto& c : channels_) c.reset();
     for (auto& t : tiles_) { t.bitmap.Reset(); t.scratch.clear(); t.fps = t.rxFps = 0; }
     streaming_.clear();
@@ -198,6 +243,7 @@ void App::StopStreaming() {
 
 // Requests from the DVR exactly the cameras that are visible (the layout's, or the focused one).
 void App::ApplyLayout() {
+    if (!PtzShown()) PtzHold(PtzMove::None);
     std::set<int> want;
     if (focused_ >= 0) want.insert(focused_);
     else for (const auto& c : Layout().cells) want.insert(c.channel);
@@ -207,11 +253,16 @@ void App::ApplyLayout() {
     if (Layout().Find(kPerfWidget)) perf_.Start();
     else perf_.Stop();
     if (client_) {
-        for (int ch : streaming_) if (!want.count(ch)) client_->StopChannel(ch);
+        for (int ch : streaming_) {
+            if (want.count(ch)) continue;
+            if (ch == kIpCamera) ipCam_->Stop();
+            else client_->StopChannel(ch);
+        }
         for (int ch : want) {
             if (streaming_.count(ch)) continue;
             channels_[ch]->Reset();
-            client_->StartChannel(ch);  // starts with a key frame right away
+            if (ch == kIpCamera) ipCam_->Start();
+            else client_->StartChannel(ch);  // starts with a key frame right away
         }
         streaming_ = want;
     }
@@ -236,10 +287,36 @@ void App::OpenPerfSettings() {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+void App::OpenIpCamSettings() {
+    AppSettings edited = settings_;
+    if (!ShowIpCamDialog(hwnd_, edited.ipCam)) return;
+    UpdateLayouts(settings_, edited);
+    StopStreaming();
+    settings_ = edited;
+    SaveSettings(settings_);
+    StartStreaming();
+}
+
 void App::ToggleFocus(int channel) {
     if (!client_ || channel < 0) return;
     focused_ = focused_ < 0 ? channel : -1;
     ApplyLayout();
+}
+
+PtzMove App::PtzAt(POINT pt) {
+    RECT rc = Client();
+    if (PtzShown())
+        for (const auto& b : PtzButtons(float(rc.right), float(rc.bottom), Dp(1)))
+            if (In({b.x, b.y, b.x + b.size, b.y + b.size}, pt)) return b.move;
+    return PtzMove::None;
+}
+
+void App::PtzHold(PtzMove move) {
+    if (move == ptzHeld_) return;
+    ptzHeld_ = move;
+    if (move == PtzMove::None) ptzKey_ = 0;
+    if (ptz_) ptz_->Move(move);
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 // ---------------------------------------------------------------- layouts
@@ -346,7 +423,7 @@ void App::OnToolbar(ToolId id) {
     case TB_RESET: {
         RECT rc = Client();
         Orientation shape = rc.right >= rc.bottom ? Orientation::Landscape : Orientation::Portrait;
-        CameraLayout fresh = CameraLayout::Auto(l.name, shape, EnabledChannels(settings_.dvr));
+        CameraLayout fresh = CameraLayout::Auto(l.name, shape, EnabledChannels(settings_));
         fresh.orientation = l.orientation;
         l = fresh;
         break;
@@ -360,9 +437,9 @@ void App::OnToolbar(ToolId id) {
 void App::AddCameraMenu(int col, int row) {
     HMENU m = CreatePopupMenu();
     int n = 0;
-    for (int ch : EnabledChannels(settings_.dvr)) {
+    for (int ch : EnabledChannels(settings_)) {
         if (Layout().Find(ch)) continue;
-        AppendMenuW(m, MF_STRING, ID_ADD_CAMERA + ch, (L"Caméra " + std::to_wstring(ch + 1)).c_str());
+        AppendMenuW(m, MF_STRING, ID_ADD_CAMERA + ch, TileName(ch).c_str());
         n++;
     }
     if (n == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Toutes les caméras sont déjà placées");
@@ -583,7 +660,7 @@ void App::EnsureFormats() {
 
 void App::UpdateBitmaps() {
     if (!CreateDeviceResources()) return;
-    for (int ch = 0; ch < 16; ch++) {
+    for (int ch = 0; ch < kMaxChannels; ch++) {
         Tile& t = tiles_[ch];
         VideoChannel* vc = channels_[ch].get();
         int w = 0, h = 0;
@@ -664,10 +741,18 @@ void App::DrawTile(int channel, const D2D1_RECT_F& r) {
     float tw = r.right - r.left, th = r.bottom - r.top;
     if (tw < 4 || th < 4) return;
     // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
-    float vw = tw, vh = tw * 3.f / 4.f;
-    if (vh > th) { vh = th; vw = th * 4.f / 3.f; }
-    D2D1_RECT_F video = {r.left + (tw - vw) / 2, r.top + (th - vh) / 2, r.left + (tw + vw) / 2, r.top + (th + vh) / 2};
-    if (t.bitmap) rt_->DrawBitmap(t.bitmap.Get(), video, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    // The IP camera is 16:9, also when its small stream is squeezed into a 4:3 frame (704x480).
+    float ratio = channel != kIpCamera ? 4.f / 3.f : t.picH > 0 && t.picW > 720 ? float(t.picW) / float(t.picH) : 16.f / 9.f;
+    const PictureSize s = FitPicture(settings_.formats[channel], ratio, tw, th);
+    auto centered = [&](double w, double h) {
+        float x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2, hw = float(w / 2), hh = float(h / 2);
+        return D2D1_RECT_F{x - hw, y - hh, x + hw, y + hh};
+    };
+    if (t.bitmap) {
+        rt_->PushAxisAlignedClip(centered(s.boxW, s.boxH), D2D1_ANTIALIAS_MODE_ALIASED);
+        rt_->DrawBitmap(t.bitmap.Get(), centered(s.imageW, s.imageH), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        rt_->PopAxisAlignedClip();
+    }
 
     rt_->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
     float pad = Dp(6);
@@ -680,11 +765,16 @@ void App::DrawTile(int channel, const D2D1_RECT_F& r) {
         std::wstring fps;
         VideoChannel* vc = channels_[channel].get();
         ID2D1Brush* fpsBrush = green_.Get();
-        if (vc && vc->decoderFailed) { fps = L"Erreur décodeur"; fpsBrush = red_.Get(); }
+        if (vc && vc->decoderFailed) { fps = vc->h265Missing ? L"H.265 : installer « Extensions vidéo HEVC » (Microsoft Store)" : L"Erreur décodeur"; fpsBrush = red_.Get(); }
         else if (settings_.hideText) {}
         else if (t.rxFps - t.fps > 2) fps = std::to_wstring(t.fps) + L" i/s (reçu " + std::to_wstring(t.rxFps) + L")";
         else if (client_) fps = std::to_wstring(t.fps) + L" i/s";
         DrawShadowText(rt_.Get(), fps, fpsFmt_.Get(), labelRect, fpsBrush, shadow_.Get(), Dp(1));
+    }
+    if (channel == kIpCamera) {
+        std::wstring s;
+        { std::lock_guard<std::mutex> g(stateLock_); s = ipStatus_; }
+        if (!s.empty()) DrawShadowText(rt_.Get(), s, toolFmt_.Get(), r, white_.Get(), shadow_.Get(), Dp(1));
     }
     rt_->PopAxisAlignedClip();
 }
@@ -751,7 +841,7 @@ void App::DrawEditOverlay() {
             D2D1_RECT_F sr = CellRect(src->col, src->row, src->w, src->h);
             float gw = std::min(sr.right - sr.left, Dp(220)), gh = gw * 3 / 4;
             D2D1_RECT_F g = {dragNow_.x - gw / 2, dragNow_.y - gh / 2, dragNow_.x + gw / 2, dragNow_.y + gh / 2};
-            if (src->channel < 16 && tiles_[src->channel].bitmap) rt_->DrawBitmap(tiles_[src->channel].bitmap.Get(), g, 0.6f);
+            if (src->channel < kMaxChannels && tiles_[src->channel].bitmap) rt_->DrawBitmap(tiles_[src->channel].bitmap.Get(), g, 0.6f);
             rt_->FillRectangle(g, ghost_.Get());
             std::wstring name = TileName(src->channel);
             rt_->DrawText(name.c_str(), UINT32(name.size()), toolFmt_.Get(), g, white_.Get());
@@ -775,6 +865,27 @@ void App::DrawEditOverlay() {
     rt_->DrawText(hint.c_str(), UINT32(hint.size()), hintFmt_.Get(), hr, dim_.Get());
 }
 
+// Arrows and zoom of the IP camera, while it is shown alone and the mouse moves.
+void App::DrawPtz() {
+    RECT rc = Client();
+    std::wstring error;
+    { std::lock_guard<std::mutex> g(stateLock_); error = ptzError_; }
+    if (ptzHeld_ == PtzMove::None && error.empty() && GetTickCount64() - ptzMouseAt_ > 4000) return;
+    float top = float(rc.bottom);
+    for (const auto& b : PtzButtons(float(rc.right), float(rc.bottom), Dp(1))) {
+        const wchar_t* glyph = b.move == PtzMove::Up ? L"\xE70E" : b.move == PtzMove::Down ? L"\xE70D"
+                             : b.move == PtzMove::Left ? L"\xE76B" : b.move == PtzMove::Right ? L"\xE76C"
+                             : b.move == PtzMove::ZoomIn ? L"\xE710" : L"\xE738";
+        D2D1_RECT_F r = {b.x, b.y, b.x + b.size, b.y + b.size};
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(r, Dp(6), Dp(6)), b.move == ptzHeld_ ? accent_.Get() : panel_.Get());
+        rt_->DrawText(glyph, 1, gearFmt_.Get(), r, white_.Get());
+        top = std::min(top, b.y);
+    }
+    if (!error.empty())
+        DrawShadowText(rt_.Get(), L"Déplacement impossible : " + error, labelFmt_.Get(),
+                       {Dp(14), top - Dp(28), float(rc.right), top}, red_.Get(), shadow_.Get(), Dp(1));
+}
+
 void App::Render() {
     if (!CreateDeviceResources()) return;
     EnsureFormats();
@@ -793,10 +904,13 @@ void App::Render() {
         for (const auto& c : Layout().cells) DrawTile(c.channel, CellRect(c.col, c.row, c.w, c.h));
     }
     if (editing_) DrawEditOverlay();
+    if (ptz_) ptz_->Ready(PtzShown());   // logged in while the arrows are available
+    if (PtzShown()) DrawPtz();
 
     std::wstring status = status_;
+    if (focused_ == kIpCamera && status.rfind(L"Connexion", 0) == 0) status.clear();   // about the DVR, which is not on screen
     if (status.empty() && !editing_ && focused_ < 0 && Layout().cells.empty())
-        status = EnabledChannels(settings_.dvr).empty()
+        status = EnabledChannels(settings_).empty()
                      ? L"Aucune caméra active : ouvre les réglages (clic droit)"
                      : L"La disposition « " + Layout().name + L" » est vide : clic droit → Modifier la disposition";
     if (!status.empty()) {
@@ -837,8 +951,32 @@ void App::ToggleFullscreen() {
     }
 }
 
-void App::ShowMenu(POINT pt) {
+void App::SetFormat(int channel, int format) {
+    for (int ch = 0; ch < kMaxChannels; ch++)
+        if (channel < 0 || ch == channel) settings_.formats[ch] = format;
+    SaveSettings(settings_);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::ShowMenu(POINT pt, int channel) {
     HMENU m = CreatePopupMenu();
+    const std::vector<int> cameras = EnabledChannels(settings_);
+    // Choices for one camera, or for all of them (-1: a mark only if they all have the same format).
+    auto formatMenu = [&](int ch) {
+        HMENU f = CreatePopupMenu();
+        for (int i = 0; i < kPictureFormats; i++) {
+            bool on = ch >= 0 ? settings_.formats[ch] == i
+                              : std::all_of(cameras.begin(), cameras.end(), [&](int c) { return settings_.formats[c] == i; });
+            AppendMenuW(f, MF_STRING | (on ? MF_CHECKED : 0), ID_FORMAT_BASE + (ch + 1) * kPictureFormats + i, PictureFormatName(i));
+            if (i % 2 == 0 && i + 1 < kPictureFormats) AppendMenuW(f, MF_SEPARATOR, 0, nullptr);
+        }
+        return f;
+    };
+    if (focused_ >= 0) channel = focused_;
+    if (channel >= 0 && channel < kMaxChannels) {
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)formatMenu(channel), (L"Format de l'image : " + TileName(channel)).c_str());
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
     HMENU layouts = CreatePopupMenu();
     auto& ls = settings_.layouts.layouts;
     for (size_t i = 0; i < ls.size(); i++) {
@@ -850,8 +988,16 @@ void App::ShowMenu(POINT pt) {
     AppendMenuW(layouts, MF_STRING, ID_NEW_LAYOUT, L"Nouvelle disposition…");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)layouts, L"Disposition");
     AppendMenuW(m, MF_STRING | (editing_ ? MF_CHECKED : 0), ID_EDIT_LAYOUT, L"Modifier la disposition\tCtrl+E");
+    if (!cameras.empty()) {
+        HMENU formats = CreatePopupMenu();
+        AppendMenuW(formats, MF_POPUP, (UINT_PTR)formatMenu(-1), L"Toutes les caméras");
+        AppendMenuW(formats, MF_SEPARATOR, 0, nullptr);
+        for (int ch : cameras) AppendMenuW(formats, MF_POPUP, (UINT_PTR)formatMenu(ch), TileName(ch).c_str());
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)formats, L"Format des images");
+    }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Réglages…");
+    AppendMenuW(m, MF_STRING, ID_IPCAM_SETTINGS, L"Caméra IP…");
     if (settings_.perf.enabled) AppendMenuW(m, MF_STRING, ID_PERF_SETTINGS, L"Widget Performances…");
     AppendMenuW(m, MF_STRING | (fullscreen_ ? MF_CHECKED : 0), ID_FULLSCREEN, L"Plein écran\tF11");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -860,12 +1006,18 @@ void App::ShowMenu(POINT pt) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_QUIT, L"Quitter");
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
-    DestroyMenu(m);  // also destroys the submenu
+    DestroyMenu(m);  // also destroys the submenus
+    if (cmd >= ID_FORMAT_BASE && cmd < ID_FORMAT_BASE + (kMaxChannels + 1) * kPictureFormats) {
+        int n = cmd - ID_FORMAT_BASE;
+        SetFormat(n / kPictureFormats - 1, n % kPictureFormats);
+        return;
+    }
     if (cmd >= ID_LAYOUT_BASE && cmd < ID_LAYOUT_BASE + int(ls.size())) { SelectLayout(cmd - ID_LAYOUT_BASE); return; }
     switch (cmd) {
     case ID_NEW_LAYOUT: NewLayout(); break;
     case ID_EDIT_LAYOUT: SetEditing(!editing_); break;
     case ID_SETTINGS: OpenSettings(); break;
+    case ID_IPCAM_SETTINGS: OpenIpCamSettings(); break;
     case ID_PERF_SETTINGS: OpenPerfSettings(); break;
     case ID_FULLSCREEN: ToggleFullscreen(); break;
     case ID_CHECK_UPDATES: StartUpdateCheck(true); break;
@@ -990,7 +1142,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER:
-        for (int ch = 0; ch < 16; ch++) {
+        for (int ch = 0; ch < kMaxChannels; ch++) {
             Tile& t = tiles_[ch];
             VideoChannel* vc = channels_[ch].get();
             if (!vc) continue;
@@ -1019,8 +1171,15 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_LBUTTONDOWN:
         if (editing_) OnEditMouseDown({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        else if (PtzMove m = PtzAt({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}); m != PtzMove::None) {
+            swallowUp_ = true;
+            SetCapture(hwnd_);
+            ptzKey_ = 0;
+            PtzHold(m);
+        }
         return 0;
     case WM_MOUSEMOVE:
+        if (PtzShown()) ptzMouseAt_ = GetTickCount64();
         if (editing_ && drag_ != Drag::None) {
             dragNow_ = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1046,7 +1205,11 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_LBUTTONUP: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (swallowUp_) { swallowUp_ = false; return 0; }
+        if (swallowUp_) {
+            swallowUp_ = false;
+            if (ptzHeld_ != PtzMove::None && !ptzKey_) { PtzHold(PtzMove::None); ReleaseCapture(); }
+            return 0;
+        }
         if (editing_) { OnEditMouseUp(pt); return 0; }
         if (In(GearRect(), pt)) {
             POINT s = pt;
@@ -1061,6 +1224,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (editing_) return 0;
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (In(GearRect(), pt)) return 0;
+        if (PtzAt(pt) != PtzMove::None) return Handle(WM_LBUTTONDOWN, wp, lp);   // second quick press
         // Double-click mode: a double-click on a camera shows it alone (or returns to the grid);
         // elsewhere (empty cell), it still toggles full screen.
         int ch = settings_.focusDoubleClick ? ChannelAt(pt) : -1;
@@ -1070,8 +1234,10 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CONTEXTMENU: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (pt.x == -1 && pt.y == -1) { pt = {0, 0}; ClientToScreen(hwnd_, &pt); }
-        ShowMenu(pt);
+        if (pt.x == -1 && pt.y == -1) { pt = {0, 0}; ClientToScreen(hwnd_, &pt); ShowMenu(pt); return 0; }
+        POINT in = pt;
+        ScreenToClient(hwnd_, &in);
+        ShowMenu(pt, ChannelAt(in));
         return 0;
     }
     case WM_KEYDOWN: {
@@ -1083,10 +1249,22 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (editing_) SetEditing(false);
             else if (focused_ >= 0) ToggleFocus(focused_);
             else if (fullscreen_) ToggleFullscreen();
+        } else if (PtzShown() && !ctrl && !(lp & 1 << 30)) {      // first press only, not the repeats
+            PtzMove m = wp == VK_UP ? PtzMove::Up : wp == VK_DOWN ? PtzMove::Down : wp == VK_LEFT ? PtzMove::Left
+                      : wp == VK_RIGHT ? PtzMove::Right : wp == VK_ADD || wp == VK_OEM_PLUS ? PtzMove::ZoomIn
+                      : wp == VK_SUBTRACT || wp == VK_OEM_MINUS ? PtzMove::ZoomOut : PtzMove::None;
+            if (m != PtzMove::None) { ptzKey_ = wp; PtzHold(m); }
         }
         return 0;
     }
+    case WM_KEYUP:
+        if (wp == ptzKey_) PtzHold(PtzMove::None);
+        return 0;
+    case WM_KILLFOCUS:
+        PtzHold(PtzMove::None);
+        return 0;
     case WM_CAPTURECHANGED:
+        if (!ptzKey_ && HWND(lp) != hwnd_) PtzHold(PtzMove::None);
         if (drag_ != Drag::None && HWND(lp) != hwnd_) { drag_ = Drag::None; InvalidateRect(hwnd_, nullptr, FALSE); }
         return 0;
     case WM_CLOSE:

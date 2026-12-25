@@ -21,7 +21,7 @@ public:
     VideoChannel(HWND notifyWnd, std::atomic<bool>* redrawPending);
     ~VideoChannel();
 
-    void Submit(std::vector<uint8_t>&& data, bool keyFrame);
+    void Submit(std::vector<uint8_t>&& data, bool keyFrame, bool h265 = false);
     // Drops queued frames and waits for the next key frame (used when the stream restarts).
     void Reset();
     // Copies the newest picture if it changed since the last call.
@@ -30,10 +30,11 @@ public:
     std::atomic<uint64_t> decodedFrames{0};
     std::atomic<uint64_t> receivedFrames{0};
     std::atomic<bool> decoderFailed{false};
+    std::atomic<bool> h265Missing{false};  // Windows has no H.265 decoder (Microsoft Store extension)
     std::atomic<uint64_t> gaps{0};  // missing-frame resynchronisations
 
 private:
-    struct Frame { std::vector<uint8_t> data; bool key; };
+    struct Frame { std::vector<uint8_t> data; bool key = false, h265 = false; };
     void Run();
 
     HWND notifyWnd_;

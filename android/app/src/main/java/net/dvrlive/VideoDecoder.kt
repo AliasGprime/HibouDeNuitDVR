@@ -9,7 +9,7 @@ import android.util.Log
 import android.view.Surface
 
 /**
- * Hardware H.264 decoder that renders each frame to the surface as soon as it is decoded.
+ * Hardware H.264 or H.265 decoder that renders each frame to the surface as soon as it is decoded.
  * No jitter buffer: latency is network + decode only. If frames pile up (decoder slower than
  * the stream), the backlog is dropped and decoding resumes at the next key frame.
  * A missing frame (lost by the DVR or the network) would make the decoder show black until the
@@ -20,6 +20,10 @@ class VideoDecoder(
     width: Int,
     height: Int,
     forceSoftware: Boolean = false,
+    val h265: Boolean = false,
+    crop: Boolean = false,
+    /** Size of the decoded pictures (called on the decoder thread). */
+    private val onSize: ((Int, Int) -> Unit)? = null,
     /** Called (on the decoder thread) if the codec fails after starting, e.g. hardware out of resources. */
     private val onFatalError: ((VideoDecoder) -> Unit)? = null,
 ) {
@@ -36,6 +40,21 @@ class VideoDecoder(
     private val gapDetector = H264GapDetector()
     private var pts = 0L
 
+    /** Cuts the edges of the picture to fill the surface, instead of stretching it. */
+    var crop = crop
+        set(value) = synchronized(this) { field = value; applyScaling() }
+
+    /** Called with the lock held; the codec forgets it when its output format changes. */
+    private fun applyScaling() {
+        if (released) return
+        try {
+            codec.setVideoScalingMode(if (crop) MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+                                      else MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "scaling mode", e)
+        }
+    }
+
     @Volatile var renderedFrames = 0L
         private set
     @Volatile var receivedFrames = 0L
@@ -47,8 +66,10 @@ class VideoDecoder(
         private set
 
     init {
-        val format = MediaFormat.createVideoFormat(MIME, width, height)
-        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
+        val mime = if (h265) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val format = MediaFormat.createVideoFormat(mime, width, height)
+        // An IP camera's key pictures (up to 4K) are far larger than the DVR's.
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, if (width > 1000) 4 * 1024 * 1024 else 1024 * 1024)
         format.setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time
         if (Build.VERSION.SDK_INT >= 30) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         val handler = Handler(thread.looper)
@@ -56,11 +77,12 @@ class VideoDecoder(
         // (7 on a Pixel 7 Pro); beyond that, fall back to Android's software decoder.
         var chosen: MediaCodec? = null
         var lastError: Exception? = null
-        val candidates = listOf(null, "c2.android.avc.decoder", "OMX.google.h264.decoder")
+        val candidates = if (h265) listOf(null, "c2.android.hevc.decoder", "OMX.google.hevc.decoder")
+            else listOf(null, "c2.android.avc.decoder", "OMX.google.h264.decoder")
         for (name in if (forceSoftware) candidates.drop(1) else candidates) {
             var c: MediaCodec? = null
             try {
-                c = if (name == null) MediaCodec.createDecoderByType(MIME) else MediaCodec.createByCodecName(name)
+                c = if (name == null) MediaCodec.createDecoderByType(mime) else MediaCodec.createByCodecName(name)
                 c.setCallback(callback, handler)
                 c.configure(format, surface, null, 0)
                 c.start()
@@ -107,14 +129,20 @@ class VideoDecoder(
                 }
             }
 
-            override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {}
+            override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
+                synchronized(this@VideoDecoder) { applyScaling() }
+                fun v(key: String) = if (format.containsKey(key)) format.getInteger(key) else null
+                val w = v("crop-right")?.let { it - (v("crop-left") ?: 0) + 1 } ?: v(MediaFormat.KEY_WIDTH) ?: return
+                val h = v("crop-bottom")?.let { it - (v("crop-top") ?: 0) + 1 } ?: v(MediaFormat.KEY_HEIGHT) ?: return
+                onSize?.invoke(w, h)
+            }
         }
 
     fun submit(data: ByteArray, keyFrame: Boolean) {
         synchronized(this) {
             if (released) return
             receivedFrames++
-            if (gapDetector.check(data) == H264GapDetector.Result.GAP && !waitingForKey) {
+            if (!h265 && gapDetector.check(data) == H264GapDetector.Result.GAP && !waitingForKey) {
                 gaps++
                 Log.w(TAG, "missing frame, waiting for next key frame")
                 waitingForKey = true
@@ -176,7 +204,6 @@ class VideoDecoder(
 
     companion object {
         private const val TAG = "VideoDecoder"
-        private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
         private const val MAX_BACKLOG = 10 // ~330 ms at 30 fps
     }
 }

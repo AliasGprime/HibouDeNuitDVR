@@ -132,11 +132,28 @@ void DvrClient::SleepWhileRunning(int ms) {
     for (int t = 0; t < ms && running_; t += 100) std::this_thread::sleep_for(std::chrono::milliseconds(100));
 }
 
+// Waits for data. 10 s of silence mean a dead connection, but only while a camera is requested:
+// with only the IP camera on screen, the DVR has nothing to send.
+bool DvrClient::WaitData() {
+    auto quietSince = std::chrono::steady_clock::now();
+    while (running_) {
+        pollfd p = {};
+        p.fd = sock_;
+        p.events = POLLIN;
+        if (poll(&p, 1, 500) != 0) return true;   // data, or an error that recv will report
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> g(lock_);
+        if (connected_ && wanted_.empty()) quietSince = now;
+        else if (now - quietSince >= std::chrono::seconds(10)) return false;
+    }
+    return false;
+}
+
 bool DvrClient::RecvExact(void* dst, size_t n) {
     uint8_t* p = static_cast<uint8_t*>(dst);
     while (n > 0) {
         int s = sock_;
-        if (s < 0 || !running_) return false;
+        if (s < 0 || !WaitData()) return false;
         ssize_t r = recv(s, p, n > (1 << 20) ? (1 << 20) : n, 0);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return false;

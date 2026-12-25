@@ -13,6 +13,7 @@ const wchar_t* kSection = L"DVR";
 const wchar_t* kApp = L"Application";
 const wchar_t* kLayouts = L"Layouts";
 const wchar_t* kPerf = L"Performances";
+const wchar_t* kIpCam = L"CameraIP";
 
 bool CanWriteIn(const std::wstring& dir) {
     std::wstring probe = dir + L"\\.hibou_write_test";
@@ -122,6 +123,10 @@ AppSettings LoadSettings() {
     s.window.bottom = ReadInt(p, kApp, L"WindowBottom", 0);
     s.maximized = ReadInt(p, kApp, L"Maximized", 0) != 0;
     s.hideText = ReadInt(p, kApp, L"HideText", 0) != 0;
+    std::wstring formats = ReadStr(p, kApp, L"PictureFormats", L"");
+    std::string ascii;
+    for (wchar_t c : formats) ascii += c < 128 ? char(c) : ' ';
+    s.formats = ParsePictureFormats(ascii);
     s.focusDoubleClick = ReadInt(p, kApp, L"FocusDoubleClick", 0) != 0;
     s.perf.enabled = ReadInt(p, kPerf, L"Enabled", 0) != 0;
     s.perf.items = unsigned(ReadInt(p, kPerf, L"Items", int(kPerfDefaultItems)));
@@ -131,8 +136,16 @@ AppSettings LoadSettings() {
     s.perf.order = ParsePerfOrder(digits);
     s.perf.background = unsigned(ReadInt(p, kPerf, L"Background", 0)) & 0xFFFFFF;
     s.perf.bars = ReadInt(p, kPerf, L"Bars", 1) != 0;
+    s.ipCam.host = ToUtf8(ReadStr(p, kIpCam, L"Host", L""));
+    s.ipCam.enabled = ReadInt(p, kIpCam, L"Enabled", 0) != 0 && !s.ipCam.host.empty();
+    s.ipCam.port = ReadInt(p, kIpCam, L"Port", 554);
+    if (s.ipCam.port <= 0 || s.ipCam.port > 65535) s.ipCam.port = 554;
+    s.ipCam.user = ToUtf8(ReadStr(p, kIpCam, L"User", L"admin"));
+    s.ipCam.password = ToUtf8(Unprotect(ReadStr(p, kIpCam, L"Password", L"")));
+    s.ipCam.lowRes = ReadInt(p, kIpCam, L"LowRes", 0) != 0;
+    s.ipCam.path = ToUtf8(ReadStr(p, kIpCam, L"Path", L""));
     // Camera layouts.
-    std::vector<int> enabled = EnabledChannels(s.dvr);
+    std::vector<int> enabled = EnabledChannels(s);
     int count = ReadInt(p, kLayouts, L"Count", 0);
     for (int i = 0; i < count && i < 64; i++) {
         CameraLayout l;
@@ -179,6 +192,8 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kApp, L"WindowBottom", std::to_wstring(s.window.bottom));
     WriteStr(p, kApp, L"Maximized", s.maximized ? L"1" : L"0");
     WriteStr(p, kApp, L"HideText", s.hideText ? L"1" : L"0");
+    std::string formats = PictureFormatsText(s.formats);
+    WriteStr(p, kApp, L"PictureFormats", std::wstring(formats.begin(), formats.end()));
     WriteStr(p, kApp, L"FocusDoubleClick", s.focusDoubleClick ? L"1" : L"0");
     WriteStr(p, kPerf, L"Enabled", s.perf.enabled ? L"1" : L"0");
     WriteStr(p, kPerf, L"Items", std::to_wstring(s.perf.items));
@@ -186,6 +201,13 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kPerf, L"Order", std::wstring(order.begin(), order.end()));
     WriteStr(p, kPerf, L"Background", std::to_wstring(s.perf.background));
     WriteStr(p, kPerf, L"Bars", s.perf.bars ? L"1" : L"0");
+    WriteStr(p, kIpCam, L"Enabled", s.ipCam.enabled ? L"1" : L"0");
+    WriteStr(p, kIpCam, L"Host", FromUtf8(s.ipCam.host));
+    WriteStr(p, kIpCam, L"Port", std::to_wstring(s.ipCam.port));
+    WriteStr(p, kIpCam, L"User", FromUtf8(s.ipCam.user));
+    WriteStr(p, kIpCam, L"Password", Protect(FromUtf8(s.ipCam.password)));
+    WriteStr(p, kIpCam, L"LowRes", s.ipCam.lowRes ? L"1" : L"0");
+    WriteStr(p, kIpCam, L"Path", FromUtf8(s.ipCam.path));
     WritePrivateProfileStringW(kLayouts, nullptr, nullptr, p.c_str());  // rewrite the whole section
     const auto& ls = s.layouts.layouts;
     WriteStr(p, kLayouts, L"Count", std::to_wstring(ls.size()));
@@ -196,12 +218,13 @@ void SaveSettings(const AppSettings& s) {
 }
 
 void UpdateLayouts(const AppSettings& before, AppSettings& edited) {
-    edited.layouts.UpdateChannels(EnabledChannels(before.dvr), EnabledChannels(edited.dvr));
+    edited.layouts.UpdateChannels(EnabledChannels(before), EnabledChannels(edited));
     if (edited.perf.enabled != before.perf.enabled) edited.layouts.EnablePerfWidget(edited.perf.enabled);
 }
 
-std::vector<int> EnabledChannels(const DvrConfig& c) {
+std::vector<int> EnabledChannels(const AppSettings& s) {
     std::vector<int> v;
-    for (int ch = 0; ch < c.channels; ch++) if (!c.disabled.count(ch)) v.push_back(ch);
+    for (int ch = 0; ch < s.dvr.channels; ch++) if (!s.dvr.disabled.count(ch)) v.push_back(ch);
+    if (s.ipCam.enabled) v.push_back(kIpCamera);
     return v;
 }

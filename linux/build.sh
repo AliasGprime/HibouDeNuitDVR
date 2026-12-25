@@ -6,7 +6,7 @@
 # On Arch/CachyOS:
 #   sudo pacman -S --needed base-devel cmake nasm curl qt6-base
 #
-# FFmpeg is built from source with only the H.264 decoder and linked into the program, so it does
+# FFmpeg is built from source with only the H.264 and H.265 decoders and linked into the program, so it does
 # not depend on the FFmpeg version of the system (Arch updates it often).
 # Releases are built on Ubuntu 24.04 (glibc 2.39, Qt 6.4): the program then runs on any newer
 # distribution, CachyOS/Arch included.
@@ -18,7 +18,7 @@ FFMPEG_VERSION=7.1.1
 FFMPEG_SHA256=733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1
 BUILD="${HIBOU_BUILD_DIR:-$HERE/build}"   # a native Linux folder builds faster than /mnt/... under WSL
 FF_SRC="$BUILD/ffmpeg-$FFMPEG_VERSION"
-FF_PREFIX="$BUILD/ffmpeg-min"
+FF_PREFIX="$BUILD/ffmpeg-h264-h265"   # new name when the options below change: forces a rebuild
 JOBS=$(nproc 2>/dev/null || echo 4)
 
 mkdir -p "$BUILD"
@@ -36,7 +36,7 @@ if [ ! -f "$FF_PREFIX/lib/libavcodec.a" ]; then
             --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale --disable-swresample \
             --enable-static --disable-shared --enable-pic --enable-pthreads \
             --enable-decoder=h264 --enable-parser=h264 \
-            --enable-parser=hevc  # FFmpeg 7.1: h2645_sei.o needs aom_film_grain.o, only built with HEVC SEI
+            --enable-decoder=hevc --enable-parser=hevc
         make -j"$JOBS"
         make install
     )

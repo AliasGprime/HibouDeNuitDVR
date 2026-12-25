@@ -1,4 +1,4 @@
-// One camera's decode pipeline: a worker thread feeding FFmpeg's H.264 decoder (built into the
+// One camera's decode pipeline: a worker thread feeding FFmpeg's H.264/H.265 decoder (built into the
 // program, see build.sh), with no jitter buffer. The newest decoded picture (BGRA) is kept for
 // the UI to draw. If frames pile up (decoder slower than the stream), the backlog is dropped and
 // decoding resumes at the next key frame, so latency never grows. Same policy as the other apps.
@@ -21,7 +21,7 @@ public:
     explicit VideoChannel(std::function<void()> onPicture);
     ~VideoChannel();
 
-    void Submit(std::vector<uint8_t>&& data, bool keyFrame);
+    void Submit(std::vector<uint8_t>&& data, bool keyFrame, bool h265 = false);
     // Drops queued frames and waits for the next key frame (used when the stream restarts).
     void Reset();
     // Swaps in the newest picture (BGRA, width*4 bytes per row) if it changed since the last call.
@@ -33,7 +33,7 @@ public:
     std::atomic<uint64_t> gaps{0};  // missing-frame resynchronisations
 
 private:
-    struct Frame { std::vector<uint8_t> data; bool key; };
+    struct Frame { std::vector<uint8_t> data; bool key = false, h265 = false; };
     void Run();
 
     std::function<void()> onPicture_;

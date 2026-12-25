@@ -6,6 +6,7 @@
 #include "desktop.h"
 #include "dvr_client.h"
 #include "layout.h"
+#include "ptz_client.h"
 #include "settings.h"
 #include "settings_dialog.h"
 #include "updater.h"
@@ -15,6 +16,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
+#include <QElapsedTimer>
 #include <QFontMetricsF>
 #include <QImage>
 #include <QKeyEvent>
@@ -65,7 +67,10 @@ constexpr float kHintHeight = 28;
 
 QString W(const std::wstring& s) { return QString::fromStdWString(s); }
 std::wstring W(const QString& s) { return s.toStdWString(); }
-QString TileName(int ch) { return ch == kPerfWidget ? QString("Performances") : "Caméra " + QString::number(ch + 1); }
+QString TileName(int ch) {
+    if (ch == kIpCamera) return "Caméra IP";
+    return ch == kPerfWidget ? QString("Performances") : "Caméra " + QString::number(ch + 1);
+}
 
 const QColor kWhite(255, 255, 255), kGreen(160, 255, 160), kShadow(0, 0, 0, 204), kPanel(0, 0, 0, 171),
     kRed(255, 115, 115), kAccent(92, 168, 255), kGhost(255, 255, 255, 56), kOkFill(77, 217, 102, 89),
@@ -84,7 +89,7 @@ public:
         QMetaObject::invokeMethod(this, [this, state, m] { OnStateChanged(state, m); }, Qt::QueuedConnection);
     }
     void OnFrame(int channel, std::vector<uint8_t>&& data, bool keyFrame) override {
-        if (channel >= 0 && channel < 16 && channels_[channel]) channels_[channel]->Submit(std::move(data), keyFrame);
+        if (channel >= 0 && channel < kMaxChannels && channels_[channel]) channels_[channel]->Submit(std::move(data), keyFrame);
     }
 
 protected:
@@ -96,6 +101,8 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent* e) override;
     void contextMenuEvent(QContextMenuEvent* e) override;
     void keyPressEvent(QKeyEvent* e) override;
+    void keyReleaseEvent(QKeyEvent* e) override;
+    void focusOutEvent(QFocusEvent* e) override;
     void closeEvent(QCloseEvent* e) override;
 
 private:
@@ -105,7 +112,11 @@ private:
     void ApplyLayout();
     void OpenSettings();
     void OpenPerfSettings();
+    void OpenIpCamSettings();
     void ToggleFocus(int channel);
+    bool PtzShown() const { return ptz_ && focused_ == kIpCamera && !editing_; }
+    PtzMove PtzAt(QPointF pt) const;   // on-screen button under the mouse
+    void PtzHold(PtzMove move);        // turns the IP camera until PtzHold(None)
     void OnStateChanged(DvrClient::State state, const QString& message);
     void OnPicture(int channel);
     void UpdateFps();
@@ -127,7 +138,8 @@ private:
 
     // window
     void ToggleFullscreen();
-    void ShowMenu(QPoint globalPos);
+    void ShowMenu(QPoint globalPos, int channel = -1);   // channel: camera under the mouse
+    void SetFormat(int channel, int format);             // channel -1: all the cameras
     void StartUpdateCheck(bool manual);
     void OnUpdateResult(const UpdateInfo& info, bool manual);
     void ShowAbout();
@@ -148,12 +160,20 @@ private:
     void DrawEditOverlay(QPainter& p);
     void DrawPerf(QPainter& p, const QRectF& r);
     void DrawGear(QPainter& p, const QRectF& r);
+    void DrawPtz(QPainter& p);
 
     AppSettings settings_;
     std::unique_ptr<DvrClient> client_;
-    std::array<std::unique_ptr<VideoChannel>, 16> channels_;
-    std::array<Tile, 16> tiles_;
-    std::array<std::atomic<bool>, 16> picturePending_{};
+    std::array<std::unique_ptr<VideoChannel>, kMaxChannels> channels_;
+    std::unique_ptr<RtspClient> ipCam_;  // feeds channels_[kIpCamera]; declared after it: stopped first
+    std::unique_ptr<PtzClient> ptz_;     // turns and zooms the IP camera (XiongMai only)
+    PtzMove ptzHeld_ = PtzMove::None;
+    int ptzKey_ = 0;                   // key holding the move, 0 = mouse
+    QElapsedTimer ptzMouse_;           // the buttons hide when the mouse rests
+    QString ptzError_;
+    QString ipStatus_;                 // shown in the IP camera's cell, empty = playing
+    std::array<Tile, kMaxChannels> tiles_;
+    std::array<std::atomic<bool>, kMaxChannels> picturePending_{};
     PerfMonitor perf_;                 // "Performances" widget
     std::set<int> streaming_;          // channels currently requested from the DVR
     int focused_ = -1;                 // channel shown alone, -1 = layout
@@ -179,6 +199,7 @@ Viewer::Viewer() {
     setWindowTitle(APP_NAME);
     setAttribute(Qt::WA_OpaquePaintEvent);
     setFocusPolicy(Qt::StrongFocus);
+    ptzMouse_.start();
     setMinimumSize(320, 240);
     QPalette pal = palette();
     pal.setColor(QPalette::Window, Qt::black);
@@ -229,7 +250,7 @@ void Viewer::Start() {
 
 void Viewer::StartStreaming() {
     focused_ = -1;
-    for (int ch : EnabledChannels(settings_.dvr))
+    for (int ch : EnabledChannels(settings_))
         channels_[ch] = std::make_unique<VideoChannel>([this, ch] {
             // Decoder thread: one queued repaint per camera at a time.
             if (!picturePending_[ch].exchange(true))
@@ -238,6 +259,27 @@ void Viewer::StartStreaming() {
     status_.clear();
     streaming_.clear();
     client_ = std::make_unique<DvrClient>(settings_.dvr, this);
+    if (settings_.ipCam.enabled) {
+        ipCam_ = std::make_unique<RtspClient>(
+            settings_.ipCam,
+            [this](RtspClient::State state, const std::string& message) {
+                QString m = QString::fromStdString(message);
+                QMetaObject::invokeMethod(this, [this, state, m] {
+                    if (state == RtspClient::State::Connected) ipStatus_.clear();
+                    else if (state != RtspClient::State::Connecting) ipStatus_ = m;
+                    else if (ipStatus_.isEmpty()) ipStatus_ = "Connexion…";
+                    update();
+                }, Qt::QueuedConnection);
+            },
+            [this](std::vector<uint8_t>&& data, bool keyFrame, bool h265) {
+                channels_[kIpCamera]->Submit(std::move(data), keyFrame, h265);
+            });
+    }
+    if (settings_.ipCam.enabled && settings_.ipCam.path.empty()) {
+        ptz_ = std::make_unique<PtzClient>(settings_.ipCam, [this](const std::string& error) {
+            QMetaObject::invokeMethod(this, [this, e = QString::fromStdString(error)] { ptzError_ = e; update(); }, Qt::QueuedConnection);
+        });
+    }
     ApplyLayout();
     client_->Start();
 }
@@ -245,6 +287,11 @@ void Viewer::StartStreaming() {
 void Viewer::StopStreaming() {
     if (client_) client_->Stop();
     client_.reset();
+    PtzHold(PtzMove::None);
+    ptz_.reset();
+    ptzError_.clear();
+    ipCam_.reset();
+    ipStatus_.clear();
     for (auto& c : channels_) c.reset();
     for (auto& t : tiles_) { t.image = QImage(); t.buf.clear(); t.fps = t.rxFps = 0; t.lastDecoded = t.lastReceived = 0; }
     for (auto& p : picturePending_) p = false;
@@ -264,7 +311,7 @@ void Viewer::OnPicture(int ch) {
 }
 
 void Viewer::UpdateFps() {
-    for (int ch = 0; ch < 16; ch++) {
+    for (int ch = 0; ch < kMaxChannels; ch++) {
         Tile& t = tiles_[ch];
         VideoChannel* vc = channels_[ch].get();
         if (!vc) continue;
@@ -279,6 +326,7 @@ void Viewer::UpdateFps() {
 
 // Requests from the DVR exactly the cameras that are visible (the layout's, or the focused one).
 void Viewer::ApplyLayout() {
+    if (!PtzShown()) PtzHold(PtzMove::None);
     std::set<int> want;
     if (focused_ >= 0) want.insert(focused_);
     else for (const auto& c : Layout().cells) want.insert(c.channel);
@@ -288,15 +336,20 @@ void Viewer::ApplyLayout() {
     if (Layout().Find(kPerfWidget)) perf_.Start();
     else perf_.Stop();
     if (client_) {
-        for (int ch : streaming_) if (!want.count(ch)) client_->StopChannel(ch);
+        for (int ch : streaming_) {
+            if (want.count(ch)) continue;
+            if (ch == kIpCamera) ipCam_->Stop();
+            else client_->StopChannel(ch);
+        }
         for (int ch : want) {
             if (streaming_.count(ch)) continue;
             channels_[ch]->Reset();
-            client_->StartChannel(ch);  // starts with a key frame right away
+            if (ch == kIpCamera) ipCam_->Start();
+            else client_->StartChannel(ch);  // starts with a key frame right away
         }
         streaming_ = want;
     }
-    setMouseTracking(editing_);
+    setMouseTracking(editing_ || PtzShown());
     if (!editing_) unsetCursor();
     update();
 }
@@ -320,6 +373,17 @@ void Viewer::OpenPerfSettings() {
     update();
 }
 
+void Viewer::OpenIpCamSettings() {
+    AppSettings edited = settings_;
+    if (!ShowIpCamDialog(this, edited.ipCam)) return;
+    UpdateLayouts(settings_, edited);
+    StopStreaming();
+    edited.geometry = saveGeometry();
+    settings_ = edited;
+    SaveSettings(settings_);
+    StartStreaming();
+}
+
 void Viewer::ToggleFocus(int channel) {
     if (!client_ || channel < 0) return;
     focused_ = focused_ < 0 ? channel : -1;
@@ -333,6 +397,21 @@ void Viewer::OnStateChanged(DvrClient::State state, const QString& m) {
     case DvrClient::State::Disconnected: status_ = "Connexion perdue : " + m + " — nouvelle tentative…"; break;
     case DvrClient::State::AuthFailed: status_ = "Connexion refusée : vérifie l'identifiant et le mot de passe"; break;
     }
+    update();
+}
+
+PtzMove Viewer::PtzAt(QPointF pt) const {
+    if (PtzShown())
+        for (const auto& b : PtzButtons(float(width()), float(height()), 1))
+            if (QRectF(b.x, b.y, b.size, b.size).contains(pt)) return b.move;
+    return PtzMove::None;
+}
+
+void Viewer::PtzHold(PtzMove move) {
+    if (move == ptzHeld_) return;
+    ptzHeld_ = move;
+    if (move == PtzMove::None) ptzKey_ = 0;
+    if (ptz_) ptz_->Move(move);
     update();
 }
 
@@ -438,7 +517,7 @@ void Viewer::OnToolbar(ToolId id) {
         break;
     case TB_RESET: {
         Orientation shape = width() >= height() ? Orientation::Landscape : Orientation::Portrait;
-        CameraLayout fresh = CameraLayout::Auto(l.name, shape, EnabledChannels(settings_.dvr));
+        CameraLayout fresh = CameraLayout::Auto(l.name, shape, EnabledChannels(settings_));
         fresh.orientation = l.orientation;
         l = fresh;
         break;
@@ -451,7 +530,7 @@ void Viewer::OnToolbar(ToolId id) {
 
 void Viewer::AddCameraMenu(int col, int row, QPoint pos) {
     QMenu m(this);
-    for (int ch : EnabledChannels(settings_.dvr)) {
+    for (int ch : EnabledChannels(settings_)) {
         if (Layout().Find(ch)) continue;
         m.addAction(TileName(ch))->setData(ch);
     }
@@ -691,10 +770,16 @@ void Viewer::DrawTile(QPainter& p, int channel, const QRectF& r) {
     double tw = r.width(), th = r.height();
     if (tw < 4 || th < 4) return;
     // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
-    double vw = tw, vh = tw * 3 / 4;
-    if (vh > th) { vh = th; vw = th * 4 / 3; }
-    QRectF video(r.left() + (tw - vw) / 2, r.top() + (th - vh) / 2, vw, vh);
-    if (!t.image.isNull()) p.drawImage(video, t.image);
+    // The IP camera is 16:9, also when its small stream is squeezed into a 4:3 frame (704x480).
+    double ratio = channel != kIpCamera ? 4.0 / 3 : t.image.width() > 720 ? double(t.image.width()) / t.image.height() : 16.0 / 9;
+    if (!t.image.isNull()) {
+        const PictureSize s = FitPicture(settings_.formats[channel], ratio, tw, th);
+        auto centered = [&](double w, double h) { return QRectF(r.center().x() - w / 2, r.center().y() - h / 2, w, h); };
+        p.save();
+        p.setClipRect(centered(s.boxW, s.boxH));
+        p.drawImage(centered(s.imageW, s.imageH), t.image);
+        p.restore();
+    }
 
     p.save();
     p.setClipRect(r);
@@ -713,6 +798,10 @@ void Viewer::DrawTile(QPainter& p, int channel, const QRectF& r) {
         else if (client_) fps = QString::number(t.fps) + " i/s";
         p.setFont(fpsFont_);
         DrawShadowText(p, labelRect, Qt::AlignRight | Qt::AlignTop, fps, color);
+    }
+    if (channel == kIpCamera && !ipStatus_.isEmpty()) {
+        p.setFont(fpsFont_);
+        DrawShadowText(p, r, Qt::AlignCenter | Qt::TextWordWrap, ipStatus_, kWhite);
     }
     p.restore();
 }
@@ -785,7 +874,7 @@ void Viewer::DrawEditOverlay(QPainter& p) {
             QRectF sr = CellRect(src->col, src->row, src->w, src->h);
             double gw = std::min(sr.width(), 220.0), gh = gw * 3 / 4;
             QRectF g(dragNow_.x() - gw / 2, dragNow_.y() - gh / 2, gw, gh);
-            if (src->channel < 16 && !tiles_[src->channel].image.isNull()) {
+            if (src->channel < kMaxChannels && !tiles_[src->channel].image.isNull()) {
                 p.setOpacity(0.6);
                 p.drawImage(g, tiles_[src->channel].image);
                 p.setOpacity(1);
@@ -841,6 +930,42 @@ void Viewer::DrawGear(QPainter& p, const QRectF& r) {
     p.fillPath(gear, kWhite);
 }
 
+// Arrows and zoom of the IP camera, while it is shown alone and the mouse moves.
+void Viewer::DrawPtz(QPainter& p) {
+    if (ptzHeld_ == PtzMove::None && ptzError_.isEmpty() && ptzMouse_.elapsed() > 4000) return;
+    double top = height();
+    for (const auto& b : PtzButtons(float(width()), float(height()), 1)) {
+        QRectF r(b.x, b.y, b.size, b.size);
+        p.setPen(Qt::NoPen);
+        p.setBrush(b.move == ptzHeld_ ? kAccent : kPanel);
+        p.drawRoundedRect(r, 6, 6);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(kWhite, std::max(1.5, b.size * 0.06), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        const QPointF c = r.center();
+        const double k = b.size * 0.2, h = k / 2;
+        QPolygonF arrow;
+        switch (b.move) {
+        case PtzMove::Up: arrow << c + QPointF(-k, h) << c + QPointF(0, -h) << c + QPointF(k, h); break;
+        case PtzMove::Down: arrow << c + QPointF(-k, -h) << c + QPointF(0, h) << c + QPointF(k, -h); break;
+        case PtzMove::Left: arrow << c + QPointF(h, -k) << c + QPointF(-h, 0) << c + QPointF(h, k); break;
+        case PtzMove::Right: arrow << c + QPointF(-h, -k) << c + QPointF(h, 0) << c + QPointF(-h, k); break;
+        default:
+            p.drawLine(c - QPointF(k, 0), c + QPointF(k, 0));
+            if (b.move == PtzMove::ZoomIn) p.drawLine(c - QPointF(0, k), c + QPointF(0, k));
+        }
+        if (!arrow.isEmpty()) p.drawPolyline(arrow);
+        top = std::min(top, double(b.y));
+    }
+    if (!ptzError_.isEmpty()) {
+        QRectF r(14, top - 28, width() - 14, 24);
+        p.setFont(labelFont_);
+        p.setPen(Qt::black);
+        p.drawText(r.translated(1, 1), Qt::AlignLeft | Qt::AlignVCenter, "Déplacement impossible : " + ptzError_);
+        p.setPen(QColor(255, 115, 115));
+        p.drawText(r, Qt::AlignLeft | Qt::AlignVCenter, "Déplacement impossible : " + ptzError_);
+    }
+}
+
 void Viewer::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
@@ -852,10 +977,13 @@ void Viewer::paintEvent(QPaintEvent*) {
         for (const auto& c : Layout().cells) DrawTile(p, c.channel, CellRect(c.col, c.row, c.w, c.h));
     }
     if (editing_) DrawEditOverlay(p);
+    if (ptz_) ptz_->Ready(PtzShown());   // logged in while the arrows are available
+    if (PtzShown()) DrawPtz(p);
 
     QString status = status_;
+    if (focused_ == kIpCamera && status.startsWith("Connexion")) status.clear();   // about the DVR, which is not on screen
     if (status.isEmpty() && !editing_ && focused_ < 0 && Layout().cells.empty())
-        status = EnabledChannels(settings_.dvr).empty()
+        status = EnabledChannels(settings_).empty()
                      ? "Aucune caméra active : ouvre les réglages (clic droit)"
                      : "La disposition « " + W(Layout().name) + " » est vide : clic droit → Modifier la disposition";
     if (!status.isEmpty()) {
@@ -879,10 +1007,17 @@ void Viewer::resizeEvent(QResizeEvent*) {
 }
 
 void Viewer::mousePressEvent(QMouseEvent* e) {
-    if (e->button() == Qt::LeftButton && editing_) OnEditMouseDown(e->position());
+    if (e->button() != Qt::LeftButton) return;
+    if (editing_) { OnEditMouseDown(e->position()); return; }
+    PtzMove m = PtzAt(e->position());
+    if (m == PtzMove::None) return;
+    swallowUp_ = true;
+    ptzKey_ = 0;
+    PtzHold(m);
 }
 
 void Viewer::mouseMoveEvent(QMouseEvent* e) {
+    if (PtzShown()) { ptzMouse_.restart(); update(); }
     if (!editing_) return;
     if (drag_ != Drag::None) {
         dragNow_ = e->position();
@@ -894,7 +1029,11 @@ void Viewer::mouseMoveEvent(QMouseEvent* e) {
 void Viewer::mouseReleaseEvent(QMouseEvent* e) {
     if (e->button() != Qt::LeftButton) return;
     QPointF pt = e->position();
-    if (swallowUp_) { swallowUp_ = false; return; }
+    if (swallowUp_) {
+        swallowUp_ = false;
+        if (!ptzKey_) PtzHold(PtzMove::None);
+        return;
+    }
     if (editing_) { OnEditMouseUp(pt); return; }
     if (GearRect().contains(pt)) { ShowMenu(mapToGlobal(pt.toPoint())); return; }
     if (!settings_.focusDoubleClick) ToggleFocus(ChannelAt(pt));
@@ -906,6 +1045,7 @@ void Viewer::mouseDoubleClickEvent(QMouseEvent* e) {
     if (editing_) { OnEditMouseDown(e->position()); return; }
     QPointF pt = e->position();
     if (GearRect().contains(pt)) return;
+    if (PtzAt(pt) != PtzMove::None) { mousePressEvent(e); return; }   // second quick press
     // Double-click mode: a double-click on a camera shows it alone (or returns to the grid);
     // elsewhere (empty cell), it still toggles full screen.
     int ch = settings_.focusDoubleClick ? ChannelAt(pt) : -1;
@@ -915,7 +1055,7 @@ void Viewer::mouseDoubleClickEvent(QMouseEvent* e) {
 
 void Viewer::contextMenuEvent(QContextMenuEvent* e) {
     if (drag_ != Drag::None) return;
-    ShowMenu(e->globalPos());
+    ShowMenu(e->globalPos(), ChannelAt(e->pos()));
 }
 
 void Viewer::keyPressEvent(QKeyEvent* e) {
@@ -929,7 +1069,24 @@ void Viewer::keyPressEvent(QKeyEvent* e) {
         if (editing_) SetEditing(false);
         else if (focused_ >= 0) ToggleFocus(focused_);
         else if (isFullScreen()) ToggleFullscreen();
-    } else QWidget::keyPressEvent(e);
+    } else {
+        PtzMove m = !PtzShown() || ctrl ? PtzMove::None
+                  : k == Qt::Key_Up ? PtzMove::Up : k == Qt::Key_Down ? PtzMove::Down
+                  : k == Qt::Key_Left ? PtzMove::Left : k == Qt::Key_Right ? PtzMove::Right
+                  : k == Qt::Key_Plus || k == Qt::Key_Equal ? PtzMove::ZoomIn : k == Qt::Key_Minus ? PtzMove::ZoomOut : PtzMove::None;
+        if (m == PtzMove::None) QWidget::keyPressEvent(e);
+        else if (!e->isAutoRepeat()) { PtzHold(m); ptzKey_ = k; }
+    }
+}
+
+void Viewer::keyReleaseEvent(QKeyEvent* e) {
+    if (!e->isAutoRepeat() && ptzKey_ && e->key() == ptzKey_) PtzHold(PtzMove::None);
+    else QWidget::keyReleaseEvent(e);
+}
+
+void Viewer::focusOutEvent(QFocusEvent* e) {
+    PtzHold(PtzMove::None);
+    QWidget::focusOutEvent(e);
 }
 
 void Viewer::closeEvent(QCloseEvent* e) {
@@ -951,8 +1108,32 @@ void Viewer::ToggleFullscreen() {
     }
 }
 
-void Viewer::ShowMenu(QPoint pos) {
+void Viewer::SetFormat(int channel, int format) {
+    for (int ch = 0; ch < kMaxChannels; ch++)
+        if (channel < 0 || ch == channel) settings_.formats[ch] = format;
+    SaveSettings(settings_);
+    update();
+}
+
+void Viewer::ShowMenu(QPoint pos, int channel) {
     QMenu m(this);
+    const std::vector<int> cameras = EnabledChannels(settings_);
+    // Choices for one camera, or for all of them (-1: a mark only if they all have the same format).
+    auto fillFormats = [&](QMenu* f, int ch) {
+        for (int i = 0; i < kPictureFormats; i++) {
+            QAction* a = f->addAction(QString::fromWCharArray(PictureFormatName(i)));
+            a->setCheckable(true);
+            a->setChecked(ch >= 0 ? settings_.formats[ch] == i
+                                  : std::all_of(cameras.begin(), cameras.end(), [&](int c) { return settings_.formats[c] == i; }));
+            a->setProperty("format", (ch + 1) * kPictureFormats + i);
+            if (i % 2 == 0 && i + 1 < kPictureFormats) f->addSeparator();
+        }
+    };
+    if (focused_ >= 0) channel = focused_;
+    if (channel >= 0 && channel < kMaxChannels) {
+        fillFormats(m.addMenu("Format de l'image : " + TileName(channel)), channel);
+        m.addSeparator();
+    }
     QMenu* layouts = m.addMenu("Disposition");
     auto& ls = settings_.layouts.layouts;
     for (size_t i = 0; i < ls.size(); i++) {
@@ -968,8 +1149,15 @@ void Viewer::ShowMenu(QPoint pos) {
     QAction* edit = m.addAction("Modifier la disposition\tCtrl+E");
     edit->setCheckable(true);
     edit->setChecked(editing_);
+    if (!cameras.empty()) {
+        QMenu* formats = m.addMenu("Format des images");
+        fillFormats(formats->addMenu("Toutes les caméras"), -1);
+        formats->addSeparator();
+        for (int ch : cameras) fillFormats(formats->addMenu(TileName(ch)), ch);
+    }
     m.addSeparator();
     QAction* sets = m.addAction("Réglages…");
+    QAction* ipCam = m.addAction("Caméra IP…");
     QAction* perf = settings_.perf.enabled ? m.addAction("Widget Performances…") : nullptr;
     QAction* full = m.addAction("Plein écran\tF11");
     full->setCheckable(true);
@@ -982,9 +1170,12 @@ void Viewer::ShowMenu(QPoint pos) {
     QAction* quit = m.addAction("Quitter\tCtrl+Q");
     QAction* chosen = m.exec(pos);
     if (!chosen) return;
-    if (chosen == add) NewLayout();
+    const QVariant format = chosen->property("format");
+    if (format.isValid()) SetFormat(format.toInt() / kPictureFormats - 1, format.toInt() % kPictureFormats);
+    else if (chosen == add) NewLayout();
     else if (chosen == edit) SetEditing(!editing_);
     else if (chosen == sets) OpenSettings();
+    else if (chosen == ipCam) OpenIpCamSettings();
     else if (chosen == perf) OpenPerfSettings();
     else if (chosen == full) ToggleFullscreen();
     else if (chosen == upd) StartUpdateCheck(true);

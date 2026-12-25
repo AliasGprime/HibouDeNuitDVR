@@ -7,6 +7,7 @@ extern "C" {
 #include <libavutil/log.h>
 }
 #include <cstring>
+#include <memory>
 
 namespace {
 
@@ -41,18 +42,18 @@ void Yuv420ToBgra(const AVFrame* f, bool full, uint8_t* out) {
     }
 }
 
-// Low-latency wrapper around FFmpeg's H.264 decoder: one access unit in, pictures out at once.
-class H264Decoder {
+// Low-latency wrapper around FFmpeg's H.264 or H.265 decoder: one access unit in, pictures out at once.
+class Decoder {
 public:
-    ~H264Decoder() {
+    ~Decoder() {
         av_packet_free(&pkt_);
         av_frame_free(&frame_);
         avcodec_free_context(&ctx_);
     }
 
-    bool Init() {
+    bool Init(bool h265) {
         av_log_set_level(DebugEnabled() ? AV_LOG_WARNING : AV_LOG_QUIET);
-        const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+        const AVCodec* codec = avcodec_find_decoder(h265 ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
         if (!codec) return false;
         ctx_ = avcodec_alloc_context3(codec);
         if (!ctx_) return false;
@@ -113,11 +114,11 @@ VideoChannel::~VideoChannel() {
     if (thread_.joinable()) thread_.join();
 }
 
-void VideoChannel::Submit(std::vector<uint8_t>&& data, bool keyFrame) {
+void VideoChannel::Submit(std::vector<uint8_t>&& data, bool keyFrame, bool h265) {
     receivedFrames++;
     {
         std::lock_guard<std::mutex> g(qlock_);
-        if (gapDetector_.Check(data.data(), data.size()) == H264GapDetector::Result::Gap && !waitingForKey_) {
+        if (!h265 && gapDetector_.Check(data.data(), data.size()) == H264GapDetector::Result::Gap && !waitingForKey_) {
             // A frame is missing: decoding this one would show garbage until the next key frame.
             gaps++;
             DebugLog("missing frame, waiting for next key frame");
@@ -131,7 +132,7 @@ void VideoChannel::Submit(std::vector<uint8_t>&& data, bool keyFrame) {
             queue_.clear();
             if (!keyFrame) { waitingForKey_ = true; return; }
         }
-        queue_.push_back({std::move(data), keyFrame});
+        queue_.push_back({std::move(data), keyFrame, h265});
     }
     qcv_.notify_one();
 }
@@ -155,8 +156,8 @@ bool VideoChannel::TakePicture(std::vector<uint8_t>& bgra, int& width, int& heig
 }
 
 void VideoChannel::Run() {
-    H264Decoder decoder;
-    if (!decoder.Init()) decoderFailed = true;
+    std::unique_ptr<Decoder> decoder;   // made for the first frame, whose format it depends on
+    bool h265 = false;
     std::vector<uint8_t> bgra;
     auto onFrame = [&](const AVFrame* f) {
         if (f->width <= 0 || f->height <= 0) return;
@@ -184,9 +185,15 @@ void VideoChannel::Run() {
             flush = flush_;
             flush_ = false;
         }
+        if (!decoder || h265 != fr.h265) {
+            h265 = fr.h265;
+            decoder = std::make_unique<Decoder>();
+            decoderFailed = !decoder->Init(h265);
+            flush = false;
+        }
         if (decoderFailed) continue;
-        if (flush) decoder.Flush();
-        if (!decoder.Decode(fr.data.data(), fr.data.size(), onFrame)) {
+        if (flush) decoder->Flush();
+        if (!decoder->Decode(fr.data.data(), fr.data.size(), onFrame)) {
             // Corrupt or unexpected data: resynchronise on the next key frame.
             Reset();
         }

@@ -153,7 +153,7 @@ class LayoutGrid(context: Context, private val listener: Listener) : ViewGroup(c
                 val gw = minOf(sr.width(), dp(160f)); val gh = gw * 3 / 4
                 val g = RectF(nowX - gw / 2, nowY - gh / 2, nowX + gw / 2, nowY + gh / 2)
                 canvas.drawRoundRect(g, dp(6f), dp(6f), ghost)
-                canvas.drawText(context.getString(R.string.camera_label, src.channel + 1), g.centerX(),
+                canvas.drawText(CameraTile.cameraName(context, src.channel), g.centerX(),
                     g.centerY() - (ghostText.ascent() + ghostText.descent()) / 2, ghostText)
             }
             Drag.NONE -> {}

@@ -17,12 +17,13 @@ set(FFMPEG_PREFIX "" CACHE PATH "Static minimal FFmpeg (include/ and lib/libavco
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network)
 
-# Shared with the Windows app: layout model, missing-frame detection, "Performances" widget.
+# Shared with the Windows app: layout model, missing-frame detection, "Performances" widget, IP camera.
 set(SHARED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../windows/src")
 
 add_executable(hiboudenuitdvr
   src/main.cpp src/dvr_client.cpp src/video_channel.cpp src/settings.cpp src/settings_dialog.cpp
-  src/updater.cpp src/desktop.cpp src/perf_source.cpp ${SHARED_DIR}/layout.cpp ${SHARED_DIR}/perf.cpp)
+  src/updater.cpp src/desktop.cpp src/perf_source.cpp ${SHARED_DIR}/layout.cpp ${SHARED_DIR}/perf.cpp ${SHARED_DIR}/rtsp_client.cpp
+  ${SHARED_DIR}/ptz_client.cpp)
 qt_add_resources(hiboudenuitdvr "icon" PREFIX "/" BASE res FILES res/hiboudenuitdvr.png)
 
 target_include_directories(hiboudenuitdvr PRIVATE src ${SHARED_DIR} "${FFMPEG_PREFIX}/include")

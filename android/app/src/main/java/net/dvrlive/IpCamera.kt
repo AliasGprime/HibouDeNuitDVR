@@ -1,0 +1,449 @@
+package net.dvrlive
+
+import android.util.Base64
+import android.util.Log
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.security.MessageDigest
+
+/** Channel number of the IP camera in the layouts (the DVR's cameras are 0 to 15). Same as on Windows and Linux. */
+const val IP_CAMERA = 16
+
+data class IpCamConfig(
+    val enabled: Boolean = false,
+    val host: String = "",
+    val port: Int = 554,
+    val user: String = "admin",
+    val password: String = "",
+    /** Secondary stream: smaller picture, less data. */
+    val lowRes: Boolean = false,
+    /** RTSP path for other brands; empty = XiongMai cameras (iCSee, XMEye…). */
+    val path: String = "",
+) {
+    val usable get() = enabled && host.isNotBlank()
+    override fun toString() = "IpCamConfig"   // never lets the password reach a log
+}
+
+/**
+ * Rebuilds pictures (Annex B) from RTP packets: H.264 (RFC 6184) or H.265 (RFC 7798).
+ * Nothing is delivered before the first key picture. Same logic as windows/src/rtsp_client.cpp.
+ */
+class RtpVideo(
+    private val h265: Boolean,
+    private val params: ByteArray,
+    private val onFrame: (ByteArray, Boolean) -> Unit,
+) {
+    private val hdr = if (h265) 2 else 1
+    private var au = ByteArrayOutputStream(1 shl 16)
+    private var ts: Int? = null
+    private var picture = false
+    private var key = false
+    private var sps = false
+    private var fragment = false
+    private var started = false
+
+    fun packet(p: ByteArray, size: Int) {
+        fun u(i: Int) = p[i].toInt() and 0xff
+        var n = size
+        if (n < 12 || u(0) shr 6 != 2) return
+        var i = 12 + (u(0) and 15) * 4
+        if (u(0) and 0x10 != 0) {
+            if (n < i + 4) return
+            i += 4 + (u(i + 2) shl 8 or u(i + 3)) * 4
+        }
+        if (u(0) and 0x20 != 0) n -= u(n - 1)
+        if (n - i <= hdr) return
+        val t = u(4) shl 24 or (u(5) shl 16) or (u(6) shl 8) or u(7)
+        if (ts != null && ts != t && picture) flush()
+        ts = t
+        // Both formats have single units, aggregates of several units, and fragments of one unit.
+        val type = if (h265) u(i) shr 1 and 63 else u(i) and 31
+        when {
+            type == (if (h265) 48 else 24) -> {
+                var o = i + hdr
+                while (o + 2 < n) {
+                    val len = u(o) shl 8 or u(o + 1)
+                    o += 2
+                    if (len <= hdr || o + len > n) break
+                    nal(p, o, len)
+                    o += len
+                }
+            }
+            type == (if (h265) 49 else 28) -> {
+                val fu = u(i + hdr)
+                if (fu and 0x80 != 0) {
+                    begin(if (h265) u(i) and 0x81 or (fu and 63 shl 1) else u(i) and 0xE0 or (fu and 31), u(i + 1))
+                    fragment = true
+                }
+                if (fragment) au.write(p, i + hdr + 1, n - i - hdr - 1)
+                if (fu and 0x40 != 0) fragment = false
+            }
+            type < (if (h265) 48 else 24) -> nal(p, i, n - i)
+        }
+        if (au.size() > MAX_PICTURE) reset()
+        // Some cameras also set the marker on the parameter sets: wait for the picture itself.
+        if (u(1) and 0x80 != 0 && picture) flush()
+    }
+
+    private fun begin(b0: Int, b1: Int) {
+        val type = if (h265) b0 shr 1 and 63 else b0 and 31
+        if (type == (if (h265) 33 else 7)) sps = true
+        if (if (h265) type in 16..21 else type == 5) key = true
+        if (if (h265) type < 32 else type in 1..5) picture = true
+        au.write(START, 0, 4)
+        au.write(b0)
+        if (h265) au.write(b1)
+    }
+
+    private fun nal(p: ByteArray, off: Int, len: Int) {
+        begin(p[off].toInt() and 0xff, p[off + 1].toInt() and 0xff)
+        au.write(p, off + hdr, len - hdr)
+    }
+
+    private fun flush() {
+        val data = if (key && !sps) params + au.toByteArray() else au.toByteArray()
+        val k = key
+        reset()
+        if (k) started = true
+        if (started) onFrame(data, k)
+    }
+
+    private fun reset() {
+        au.reset()
+        picture = false; key = false; sps = false; fragment = false
+    }
+
+    companion object {
+        private val START = byteArrayOf(0, 0, 0, 1)
+        private const val MAX_PICTURE = 8 shl 20
+    }
+}
+
+/**
+ * Live video of an IP camera on the local network, over RTSP (RTP carried in the same TCP
+ * connection). Only ever talks to the configured address.
+ */
+class IpCamClient(private val config: IpCamConfig, private val listener: Listener) {
+
+    enum class Status { CONNECTING, CONNECTED, DISCONNECTED, AUTH_FAILED }
+
+    /** All called on the network thread. */
+    interface Listener {
+        fun onIpState(state: Status, message: String?)
+        /** Before the first picture of a connection; may wait until the decoder is ready. */
+        fun onIpFormat(h265: Boolean)
+        fun onIpFrame(data: ByteArray, keyFrame: Boolean)
+    }
+
+    @Volatile private var session: Session? = null
+
+    fun start() {
+        if (session != null) return
+        // Cameras lock the account after a few wrong passwords: never try refused settings again.
+        if (config == refused) { listener.onIpState(Status.AUTH_FAILED, null); return }
+        val s = Session()
+        session = s                    // before it runs: a session only lives while it is the current one
+        s.start()
+    }
+
+    fun stop() {
+        val s = session
+        session = null
+        s?.close()
+    }
+
+    /** New connection, so the video begins with a key picture. */
+    fun restart() { stop(); start() }
+
+    private class AuthError : IOException()
+    private class Response(val status: Int, val headers: List<Pair<String, String>>, val body: String) {
+        fun all(name: String) = headers.filter { it.first == name }.map { it.second }
+        fun header(name: String) = all(name).firstOrNull().orEmpty()
+    }
+    private class Sdp(val codec: String, val control: String, val base: String, val params: ByteArray)
+
+    private inner class Session : Thread("ipcam") {
+        private var socket: Socket? = null
+        private lateinit var input: DataInputStream
+        private var realm = ""; private var nonce = ""; private var sessionId = ""
+        private var digest = false; private var basic = false; private var qop = false
+        private var cseq = 0
+
+        private val live get() = session === this
+        private fun report(state: Status, message: String? = null) { if (live) listener.onIpState(state, message) }
+
+        fun close() {
+            interrupt()
+            closeSocket()
+        }
+
+        @Synchronized private fun closeSocket() {
+            try { socket?.close() } catch (_: IOException) {}
+            socket = null
+        }
+
+        override fun run() {
+            while (live) {
+                report(Status.CONNECTING)
+                try {
+                    play()
+                } catch (_: AuthError) {
+                    if (live) { refused = config; report(Status.AUTH_FAILED) }
+                    closeSocket()
+                    return
+                } catch (e: Exception) {
+                    Log.w(TAG, "session ended: ${e.javaClass.simpleName}")
+                    report(Status.DISCONNECTED, when (e) {
+                        is UnknownHostException -> "adresse introuvable"
+                        is SocketTimeoutException -> "la caméra ne répond pas"
+                        is Refusal -> e.message
+                        else -> "connexion impossible"
+                    })
+                }
+                closeSocket()
+                try { sleep(3000) } catch (_: InterruptedException) {}
+            }
+        }
+
+        private fun connect() {
+            closeSocket()
+            val s = Socket()
+            synchronized(this) {
+                if (!live) throw IOException("stopped")
+                socket = s
+            }
+            s.tcpNoDelay = true
+            s.soTimeout = 8000
+            s.connect(InetSocketAddress(config.host, config.port), 4000)
+            input = DataInputStream(BufferedInputStream(s.getInputStream(), 1 shl 16))
+            digest = false; basic = false; sessionId = ""; cseq = 0
+        }
+
+        private fun send(method: String, url: String, extra: String = "") {
+            val r = StringBuilder("$method $url RTSP/1.0\r\nCSeq: ${++cseq}\r\nUser-Agent: HibouDeNuitDVR\r\n")
+            if (digest) {
+                val ha1 = md5Hex("${config.user}:$realm:${config.password}")
+                val ha2 = md5Hex("$method:$url")
+                var tail = ""
+                val resp = if (qop) {
+                    val nc = "%08x".format(cseq)
+                    val cnonce = md5Hex(nonce + nc).take(16)
+                    tail = ", qop=auth, nc=$nc, cnonce=\"$cnonce\""
+                    md5Hex("$ha1:$nonce:$nc:$cnonce:auth:$ha2")
+                } else md5Hex("$ha1:$nonce:$ha2")
+                r.append("Authorization: Digest username=\"${config.user}\", realm=\"$realm\", nonce=\"$nonce\", uri=\"$url\", response=\"$resp\"$tail\r\n")
+            } else if (basic) {
+                r.append("Authorization: Basic ${Base64.encodeToString("${config.user}:${config.password}".toByteArray(), Base64.NO_WRAP)}\r\n")
+            }
+            if (sessionId.isNotEmpty()) r.append("Session: $sessionId\r\n")
+            val out = socket?.getOutputStream() ?: throw IOException("stopped")
+            out.write(r.append(extra).append("\r\n").toString().toByteArray())
+            out.flush()
+        }
+
+        private fun line(first: Int = -1): String {
+            val b = ByteArrayOutputStream()
+            if (first >= 0) b.write(first)
+            while (true) {
+                val c = input.readUnsignedByte()
+                if (c == '\n'.code) return b.toString("UTF-8").trim()
+                b.write(c)
+                if (b.size() > 65536) throw Refusal("réponse RTSP invalide")
+            }
+        }
+
+        /** [first]: first byte when already read. */
+        private fun response(first: Int = -1): Response {
+            var f = first
+            while (true) {
+                if (f < 0) f = input.readUnsignedByte()
+                if (f == '$'.code) {                      // video already flowing: skip it
+                    input.readUnsignedByte()
+                    input.readFully(ByteArray(input.readUnsignedShort()))
+                    f = -1
+                    continue
+                }
+                val status = line(f)
+                f = -1
+                if (status.isEmpty()) continue
+                val headers = ArrayList<Pair<String, String>>()
+                while (true) {
+                    val l = line()
+                    if (l.isEmpty()) break
+                    if (headers.size > 100) throw Refusal("réponse RTSP invalide")
+                    val c = l.indexOf(':')
+                    if (c > 0) headers += l.substring(0, c).trim().lowercase() to l.substring(c + 1).trim()
+                }
+                val len = headers.firstOrNull { it.first == "content-length" }?.second?.toIntOrNull() ?: 0
+                if (len !in 0..(1 shl 20)) throw Refusal("réponse RTSP invalide")
+                val body = ByteArray(len).also { input.readFully(it) }
+                if (!status.startsWith("RTSP/1.")) continue    // a request from the camera: ignored
+                return Response(status.split(' ').getOrNull(1)?.toIntOrNull() ?: 0, headers, String(body))
+            }
+        }
+
+        private fun request(method: String, url: String, extra: String = ""): Response {
+            send(method, url, extra)
+            val r = response()
+            if (r.status != 401) return r
+            digest = false; basic = false
+            for (h in r.all("www-authenticate")) {
+                if (h.startsWith("digest", true)) {
+                    realm = quoted(h, "realm"); nonce = quoted(h, "nonce")
+                    qop = h.contains("qop=", true)
+                    digest = true
+                } else if (h.startsWith("basic", true)) basic = true
+            }
+            if (!digest && !basic) return r
+            send(method, url, extra)
+            return response()
+        }
+
+        private fun paths(): List<String> {
+            if (config.path.isNotBlank()) return listOf("/" + config.path.trim().removePrefix("/"))
+            // XiongMai: the account is part of the path. Most firmwares take the hashed password, some the plain one.
+            fun path(pw: String) =
+                "/user=${escape(config.user)}_password=${pw}_channel=0_stream=${if (config.lowRes) 1 else 0}&onvif=0.sdp?real_stream"
+            return listOf(path(xmPasswordHash(config.password)), path(escape(config.password)))
+        }
+
+        private fun play() {
+            val root = "rtsp://" + (if (':' in config.host) "[${config.host}]" else config.host) + ":${config.port}"
+            var r: Response? = null
+            var url = ""
+            val paths = paths()
+            for ((i, p) in paths.withIndex()) {
+                connect()
+                url = root + p
+                r = try {
+                    request("DESCRIBE", url, "Accept: application/sdp\r\n")
+                } catch (e: IOException) {
+                    // Some cameras hang up on a refused account instead of answering.
+                    if (live && i + 1 < paths.size) continue
+                    throw e
+                }
+                if (r.status == 200) break
+            }
+            if (r!!.status == 401 || r.status == 403) throw AuthError()
+            if (r.status != 200) throw Refusal("erreur ${r.status}")
+
+            val sdp = parseSdp(r.body) ?: throw Refusal("aucune vidéo proposée")
+            val h265 = sdp.codec == "h265" || sdp.codec == "hevc"
+            if (!h265 && sdp.codec != "h264") throw Refusal("format vidéo ${sdp.codec} non pris en charge")
+
+            val base = r.header("content-base").ifEmpty { if (sdp.base.startsWith("rtsp://")) sdp.base else url }
+            var track = when {
+                sdp.control.isEmpty() || sdp.control == "*" -> base
+                sdp.control.startsWith("rtsp://") -> sdp.control
+                else -> base.removeSuffix("/") + "/" + sdp.control
+            }
+            // Never let the camera send us (and our credentials) to another machine.
+            if (!track.startsWith("$root/")) track = root + "/" + track.removePrefix("rtsp://").substringAfter('/', "")
+
+            r = request("SETUP", track, "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n")
+            if (r.status != 200) throw Refusal("flux vidéo refusé, erreur ${r.status}")
+            val s = r.header("session")
+            sessionId = s.substringBefore(';').trim()
+            val timeout = number(s, "timeout=") ?: 60
+            val channel = number(r.header("transport"), "interleaved=") ?: 0
+
+            if (live) listener.onIpFormat(h265)
+            val rtp = RtpVideo(h265, sdp.params) { data, key -> if (live) listener.onIpFrame(data, key) }
+            // Video may arrive before the answer to PLAY, so both are handled by the loop below.
+            send("PLAY", url, "Range: npt=0.000-\r\n")
+            var playing = false
+            val keepAlive = (timeout / 2).coerceIn(5, 25) * 1_000_000_000L
+            var next = System.nanoTime() + keepAlive
+            var lastVideo = System.nanoTime()
+            val packet = ByteArray(65536)
+            while (live) {
+                val now = System.nanoTime()
+                if (now - lastVideo > 10_000_000_000L) throw Refusal("plus d'image")
+                if (now - next >= 0) { send("GET_PARAMETER", url); next = now + keepAlive }
+                when (val b = input.readUnsignedByte()) {
+                    '$'.code -> {
+                        val ch = input.readUnsignedByte()
+                        val n = input.readUnsignedShort()
+                        input.readFully(packet, 0, n)
+                        if (ch != channel) continue
+                        if (!playing) { playing = true; report(Status.CONNECTED) }
+                        lastVideo = now
+                        rtp.packet(packet, n)
+                    }
+                    'R'.code -> {
+                        r = response(b)
+                        if (!playing && r.status != 200) throw Refusal("lecture refusée, erreur ${r.status}")
+                    }
+                    // anything else: resynchronise on the next packet
+                }
+            }
+        }
+    }
+
+    /** A failure whose message can be shown. */
+    private class Refusal(message: String) : IOException(message)
+
+    companion object {
+        private const val TAG = "IpCamera"
+
+        /** Settings the camera refused, for the life of the app. */
+        @Volatile private var refused: IpCamConfig? = null
+
+        /** Called when the user saves the settings: allows one new try. */
+        fun forgetRefusal() { refused = null }
+
+        private fun md5(s: String) = MessageDigest.getInstance("MD5").digest(s.toByteArray())
+        private fun md5Hex(s: String) = md5(s).joinToString("") { "%02x".format(it) }
+
+        /** XiongMai cameras expect this 8-character digest where others take the password itself. */
+        fun xmPasswordHash(password: String): String {
+            val set = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+            val d = md5(password).map { it.toInt() and 0xff }
+            return (0 until 16 step 2).joinToString("") { set[(d[it] + d[it + 1]) % 62].toString() }
+        }
+
+        private fun escape(s: String) = s.toByteArray().joinToString("") {
+            val c = (it.toInt() and 0xff).toChar()
+            if (c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c in "-._~!$*()") c.toString() else "%%%02X".format(it)
+        }
+
+        private fun quoted(s: String, key: String) =
+            Regex("$key=\"([^\"]*)\"", RegexOption.IGNORE_CASE).find(s)?.groupValues?.get(1).orEmpty()
+
+        private fun number(s: String, key: String) =
+            Regex(Regex.escape(key) + "(\\d{1,6})", RegexOption.IGNORE_CASE).find(s)?.groupValues?.get(1)?.toInt()
+
+        private fun parseSdp(body: String): Sdp? {
+            var video = false; var inVideo = false; var header = true
+            var codec = ""; var control = ""; var base = ""
+            val params = ByteArrayOutputStream()
+            for (l in body.lines().map { it.trim() }) when {
+                l.startsWith("m=") -> {
+                    header = false
+                    inVideo = l.startsWith("m=video") && !video
+                    if (inVideo) video = true
+                }
+                l.startsWith("a=control:") -> {
+                    val v = l.substring(10)
+                    if (inVideo) control = v else if (header && v != "*") base = v
+                }
+                inVideo && l.startsWith("a=rtpmap:") -> codec = l.substringAfter(' ', "").substringBefore('/').trim().lowercase()
+                // H.264: one list; H.265: one list per kind.
+                inVideo && l.startsWith("a=fmtp:") -> for (k in listOf("sprop-parameter-sets=", "sprop-vps=", "sprop-sps=", "sprop-pps=")) {
+                    if (k !in l) continue
+                    for (v in l.substringAfter(k).substringBefore(';').split(',')) {
+                        val nal = try { Base64.decode(v.trim(), Base64.DEFAULT) } catch (_: IllegalArgumentException) { continue }
+                        if (nal.isNotEmpty()) { params.write(byteArrayOf(0, 0, 0, 1)); params.write(nal) }
+                    }
+                }
+            }
+            return if (video) Sdp(codec, control, base, params.toByteArray()) else null
+        }
+    }
+}

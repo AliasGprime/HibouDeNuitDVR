@@ -183,6 +183,55 @@ bool ShowPerfDialog(QWidget* parent, PerfConfig& config) {
     return true;
 }
 
+bool ShowIpCamDialog(QWidget* parent, IpCamConfig& config) {
+    QDialog dlg(parent);
+    dlg.setWindowTitle("Caméra IP");
+    auto* root = new QVBoxLayout(&dlg);
+    // First opening: ticked already, since filling the form is meant to show the camera.
+    auto* enabled = new QCheckBox("Afficher une caméra IP du réseau local");
+    enabled->setChecked(config.enabled || config.host.empty());
+    root->addWidget(enabled);
+    auto* form = new QFormLayout;
+    root->addLayout(form);
+    auto* host = new QLineEdit(QString::fromStdString(config.host));
+    auto* port = new QSpinBox;
+    port->setRange(1, 65535);
+    port->setValue(config.port);
+    auto* user = new QLineEdit(QString::fromStdString(config.user));
+    auto* pass = new QLineEdit(QString::fromStdString(config.password));
+    pass->setEchoMode(QLineEdit::Password);
+    auto* path = new QLineEdit(QString::fromStdString(config.path));
+    path->setPlaceholderText("autres marques ; sinon laisser vide");
+    form->addRow("Adresse IP ou nom", host);
+    form->addRow("Port RTSP", port);
+    form->addRow("Identifiant", user);
+    form->addRow("Mot de passe", pass);
+    form->addRow("Chemin RTSP", path);
+    auto* low = new QCheckBox("Image réduite (moins de travail pour l'ordinateur)");
+    low->setChecked(config.lowRes);
+    root->addWidget(low);
+    auto* note = new QLabel("Le mot de passe est celui de la caméra elle-même, pas forcément celui du compte de l'application du fabricant.");
+    note->setWordWrap(true);
+    root->addWidget(note);
+    auto* buttons = new QDialogButtonBox;
+    buttons->addButton("Enregistrer", QDialogButtonBox::AcceptRole)->setDefault(true);
+    buttons->addButton("Annuler", QDialogButtonBox::RejectRole);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    root->addWidget(buttons);
+    host->setFocus();
+    if (dlg.exec() != QDialog::Accepted) return false;
+
+    config.host = host->text().trimmed().toStdString();
+    config.enabled = enabled->isChecked() && !config.host.empty();
+    config.port = port->value();
+    config.user = user->text().trimmed().toStdString();
+    config.password = pass->text().toStdString();
+    config.path = path->text().trimmed().toStdString();
+    config.lowRes = low->isChecked();
+    return true;
+}
+
 bool PromptText(QWidget* parent, const QString& title, const QString& label, QString& text) {
     bool ok = false;
     QString t = QInputDialog::getText(parent, title, label, QLineEdit::Normal, text, &ok).trimmed();

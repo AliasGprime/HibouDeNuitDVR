@@ -7,6 +7,7 @@ import java.io.EOFException
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -66,6 +67,7 @@ class DvrClient(private val config: DvrConfig, private val listener: Listener) {
     fun startChannel(channel: Int) {
         synchronized(lock) {
             wanted.add(channel)
+            requestedAt = System.nanoTime()
             if (connected) requestStart(channel)
         }
     }
@@ -178,6 +180,7 @@ class DvrClient(private val config: DvrConfig, private val listener: Listener) {
     private class Header(val cmd: Int, val length: Int, val seq: Int, val arg: Int)
 
     private val headerBuf = ByteArray(HEADER)
+    private var requestedAt = 0L                      // last time a channel was requested (lock held)
 
     private fun readHeader(input: DataInputStream): Header {
         input.readFully(headerBuf)
@@ -188,9 +191,28 @@ class DvrClient(private val config: DvrConfig, private val listener: Listener) {
         return Header(b.getInt(4), len, b.getInt(12), b.getInt(16))
     }
 
+    /**
+     * Waits for the next message. A long silence means a dead connection, but only while a camera is
+     * requested: with only the IP camera on screen, the DVR has nothing to send.
+     */
+    private fun waitData(input: DataInputStream) {
+        while (true) {
+            input.mark(1)
+            try {
+                if (input.read() < 0) throw EOFException()
+                input.reset()
+                return
+            } catch (e: SocketTimeoutException) {
+                val idle = synchronized(lock) { wanted.isEmpty() || System.nanoTime() - requestedAt < 10_000_000_000L }
+                if (!running || !idle) throw e
+            }
+        }
+    }
+
     private fun readLoop(input: DataInputStream) {
         var body = ByteArray(64 * 1024)
         while (running) {
+            waitData(input)
             val h = readHeader(input)
             if (h.length > body.size) body = ByteArray(h.length)
             input.readFully(body, 0, h.length)

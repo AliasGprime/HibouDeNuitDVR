@@ -57,6 +57,7 @@ AppSettings LoadSettings() {
     s.skippedVersion = q.value("SkippedVersion", "").toString();
     s.geometry = QByteArray::fromBase64(q.value("Geometry", "").toString().toLatin1());
     s.hideText = q.value("HideText", 0).toInt() != 0;
+    s.formats = ParsePictureFormats(Std(q.value("PictureFormats", "").toString()));
     s.focusDoubleClick = q.value("FocusDoubleClick", 0).toInt() != 0;
     q.endGroup();
 
@@ -70,8 +71,19 @@ AppSettings LoadSettings() {
     s.perf.bars = q.value("Bars", 1).toInt() != 0;
     q.endGroup();
 
+    q.beginGroup("CameraIP");
+    s.ipCam.host = Std(q.value("Host", "").toString());
+    s.ipCam.enabled = q.value("Enabled", 0).toInt() != 0 && !s.ipCam.host.empty();
+    s.ipCam.port = q.value("Port", 554).toInt();
+    if (s.ipCam.port <= 0 || s.ipCam.port > 65535) s.ipCam.port = 554;
+    s.ipCam.user = Std(q.value("User", "admin").toString());
+    s.ipCam.password = Decode(q.value("Password", "").toString());
+    s.ipCam.lowRes = q.value("LowRes", 0).toInt() != 0;
+    s.ipCam.path = Std(q.value("Path", "").toString());
+    q.endGroup();
+
     // Camera layouts.
-    std::vector<int> enabled = EnabledChannels(s.dvr);
+    std::vector<int> enabled = EnabledChannels(s);
     q.beginGroup("Layouts");
     int count = q.value("Count", 0).toInt();
     for (int i = 0; i < count && i < 64; i++) {
@@ -123,6 +135,7 @@ void SaveSettings(const AppSettings& s) {
         q.setValue("SkippedVersion", s.skippedVersion);
         q.setValue("Geometry", QString::fromLatin1(s.geometry.toBase64()));
         q.setValue("HideText", s.hideText ? 1 : 0);
+        q.setValue("PictureFormats", Str(PictureFormatsText(s.formats)));
         q.setValue("FocusDoubleClick", s.focusDoubleClick ? 1 : 0);
         q.endGroup();
 
@@ -132,6 +145,16 @@ void SaveSettings(const AppSettings& s) {
         q.setValue("Order", Str(PerfOrderText(s.perf.order)));
         q.setValue("Background", s.perf.background);
         q.setValue("Bars", s.perf.bars ? 1 : 0);
+        q.endGroup();
+
+        q.beginGroup("CameraIP");
+        q.setValue("Enabled", s.ipCam.enabled ? 1 : 0);
+        q.setValue("Host", Str(s.ipCam.host));
+        q.setValue("Port", s.ipCam.port);
+        q.setValue("User", Str(s.ipCam.user));
+        q.setValue("Password", Encode(s.ipCam.password));
+        q.setValue("LowRes", s.ipCam.lowRes ? 1 : 0);
+        q.setValue("Path", Str(s.ipCam.path));
         q.endGroup();
 
         q.remove("Layouts");  // rewrite the whole section
@@ -149,12 +172,13 @@ void SaveSettings(const AppSettings& s) {
 }
 
 void UpdateLayouts(const AppSettings& before, AppSettings& edited) {
-    edited.layouts.UpdateChannels(EnabledChannels(before.dvr), EnabledChannels(edited.dvr));
+    edited.layouts.UpdateChannels(EnabledChannels(before), EnabledChannels(edited));
     if (edited.perf.enabled != before.perf.enabled) edited.layouts.EnablePerfWidget(edited.perf.enabled);
 }
 
-std::vector<int> EnabledChannels(const DvrConfig& c) {
+std::vector<int> EnabledChannels(const AppSettings& s) {
     std::vector<int> v;
-    for (int ch = 0; ch < c.channels; ch++) if (!c.disabled.count(ch)) v.push_back(ch);
+    for (int ch = 0; ch < s.dvr.channels; ch++) if (!s.dvr.disabled.count(ch)) v.push_back(ch);
+    if (s.ipCam.enabled) v.push_back(kIpCamera);
     return v;
 }

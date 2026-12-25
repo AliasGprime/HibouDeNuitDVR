@@ -454,6 +454,130 @@ bool ShowPerfDialog(HWND owner, PerfConfig& config) {
     return st.ok;
 }
 
+// ---------------------------------------------------------------- IP camera
+
+namespace {
+
+struct IpCamDialogState { bool done = false, ok = false; };
+
+LRESULT CALLBACK IpCamProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<IpCamDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+    } else if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
+        st->ok = LOWORD(wp) == IDOK;
+        st->done = true;
+        return 0;
+    } else if (msg == WM_CLOSE) {
+        st->done = true;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+std::string Trimmed(std::wstring s) {
+    while (!s.empty() && iswspace(s.back())) s.pop_back();
+    while (!s.empty() && iswspace(s.front())) s.erase(0, 1);
+    return ToUtf8(s);
+}
+
+}  // namespace
+
+bool ShowIpCamDialog(HWND owner, IpCamConfig& config) {
+    static bool registered = false;
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    if (!registered) {
+        WNDCLASSEXW wc = {sizeof(wc)};
+        wc.lpfnWndProc = IpCamProc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"HibouIpCam";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    int dpi = owner ? int(GetDpiForWindow(owner)) : 96;
+    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
+    NONCLIENTMETRICSW ncm = {sizeof(ncm)};
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi);
+    HFONT font = CreateFontIndirectW(&ncm.lfMessageFont);
+
+    IpCamDialogState st;
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    const int width = S(380), margin = S(16), rowH = S(26), fieldH = S(50), noteH = S(50), bw = S(100), bh = S(28);
+    const int height = margin + rowH + S(6) + 5 * fieldH + rowH + S(6) + noteH + S(8) + bh + margin;
+    RECT r = {0, 0, width, height};
+    AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_DLGMODALFRAME, dpi);
+    RECT ro;
+    if (owner) GetWindowRect(owner, &ro); else SystemParametersInfoW(SPI_GETWORKAREA, 0, &ro, 0);
+    int w = r.right - r.left, h = r.bottom - r.top;
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HibouIpCam", L"Caméra IP", style,
+                                ro.left + (ro.right - ro.left - w) / 2, ro.top + (ro.bottom - ro.top - h) / 2, w, h,
+                                owner, nullptr, inst, &st);
+    int y = margin;
+    auto make = [&](const wchar_t* cls, const wchar_t* t, DWORD s, int id, int x, int cw, int ch, DWORD ex = 0) {
+        HWND c = CreateWindowExW(ex, cls, t, WS_CHILD | WS_VISIBLE | s, x, y, cw, ch, hwnd, (HMENU)(INT_PTR)id, inst, nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+        return c;
+    };
+    auto check = [&](const wchar_t* t, int id, bool on) {
+        HWND c = make(L"BUTTON", t, WS_TABSTOP | BS_AUTOCHECKBOX, id, margin, width - 2 * margin, S(22));
+        SendMessageW(c, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+        y += rowH;
+        return c;
+    };
+    auto field = [&](const wchar_t* t, int id, const std::wstring& v, DWORD s) {
+        make(L"STATIC", t, 0, id + 50, margin, width - 2 * margin, S(18));
+        y += S(18);
+        HWND c = make(L"EDIT", v.c_str(), WS_TABSTOP | ES_AUTOHSCROLL | s, id, margin, width - 2 * margin, S(24), WS_EX_CLIENTEDGE);
+        y += fieldH - S(18);
+        return c;
+    };
+    // First opening: ticked already, since filling the form is meant to show the camera.
+    HWND enabled = check(L"Afficher une caméra IP du réseau local", 500, config.enabled || config.host.empty());
+    y += S(6);
+    HWND host = field(L"Adresse IP ou nom", 501, FromUtf8(config.host), 0);
+    HWND port = field(L"Port RTSP", 502, std::to_wstring(config.port), ES_NUMBER);
+    HWND user = field(L"Identifiant", 503, FromUtf8(config.user), 0);
+    HWND pass = field(L"Mot de passe", 504, FromUtf8(config.password), ES_PASSWORD);
+    HWND path = field(L"Chemin RTSP (autres marques ; sinon laisser vide)", 505, FromUtf8(config.path), 0);
+    HWND low = check(L"Image réduite (moins de travail pour l'ordinateur)", 506, config.lowRes);
+    y += S(6);
+    make(L"STATIC", L"Le mot de passe est celui de la caméra elle-même, pas forcément celui du compte de l'application du fabricant.",
+         0, 560, margin, width - 2 * margin, noteH);
+    y += noteH + S(8);
+    make(L"BUTTON", L"Enregistrer", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, width - margin - 2 * bw - S(8), bw, bh);
+    make(L"BUTTON", L"Annuler", WS_TABSTOP, IDCANCEL, width - margin - bw, bw, bh);
+
+    if (owner) EnableWindow(owner, FALSE);
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    SetFocus(host);
+    MSG m;
+    while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+        if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) { st.done = true; continue; }
+        if (!IsDialogMessageW(hwnd, &m)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    if (st.ok) {
+        config.host = Trimmed(Text(host));
+        config.enabled = SendMessageW(enabled, BM_GETCHECK, 0, 0) == BST_CHECKED && !config.host.empty();
+        int n = _wtoi(Text(port).c_str());
+        config.port = n > 0 && n < 65536 ? n : 554;
+        config.user = Trimmed(Text(user));
+        config.password = ToUtf8(Text(pass));
+        config.path = Trimmed(Text(path));
+        config.lowRes = SendMessageW(low, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    }
+    if (owner) EnableWindow(owner, TRUE);
+    DestroyWindow(hwnd);
+    DeleteObject(font);
+    if (owner) SetForegroundWindow(owner);
+    return st.ok;
+}
+
 // ---------------------------------------------------------------- one-line text prompt
 
 namespace {

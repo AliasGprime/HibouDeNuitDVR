@@ -5,9 +5,12 @@
 #include "dvr_client.h"
 #include "layout.h"
 #include "perf.h"
+#include "picture_format.h"
+#include "rtsp_client.h"
 
 struct AppSettings {
     DvrConfig dvr;
+    IpCamConfig ipCam;             // camera outside the DVR ([CameraIP] section)
     bool configured = false;
     bool checkUpdates = true;
     std::wstring skippedVersion;   // "ignore this version" from the update prompt
@@ -15,12 +18,13 @@ struct AppSettings {
     bool maximized = false;
     bool focusDoubleClick = false; // show a camera alone on double-click instead of a single click
     bool hideText = false;         // no camera names nor frame rates on the pictures
+    PictureFormats formats = {};   // display format of each camera (4:3, 16:9, stretched…)
     LayoutSet layouts;             // camera layouts ([Layouts] section)
     PerfConfig perf;               // "Performances" widget ([Performances] section)
 };
 
-// Enabled cameras (0-based), in order.
-std::vector<int> EnabledChannels(const DvrConfig& c);
+// Enabled cameras (0-based, kIpCamera last), in order.
+std::vector<int> EnabledChannels(const AppSettings& s);
 
 // After the settings dialog: brings `edited.layouts` in line with the cameras and widget now enabled.
 void UpdateLayouts(const AppSettings& before, AppSettings& edited);

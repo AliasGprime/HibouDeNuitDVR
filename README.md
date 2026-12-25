@@ -35,6 +35,8 @@ On peut désactiver la vérification dans les réglages, ou ignorer une version 
 - Décodage H.264 sans tampon : chaque image est affichée dès qu'elle est décodée. Si le décodeur prend plus d'environ 330 ms de retard, l'application repart à la prochaine image clé plutôt que d'accumuler du délai.
 - Cadence affichée par caméra. Sous Windows et Linux, un réglage masque tous les textes sur les images (noms des caméras et cadence).
 - Caméras désactivables dans les réglages : une caméra décochée n'est jamais demandée au DVR et n'utilise aucune bande passante.
+- Caméra IP du réseau local : affichée dans une case à côté des caméras du DVR, en RTSP, sans passer par le service en ligne du fabricant.
+- Format d'image au choix pour chaque caméra : d'origine, 4:3, 16:9 ou toute la case, en étirant l'image ou en coupant ses bords.
 - Widget « Performances » (Windows et Linux) : une case de la disposition peut afficher l'état de l'ordinateur à la place d'une caméra.
 - Reconnexion automatique.
 - Windows et Linux : F11 ou double-clic pour le plein écran (en mode double-clic, double-cliquer sur une case vide), clic droit pour le menu, Ctrl+E pour modifier la disposition, Ctrl+1 à 9 pour changer de disposition, position de la fenêtre mémorisée.
@@ -75,7 +77,7 @@ Le programme est produit dans `windows\HibouDeNuitDVR.exe`. Il est autonome (bib
 sh linux/build.sh
 ```
 
-Le script télécharge le code source de FFmpeg (empreinte vérifiée), le compile avec le seul décodeur H.264, puis produit `linux/HibouDeNuitDVR-linux-x86_64`. Les versions publiées sont compilées sur Ubuntu 24.04 : le programme demande alors glibc 2.39 et Qt 6.4 ou plus récents, et fonctionne sur les distributions plus récentes (CachyOS et Arch compris). Sous WSL, `HIBOU_BUILD_DIR=~/hibou-build sh linux/build.sh` compile beaucoup plus vite qu'à travers `/mnt`.
+Le script télécharge le code source de FFmpeg (empreinte vérifiée), le compile avec les seuls décodeurs H.264 et H.265, puis produit `linux/HibouDeNuitDVR-linux-x86_64`. Les versions publiées sont compilées sur Ubuntu 24.04 : le programme demande alors glibc 2.39 et Qt 6.4 ou plus récents, et fonctionne sur les distributions plus récentes (CachyOS et Arch compris). Sous WSL, `HIBOU_BUILD_DIR=~/hibou-build sh linux/build.sh` compile beaucoup plus vite qu'à travers `/mnt`.
 
 **Publier une version** — changer `VERSION`, compiler les trois applications, puis créer sur GitHub une version `vX.Y.Z` qui contient `HibouDeNuitDVR.apk`, `HibouDeNuitDVR.exe`, `HibouDeNuitDVR-linux-x86_64` et `install-linux.sh` (copie de `linux/install.sh`). Ces noms de fichiers sont ceux que cherchent les mises à jour automatiques et la commande d'installation.
 
@@ -92,6 +94,14 @@ Au premier lancement, entre l'adresse du DVR, le port (9000), l'identifiant et l
 - le bouton « Disposition » permet de changer de disposition, d'en créer une nouvelle (copie de l'actuelle), de la renommer ou de la supprimer.
 
 Tout est enregistré dès qu'on touche « Terminé ».
+
+**Format des images** — roue dentée → Format des images, puis une caméra ou « Toutes les caméras » ; sous Windows et Linux, un clic droit sur une caméra propose directement son format. « Étirer » montre toute l'image mais la déforme ; « remplir » garde les proportions et coupe ce qui dépasse. « Toute la case » ne laisse aucune bande noire. Seul l'affichage change, pas les réglages du DVR ni des caméras.
+
+**Caméra IP** — roue dentée en bas à droite (ou clic droit sous Windows et Linux) → Caméra IP…, puis l'adresse de la caméra, son identifiant et son mot de passe. Laisser le chemin RTSP vide pour les caméras XiongMai (applications iCSee, XMEye…) ; pour les autres marques, l'indiquer (il est dans la documentation de la caméra). La vidéo peut être en H.264 ou en H.265 ; pour le H.265, Windows a besoin des « Extensions vidéo HEVC » du Microsoft Store, souvent déjà installées. Dans le routeur, réserver l'adresse de la caméra pour qu'elle ne change pas.
+
+**Tourner et zoomer** (caméras XiongMai motorisées) — afficher la caméra IP seule : des flèches et les boutons + et − apparaissent en bas à gauche. La caméra bouge tant qu'on garde le bouton enfoncé ; un toucher bref la déplace un peu. Sous Windows et Linux, bouger la souris fait apparaître les boutons, et les touches fléchées, + et − font la même chose. Les commandes passent par le port 34567 de la caméra, sur le réseau local ; ne pas ouvrir ce port sur Internet.
+
+L'application ne se connecte qu'à l'adresse indiquée, mais elle n'empêche pas la caméra de joindre les serveurs de son fabricant : pour cela, bloquer l'accès Internet de la caméra dans le routeur. Le mot de passe RTSP circule sans chiffrement sur le réseau local.
 
 **Widget « Performances »** (Windows et Linux) — il n'est pas affiché par défaut. Pour l'ajouter : modifier la disposition, cliquer une case vide, puis « Widget « Performances » » ; ou cocher le widget dans les réglages. Il se déplace, s'agrandit et se retire comme une caméra ; le décocher dans les réglages le retire de toutes les dispositions. Roue dentée en bas à droite (ou clic droit) → Widget Performances… permet de choisir ce qu'il affiche :
 

@@ -29,8 +29,10 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
-class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, LayoutGrid.Listener {
+class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, LayoutGrid.Listener, IpCamClient.Listener {
 
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var config: DvrConfig
@@ -54,6 +56,12 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     private var connectionText: String? = null
     private lateinit var status: TextView
     private var client: DvrClient? = null
+    private lateinit var ipConfig: IpCamConfig
+    private lateinit var ipCam: IpCamClient
+    /** Turns and zooms the IP camera; null when stopped or not available for this camera. */
+    private var ptz: PtzClient? = null
+    private lateinit var ptzPad: LinearLayout
+    private lateinit var ptzError: TextView
     private var focused: CameraTile? = null
     private var backCallback: Any? = null
     private lateinit var updater: Updater
@@ -69,17 +77,22 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         config = loadConfig()
+        ipConfig = loadIpConfig()
+        ipCam = IpCamClient(ipConfig, this)
         updater = Updater(this)
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        enabledChannels = (0 until config.channels).filter { it !in config.disabled }
+        enabledChannels = channelsOf(config.channels, config.disabled, ipConfig)
         layouts = loadLayouts()
         focusDoubleTap = prefs().getBoolean(KEY_FOCUS_DOUBLE_TAP, false)
         grid = LayoutGrid(this, this)
         tiles = Array(enabledChannels.size) { i ->
-            CameraTile(this, enabledChannels[i], this).apply { setOnClickListener { onTileTapped(this) } }
+            CameraTile(this, enabledChannels[i], this).apply {
+                pictureFormat = PictureFormat.entries.getOrElse(prefs().getInt(KEY_FORMAT + channel, 0)) { PictureFormat.ORIGINAL }
+                setOnClickListener { onTileTapped(this) }
+            }
         }
-        tileByChannel = arrayOfNulls(config.channels)
+        tileByChannel = arrayOfNulls(IP_CAMERA + 1)
         tiles.forEach { tileByChannel[it.channel] = it; grid.addView(it) }
 
         toolbar = buildToolbar()
@@ -116,6 +129,9 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         }
         root.addView(gear, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END))
 
+        ptzPad = buildPtzPad()
+        root.addView(ptzPad, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START))
+
         setContentView(root)
         hideSystemBars()
 
@@ -148,8 +164,12 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         super.onStart()
         val c = DvrClient(config, this)
         client = c
-        tiles.filter { it.decoder != null && it.visibility == View.VISIBLE }.forEach { c.startChannel(it.channel) }
+        tiles.filter { it.surfaceReady && it.visibility == View.VISIBLE }.forEach {
+            if (it.channel == IP_CAMERA) ipCam.start() else if (it.decoder != null) c.startChannel(it.channel)
+        }
         c.start()
+        if (ipConfig.usable && ipConfig.path.isBlank()) ptz = PtzClient(ipConfig) { e -> ui.post { showPtzError(e) } }
+        ptz?.ready(ptzPad.visibility == View.VISIBLE)
         ui.post(fpsTicker)
     }
 
@@ -157,6 +177,9 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         ui.removeCallbacks(fpsTicker)
         client?.stop()
         client = null
+        ipCam.stop()
+        ptz?.close()          // stops the camera if it is turning
+        ptz = null
         super.onStop()
     }
 
@@ -168,11 +191,12 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     // ---- tiles ----
 
     override fun onTileSurfaceReady(tile: CameraTile) {
-        client?.startChannel(tile.channel)
+        if (tile.channel == IP_CAMERA) { if (client != null) ipCam.restart() }
+        else client?.startChannel(tile.channel)
     }
 
     override fun onTileSurfaceGone(tile: CameraTile) {
-        client?.stopChannel(tile.channel)
+        if (tile.channel == IP_CAMERA) ipCam.stop() else client?.stopChannel(tile.channel)
     }
 
     /** One tap (or two quick taps, depending on the settings) shows a camera alone / returns to the grid. */
@@ -219,7 +243,46 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             val show = if (focused != null) t === focused else l.find(t.channel) != null
             t.visibility = if (show) View.VISIBLE else View.GONE
         }
+        val pad = focused?.channel == IP_CAMERA && ipConfig.path.isBlank() && !editing
+        if (!pad) { ptz?.move(null); showPtzError(null) }
+        ptz?.ready(pad)
+        ptzPad.visibility = if (pad) View.VISIBLE else View.GONE
         updateStatus()
+    }
+
+    // ---- IP camera: turn and zoom ----
+
+    private fun buildPtzPad(): LinearLayout {
+        val d = resources.displayMetrics.density
+        val size = (54 * d).toInt()
+        val gap = (4 * d).toInt()
+        val pad = FrameLayout(this)
+        fun place(m: PtzMove, col: Float, row: Float) = pad.addView(
+            PtzButton(this, m) { ptz?.move(it) },
+            FrameLayout.LayoutParams(size, size).apply {
+                leftMargin = (col * (size + gap)).toInt(); topMargin = (row * (size + gap)).toInt()
+            })
+        place(PtzMove.UP, 1f, 0f); place(PtzMove.LEFT, 0f, 1f); place(PtzMove.RIGHT, 2f, 1f); place(PtzMove.DOWN, 1f, 2f)
+        place(PtzMove.ZOOM_IN, 3.4f, .5f); place(PtzMove.ZOOM_OUT, 3.4f, 1.5f)
+        ptzError = TextView(this).apply {
+            setTextColor(Color.rgb(255, 115, 115)); setShadowLayer(3f, 1f, 1f, Color.BLACK)
+            textSize = 13f; setPadding(0, 0, 0, 2 * gap); visibility = View.GONE
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * d).toInt(), 0, 0, (20 * d).toInt())
+            addView(ptzError); addView(pad)
+            visibility = View.GONE
+            // The left arrow is near the edge: holding it must not start Android's back gesture.
+            if (Build.VERSION.SDK_INT >= 29) addOnLayoutChangeListener { v, l, t, r, b, _, _, _, _ ->
+                v.systemGestureExclusionRects = listOf(android.graphics.Rect(0, 0, r - l, b - t))
+            }
+        }
+    }
+
+    private fun showPtzError(e: String?) {
+        ptzError.text = e?.let { getString(R.string.ptz_error, it) }
+        ptzError.visibility = if (e == null) View.GONE else View.VISIBLE
     }
 
     // ---- layouts ----
@@ -278,7 +341,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             AlertDialog.Builder(this).setMessage(R.string.all_cameras_placed).setPositiveButton(android.R.string.ok, null).show()
             return
         }
-        val names = free.map { getString(R.string.camera_label, it + 1) }.toTypedArray()
+        val names = free.map { CameraTile.cameraName(this, it) }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(R.string.add_camera)
             .setItems(names) { _, which ->
@@ -299,17 +362,46 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         sub.setGroupCheckable(1, true, true)
         sub.add(0, MENU_NEW_LAYOUT, 100, R.string.new_layout)
         m.add(0, MENU_EDIT, 1, R.string.edit_layout)
-        m.add(0, MENU_SETTINGS, 2, R.string.settings_menu)
+        if (tiles.isNotEmpty()) m.add(0, MENU_FORMAT, 2, R.string.format_menu)
+        m.add(0, MENU_IP_CAMERA, 2, R.string.ip_camera_menu)
+        m.add(0, MENU_SETTINGS, 3, R.string.settings_menu)
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 MENU_EDIT -> setEditing(true)
                 MENU_SETTINGS -> showSettings()
+                MENU_IP_CAMERA -> showIpCamera()
+                MENU_FORMAT -> focused?.let { chooseFormat(listOf(it)) } ?: chooseFormatCamera()
                 MENU_NEW_LAYOUT -> newLayout()
                 else -> if (item.itemId >= MENU_LAYOUT_BASE) selectLayout(item.itemId - MENU_LAYOUT_BASE)
             }
             true
         }
         menu.show()
+    }
+
+    private fun chooseFormatCamera() {
+        val names = listOf(getString(R.string.format_all)) + tiles.map { CameraTile.cameraName(this, it.channel) }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.format_menu)
+            .setItems(names.toTypedArray()) { _, i -> chooseFormat(if (i == 0) tiles.toList() else listOf(tiles[i - 1])) }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    /** Applied as soon as a choice is touched. */
+    private fun chooseFormat(chosen: List<CameraTile>) {
+        val name = if (chosen.size == 1) CameraTile.cameraName(this, chosen[0].channel) else getString(R.string.format_all)
+        val current = chosen.map { it.pictureFormat }.distinct().singleOrNull()?.ordinal ?: -1
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.format_title, name))
+            .setSingleChoiceItems(PictureFormat.entries.map { getString(it.label) }.toTypedArray(), current) { d, i ->
+                val edit = prefs().edit()
+                chosen.forEach { it.pictureFormat = PictureFormat.entries[i]; edit.putInt(KEY_FORMAT + it.channel, i) }
+                edit.apply()
+                d.dismiss()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     private fun showLayoutMenu(anchor: View) {
@@ -500,8 +592,33 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         }
     }
 
+    // ---- IP camera callbacks (network thread) ----
+
+    override fun onIpState(state: IpCamClient.Status, message: String?) {
+        ui.post {
+            tileByChannel[IP_CAMERA]?.setStatus(when (state) {
+                IpCamClient.Status.CONNECTED -> null
+                IpCamClient.Status.CONNECTING -> getString(R.string.ip_connecting)
+                IpCamClient.Status.DISCONNECTED -> getString(R.string.ip_disconnected, message ?: "?")
+                IpCamClient.Status.AUTH_FAILED -> getString(R.string.ip_auth)
+            })
+        }
+    }
+
+    /** Waits for the decoder, so the first key picture is not lost (the next one can be seconds away). */
+    override fun onIpFormat(h265: Boolean) {
+        val done = CountDownLatch(1)
+        ui.post { tileByChannel[IP_CAMERA]?.setCodec(h265); done.countDown() }
+        done.await(3, TimeUnit.SECONDS)
+    }
+
+    override fun onIpFrame(data: ByteArray, keyFrame: Boolean) {
+        tileByChannel[IP_CAMERA]?.decoder?.submit(data, keyFrame)
+    }
+
     private fun updateStatus() {
-        val text = connectionText ?: when {
+        // The connection text is about the DVR: useless while the IP camera is shown alone.
+        val text = connectionText.takeIf { focused?.channel != IP_CAMERA } ?: when {
             editing || focused != null -> null
             enabledChannels.isEmpty() -> getString(R.string.no_camera)
             layouts.currentLayout.cells.isEmpty() -> getString(R.string.layout_empty, layouts.currentLayout.name)
@@ -525,6 +642,67 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             channels = p.getInt(KEY_CHANNELS, 8).coerceIn(1, 16),
             disabled = p.getString(KEY_DISABLED, "")!!.split(',').mapNotNull { it.trim().toIntOrNull() }.toSet(),
         )
+    }
+
+    private fun channelsOf(count: Int, disabled: Set<Int>, ip: IpCamConfig): List<Int> =
+        (0 until count).filter { it !in disabled } + if (ip.usable) listOf(IP_CAMERA) else emptyList()
+
+    private fun loadIpConfig(): IpCamConfig {
+        val p = prefs()
+        return IpCamConfig(
+            enabled = p.getBoolean(KEY_IP_ENABLED, false),
+            host = p.getString(KEY_IP_HOST, "")!!,
+            port = p.getInt(KEY_IP_PORT, 554),
+            user = p.getString(KEY_IP_USER, "admin")!!,
+            password = p.getString(KEY_IP_PASSWORD, "")!!,
+            lowRes = p.getBoolean(KEY_IP_LOW_RES, false),
+            path = p.getString(KEY_IP_PATH, "")!!,
+        )
+    }
+
+    private fun showIpCamera() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 0) }
+        fun check(text: Int, on: Boolean) = CheckBox(this).apply { setText(text); isChecked = on; box.addView(this) }
+        fun field(label: Int, value: String, type: Int) = EditText(this).apply {
+            setSingleLine(); setHint(label); setText(value); inputType = type
+            box.addView(TextView(this@MainActivity).apply { setText(label) })
+            box.addView(this)
+        }
+        val uri = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        val enabled = check(R.string.ip_enabled, ipConfig.enabled)
+        val host = field(R.string.host, ipConfig.host, uri)
+        val port = field(R.string.ip_port, ipConfig.port.toString(), InputType.TYPE_CLASS_NUMBER)
+        val user = field(R.string.user, ipConfig.user, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+        val pass = field(R.string.password, ipConfig.password, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val path = field(R.string.ip_path, ipConfig.path, uri)
+        val low = check(R.string.ip_low_res, ipConfig.lowRes)
+        box.addView(TextView(this).apply { setText(R.string.ip_note); alpha = 0.6f; setPadding(0, 16, 0, 0) })
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.ip_camera)
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton(R.string.save) { _, _ ->
+                val c = IpCamConfig(
+                    enabled.isChecked, host.text.toString().trim(),
+                    port.text.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: 554,
+                    user.text.toString().trim(), pass.text.toString(), low.isChecked, path.text.toString().trim(),
+                )
+                layouts.updateChannels(enabledChannels, channelsOf(config.channels, config.disabled, c))
+                saveLayouts()
+                prefs().edit()
+                    .putBoolean(KEY_IP_ENABLED, c.enabled)
+                    .putString(KEY_IP_HOST, c.host)
+                    .putInt(KEY_IP_PORT, c.port)
+                    .putString(KEY_IP_USER, c.user)
+                    .putString(KEY_IP_PASSWORD, c.password)
+                    .putBoolean(KEY_IP_LOW_RES, c.lowRes)
+                    .putString(KEY_IP_PATH, c.path)
+                    .apply()
+                IpCamClient.forgetRefusal()
+                recreate()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     private fun showSettings() {
@@ -594,8 +772,8 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton(R.string.save) { _, _ ->
                 val count = (chans.text.toString().toIntOrNull() ?: 8).coerceIn(1, 16)
-                val disabled = (0 until count).filter { !enabled[it] }.joinToString(",")
-                layouts.updateChannels(enabledChannels, (0 until count).filter { enabled[it] })
+                val disabled = (0 until count).filter { !enabled[it] }.toSet()
+                layouts.updateChannels(enabledChannels, channelsOf(count, disabled, ipConfig))
                 saveLayouts()
                 prefs().edit()
                     .putString(KEY_HOST, host.text.toString().trim())
@@ -603,7 +781,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
                     .putString(KEY_USER, user.text.toString())
                     .putString(KEY_PASSWORD, pass.text.toString())
                     .putInt(KEY_CHANNELS, count)
-                    .putString(KEY_DISABLED, disabled)
+                    .putString(KEY_DISABLED, disabled.joinToString(","))
                     .putBoolean(KEY_CONFIGURED, true)
                     .putBoolean(Updater.KEY_CHECK, checkUpdates.isChecked)
                     .putBoolean(KEY_FOCUS_DOUBLE_TAP, doubleTap.isChecked)
@@ -647,6 +825,16 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         private const val MENU_NEW_LAYOUT = 3
         private const val MENU_RENAME_LAYOUT = 4
         private const val MENU_DELETE_LAYOUT = 5
+        private const val MENU_IP_CAMERA = 6
+        private const val MENU_FORMAT = 7
+        private const val KEY_FORMAT = "picture_format_"
+        private const val KEY_IP_ENABLED = "ip_enabled"
+        private const val KEY_IP_HOST = "ip_host"
+        private const val KEY_IP_PORT = "ip_port"
+        private const val KEY_IP_USER = "ip_user"
+        private const val KEY_IP_PASSWORD = "ip_password"
+        private const val KEY_IP_LOW_RES = "ip_low_res"
+        private const val KEY_IP_PATH = "ip_path"
         private const val MENU_LAYOUT_BASE = 100
     }
 }

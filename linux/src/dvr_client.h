@@ -46,6 +46,7 @@ private:
     bool Login();
     void ReadLoop();
     void OnVideo(int seq, const uint8_t* body, size_t len);
+    bool WaitData();
     bool RecvExact(void* dst, size_t n);
     void Send(uint32_t cmd, uint32_t seq, uint32_t arg, const uint8_t* body, size_t len);
     void RequestStart(int channel);   // lock held

@@ -3,6 +3,7 @@
 
 #include <ws2tcpip.h>
 #include <bcrypt.h>
+#include <chrono>
 #include <cstring>
 
 namespace {
@@ -119,11 +120,28 @@ void DvrClient::CloseSocket() {
     }
 }
 
+// Waits for data. 10 s of silence mean a dead connection, but only while a camera is requested:
+// with only the IP camera on screen, the DVR has nothing to send.
+bool DvrClient::WaitData() {
+    auto quietSince = std::chrono::steady_clock::now();
+    while (running_) {
+        pollfd p = {};
+        p.fd = sock_;
+        p.events = POLLIN;
+        if (WSAPoll(&p, 1, 500) != 0) return true;   // data, or an error that recv will report
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> g(lock_);
+        if (connected_ && wanted_.empty()) quietSince = now;
+        else if (now - quietSince >= std::chrono::seconds(10)) return false;
+    }
+    return false;
+}
+
 bool DvrClient::RecvExact(void* dst, size_t n) {
     uint8_t* p = static_cast<uint8_t*>(dst);
     while (n > 0) {
         SOCKET s = sock_;
-        if (s == INVALID_SOCKET) return false;
+        if (s == INVALID_SOCKET || !WaitData()) return false;
         int r = recv(s, (char*)p, int(n > 1 << 20 ? 1 << 20 : n), 0);
         if (r <= 0) return false;
         p += r;
