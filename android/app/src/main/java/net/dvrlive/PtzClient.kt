@@ -18,7 +18,7 @@ import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-/** [command]: name in the camera's protocol ("ZoomTile" is its own spelling). */
+/** [command]: name in the camera's protocol ("ZoomTile" is its own spelling). The zoom buttons enlarge the picture in the app. */
 enum class PtzMove(val command: String, val label: Int) {
     UP("DirectionUp", R.string.ptz_up), DOWN("DirectionDown", R.string.ptz_down),
     // Seen on the real camera: the protocol names the way the picture slides, not the way the camera turns.
@@ -26,12 +26,26 @@ enum class PtzMove(val command: String, val label: Int) {
     ZOOM_IN("ZoomTile", R.string.ptz_zoom_in), ZOOM_OUT("ZoomWide", R.string.ptz_zoom_out),
 }
 
+/** The two lenses of the camera. */
+enum class PtzLens(val label: Int) { NEAR(R.string.ptz_near), WIDE(R.string.ptz_wide) }
+
 /**
- * Turns and zooms a XiongMai IP camera over the local network (its native protocol, TCP 34567).
+ * How the arrows turn the camera: speed sent to it (documented as 1 to 8, but 0 works and is slower) and
+ * shortest move in ms. Measured on the real camera: moves under 150 ms vary by a factor of 5, those of 200 ms repeat well.
+ * FINE: short separate steps, to aim when zoomed in.
+ */
+enum class PtzSpeed(val label: Int, val step: Int, val shortest: Long) {
+    FINE(R.string.ptz_fine, 0, 200), SLOW(R.string.ptz_slow, 1, 200), FAST(R.string.ptz_fast, 5, 200)
+}
+
+/**
+ * Turns a XiongMai IP camera and changes its lens over the local network (its native protocol, TCP 34567).
  * The camera moves from move(x) until move(null). Same logic as windows/src/ptz_client.cpp.
  */
 class PtzClient(
     private val config: IpCamConfig,
+    /** Lens left in place last time: no need to find the way again; null = not known. */
+    known: PtzLens?,
     /** On the worker thread; null = working again. */
     private val onError: (String?) -> Unit,
 ) {
@@ -39,16 +53,28 @@ class PtzClient(
     private var want: PtzMove? = null          // what the user holds now
     private var tap: PtzMove? = null           // last press the worker has not seen yet
     private var tapAt = 0L
+    private var goal: PtzLens? = null          // lens to go to, null = there
+    /** Asked for or in place; null = not known. */
+    @Volatile var lens: PtzLens? = known
+        private set
+    /** A lens change is going on (up to about 10 s). */
+    @Volatile var changing = false
+        private set
     private var ready = false
+    /** From the next move on. */
+    @Volatile var speed = PtzSpeed.FAST
     private var quit = false
 
     // Worker thread only.
     private var refused = false                // wrong password: never tried again
     private var answers = false                // this camera acknowledges the moves
+    private var unread = 0                     // answers to starts that had not come in time
     private var socket: Socket? = null
     private var input: DataInputStream? = null
     private var session = 0
     private var seq = 0
+
+    private val firstLens = known
 
     init { Thread({ run() }, "ptz").start() }
 
@@ -60,6 +86,9 @@ class PtzClient(
             lock.notifyAll()
         }
     }
+
+    /** Without enlarging. Asked again once there: finds its way again from the start (another app may have zoomed). */
+    fun choose(l: PtzLens) = synchronized(lock) { goal = l; lens = l; changing = true; lock.notifyAll() }
 
     /** On: stay logged in, so that a press acts at once. */
     fun ready(on: Boolean) = synchronized(lock) { if (on != ready) { ready = on; lock.notifyAll() } }
@@ -73,32 +102,92 @@ class PtzClient(
 
     private fun run() {
         var moving: PtzMove? = null
+        var stepped: PtzMove? = null           // fine mode: this step is done, its button may still be held
+        var pace = PtzSpeed.FAST               // of the current move
         var startedAt = 0L
         var usedAt = 0L
         var retryAt = 0L
         var stopFailures = 0
+        // Zoom step of the camera; at most this if !sure.
+        var at = when (firstLens) { PtzLens.NEAR -> NEAR_STEP; PtzLens.WIDE -> 0; null -> UNKNOWN_STEP }
+        var sure = firstLens != null
+        var plan: PtzLens? = null              // lens change going on
+        var again = false                      // the lens in place was asked for again, and checked
+        var placedAt: Long? = null             // null: before this client
         while (true) {
             var next: PtzMove? = null
             var pressedAt = 0L
             var stayReady = false
             var early = false
+            var lensGoal: PtzLens? = null
             var repeat = false
             val work = synchronized(lock) {
-                fun work() = quit || tap != null || want != moving
+                fun work() = quit || tap != null || (want != moving && (stepped == null || want != stepped))
+                fun lens() = goal.takeIf { want == null && moving == null }
                 fun early() = ready && socket == null && !refused && SystemClock.elapsedRealtime() >= retryAt
-                if (moving == PtzMove.ZOOM_IN || moving == PtzMove.ZOOM_OUT) {
-                    // The real camera zooms one step per command: while the button is held, it is repeated.
-                    while (!work()) {
-                        val left = startedAt + ZOOM_REPEAT - SystemClock.elapsedRealtime()
+                if (want != stepped) stepped = null            // released
+                if (stepped != null) {
+                    while (!quit && tap == null && want == stepped) {
+                        val left = startedAt + FINE_REPEAT - SystemClock.elapsedRealtime()
                         if (left <= 0) { repeat = true; break }
                         lock.wait(left)
                     }
-                } else if (!work() && !early()) lock.wait(5000)
+                    stepped = null
+                } else if (!work() && lens() == null && !early()) lock.wait(5000)
                 stayReady = ready; early = !work() && early()
+                if (!repeat && !work()) lensGoal = lens()
                 if (quit) { tap = null; want = null }
                 if (quit && moving == null) null
                 else (repeat || work()).also { if (it) { next = tap ?: want; pressedAt = tapAt; tap = null } }
             } ?: break
+            val g = lensGoal
+            if (g != null) {
+                // One step at a time, so that an arrow pressed meanwhile goes first.
+                val target = if (g == PtzLens.NEAR) NEAR_STEP else 0
+                if (g != plan) {
+                    if (sure && at == target) {
+                        // Asked for again: something is wrong. Twice: another app zoomed further than ours do.
+                        at = if (again) UNKNOWN_STEP else CHECK_STEP + NEAR_STEP    // it may have gone in twice
+                        sure = false
+                        again = !again
+                    } else {
+                        again = false
+                        val trusted = placedAt?.let { SystemClock.elapsedRealtime() - it < LENS_TRUST } == true
+                        if (sure && (g == PtzLens.WIDE || !trusted)) { at = CHECK_STEP; sure = false }
+                    }
+                    plan = g
+                }
+                var failure: String? = null
+                try {
+                    if (refused) throw AuthError()
+                    if (socket == null) connect()
+                    val step = if (sure && g == PtzLens.NEAR) PtzMove.ZOOM_IN else PtzMove.ZOOM_OUT
+                    val began = SystemClock.elapsedRealtime()
+                    command(step, true, PtzSpeed.FAST)
+                    sleepUntil(began + PtzSpeed.FAST.shortest)
+                    command(step, false, PtzSpeed.FAST)
+                    if (step == PtzMove.ZOOM_IN) at++
+                    else { at = maxOf(0, at - 1); if (at == 0) sure = true }
+                } catch (e: Exception) {
+                    Log.w(TAG, "lens failed: ${e.javaClass.simpleName}")
+                    disconnect()
+                    if (e is AuthError) refused = true
+                    failure = if (e is AuthError || e is Refusal) e.message else "la caméra ne répond pas"
+                    at = UNKNOWN_STEP; sure = false
+                }
+                usedAt = SystemClock.elapsedRealtime()
+                if (failure != null || sure && at == target) {
+                    plan = null
+                    placedAt = usedAt
+                    synchronized(lock) {
+                        if (goal == g || failure != null) goal = null
+                        if (failure != null) lens = null
+                        changing = goal != null
+                    }
+                    if (!quitting()) onError(failure)
+                }
+                continue
+            }
             if (!work) {
                 if (early) {
                     // Log in before the first press. A failure is only shown if the user then presses.
@@ -122,8 +211,8 @@ class PtzClient(
             try {
                 val m = moving
                 if (m != null && (m != next || repeat)) {
-                    sleepUntil(startedAt + 200)                // a tap still moves a little
-                    command(m, false)
+                    sleepUntil(startedAt + pace.shortest)      // a tap still moves a little
+                    command(m, false, pace)
                     moving = null
                     stopFailures = 0
                 }
@@ -136,7 +225,15 @@ class PtzClient(
                     if (held || SystemClock.elapsedRealtime() - pressedAt < 1500) {
                         moving = n                             // before sending: if in doubt, a stop will follow
                         startedAt = SystemClock.elapsedRealtime()
-                        command(n, true)
+                        pace = speed
+                        command(n, true, pace)
+                        if (pace == PtzSpeed.FINE) {
+                            sleepUntil(startedAt + pace.shortest)
+                            command(n, false, pace)
+                            moving = null
+                            stopFailures = 0
+                            stepped = n
+                        }
                     }
                     report = !repeat
                 }
@@ -164,7 +261,7 @@ class PtzClient(
 
     private fun disconnect() {
         try { socket?.close() } catch (_: IOException) {}
-        socket = null; input = null
+        socket = null; input = null; unread = 0
     }
 
     private fun connect() {
@@ -218,22 +315,31 @@ class PtzClient(
         }
     }
 
-    private fun command(m: PtzMove, start: Boolean) {
+    private fun command(m: PtzMove, start: Boolean, pace: PtzSpeed) {
         val p = JSONObject()
             .put("AUX", JSONObject().put("Number", 0).put("Status", "On"))
             .put("Channel", 0).put("MenuOpts", "Enter")
             .put("POINT", JSONObject().put("bottom", 0).put("left", 0).put("right", 0).put("top", 0))
             .put("Pattern", "SetBegin")
             .put("Preset", if (start) 65535 else -1)           // 65535 starts a move that lasts until -1
-            .put("Step", 5).put("Tour", 0)
+            .put("Step", pace.step).put("Tour", 0)
         send(PTZ, JSONObject().put("Name", "OPPTZControl").put("SessionID", sessionName())
             .put("OPPTZControl", JSONObject().put("Command", m.command).put("Parameter", p)))
         // Do not delay the stop while starting; a stop must be confirmed (if this camera ever answers).
-        val r = reply(PTZ, if (start || !answers) 250 else 1500)
-        if (r != null) {
+        if (start) {
+            val r = reply(PTZ, pace.shortest.toInt())
+            if (r == null) { unread++; return }
             answers = true
-            if (start && !ok(r)) throw Refusal("mouvement refusé (code ${r.optInt("Ret")})")
-        } else if (!start && answers) throw Refusal("arrêt non confirmé par la caméra")
+            if (!ok(r)) throw Refusal("mouvement refusé (code ${r.optInt("Ret")})")
+            return
+        }
+        var confirmed = false
+        for (i in 0..unread) {                                 // late answers to the starts come first
+            reply(PTZ, if (confirmed || !answers) 250 else 1500) ?: break
+            confirmed = true; answers = true
+        }
+        unread = 0
+        if (!confirmed && answers) throw Refusal("arrêt non confirmé par la caméra")
     }
 
     private class Refusal(message: String) : IOException(message)
@@ -241,14 +347,22 @@ class PtzClient(
     companion object {
         private const val TAG = "Ptz"
         private const val PORT = 34567
-        private const val ZOOM_REPEAT = 250L
+        // The camera has two fixed lenses and no command to choose one: its own zoom enlarges the picture digitally,
+        // one step per command, and changes lens on the way. Measured: steps 0 to 14, the near lens starts at 4.
+        private const val NEAR_STEP = 4
+        private const val UNKNOWN_STEP = 16
+        // The camera does not tell its zoom step, and the app of another device may have changed the lens. These apps
+        // only leave it at 0 or 4: this many steps back (two more, in case one is lost) are enough to be sure.
+        private const val CHECK_STEP = NEAR_STEP + 2
+        private const val LENS_TRUST = 60_000L             // how long our own last change is trusted without checking
+        private const val FINE_REPEAT = 700L                   // held in fine mode: one short step each time
         private const val LOGIN = 1000
         private const val KEEP_ALIVE = 1006
         private const val PTZ = 1400
     }
 }
 
-/** Button held to move the camera. */
+/** Button held to move the camera or to zoom. */
 class PtzButton(context: Context, private val move: PtzMove, private val hold: (PtzMove?) -> Unit) : View(context) {
     private val back = Paint(Paint.ANTI_ALIAS_FLAG)
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {

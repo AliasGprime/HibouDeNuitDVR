@@ -26,6 +26,19 @@ namespace {
 using namespace std::chrono_literals;
 
 enum { kLogin = 1000, kKeepAlive = 1006, kPtz = 1400 };
+// By PtzSpeed: speed sent to the camera (documented as 1 to 8, but 0 works and is slower; below 0 it is fast) and shortest move.
+// Measured on the real camera: moves under 150 ms vary by a factor of 5, those of 200 ms repeat well.
+constexpr struct { int step; std::chrono::milliseconds shortest; } kSpeeds[kPtzSpeeds] = {{0, 200ms}, {1, 200ms}, {5, 200ms}};
+constexpr auto kFineRepeat = 700ms;                  // held in fine mode: one short step each time
+
+// The camera has two fixed lenses and no command to choose one: its own zoom enlarges the picture digitally, one step
+// per command, and changes lens on the way. Measured on the real camera: steps 0 to 14, the near lens starts at 4.
+constexpr int kNearStep = 4, kUnknownStep = 16;
+// The camera does not tell its zoom step, and the app of another device may have changed the lens. These apps only
+// leave it at 0 or 4: this many steps back (two more, in case one is lost) are enough to be sure.
+constexpr int kCheckStep = kNearStep + 2;
+constexpr auto kLensTrust = 1min;                    // how long our own last change is trusted without checking
+
 struct AuthError : std::runtime_error { using std::runtime_error::runtime_error; };
 
 const char* Name(PtzMove m) {
@@ -82,6 +95,20 @@ void PtzClient::Move(PtzMove move) {
     wake_.notify_all();
 }
 
+void PtzClient::Lens(PtzMove lens) {
+    {
+        std::lock_guard<std::mutex> g(lock_);
+        lens_ = shown_ = lens;
+        changing_ = true;
+    }
+    wake_.notify_all();
+}
+
+void PtzClient::Known(PtzMove lens) {
+    std::lock_guard<std::mutex> g(lock_);
+    known_ = shown_ = lens;
+}
+
 void PtzClient::Ready(bool on) {
     {
         std::lock_guard<std::mutex> g(lock_);
@@ -102,18 +129,29 @@ void PtzClient::Run() {
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
     PtzMove moving = PtzMove::None;
+    PtzMove stepped = PtzMove::None;                 // fine mode: this step is done, its button may still be held
+    int speed = kPtzFast;                            // of the current move
     Clock::time_point startedAt, usedAt, retryAt;
     int stopFailures = 0;
-    // The real camera zooms one step per command: while the button is held, the command is repeated.
-    const auto zoomRepeat = 250ms;
+    int at = kUnknownStep;                           // zoom step of the camera; at most this if !sure
+    bool sure = false;
+    PtzMove plan = PtzMove::None;                    // lens change going on
+    bool again = false;                              // the lens in place was asked for again, and checked
+    Clock::time_point placedAt = Clock::now() - kLensTrust;
     std::unique_lock<std::mutex> lk(lock_);
     for (;;) {
-        auto work = [&] { return quit_ || tap_ != PtzMove::None || want_ != moving; };
+        auto work = [&] { return quit_ || tap_ != PtzMove::None || (want_ != moving && (stepped == PtzMove::None || want_ != stepped)); };
+        auto lens = [&] { return lens_ != PtzMove::None && want_ == PtzMove::None && moving == PtzMove::None; };
         auto early = [&] { return ready_ && sock_ == -1 && !refused_ && Clock::now() >= retryAt; };
         bool repeat = false;
-        if (moving == PtzMove::ZoomIn || moving == PtzMove::ZoomOut) {
-            repeat = !wake_.wait_until(lk, startedAt + zoomRepeat, work);
-        } else if (!wake_.wait_for(lk, 5s, [&] { return work() || early(); })) {
+        if (want_ != stepped) stepped = PtzMove::None;   // released
+        if (stepped != PtzMove::None) {
+            // False on a new press or a release too: only a full wait repeats the step.
+            wake_.wait_until(lk, startedAt + kFineRepeat, [&] { return quit_ || tap_ != PtzMove::None || want_ != stepped; });
+            if (!quit_ && tap_ == PtzMove::None && want_ == stepped) repeat = true;
+            else if (!work()) continue;
+            stepped = PtzMove::None;
+        } else if (!wake_.wait_for(lk, 5s, [&] { return work() || lens() || early(); })) {
             // Idle: hang up after a while (the camera would do it), unless moves are expected or going on.
             if (sock_ == -1 || Clock::now() - usedAt < 10s) continue;
             const bool ready = ready_;
@@ -128,6 +166,60 @@ void PtzClient::Run() {
                 usedAt = Clock::now();
             } catch (const std::exception&) { Close(); }   // the stop will reconnect
             lk.lock();
+            continue;
+        }
+        if (!repeat && !work() && lens()) {
+            // One step at a time, so that an arrow pressed meanwhile goes first.
+            const PtzMove goal = lens_;
+            if (known_ != PtzMove::None) { at = known_ == PtzMove::Near ? kNearStep : 0; sure = true; known_ = PtzMove::None; }
+            if (goal != plan) {
+                if (sure && at == (goal == PtzMove::Near ? kNearStep : 0)) {
+                    // Asked for again: something is wrong. Twice: another app zoomed further than ours do.
+                    at = again ? kUnknownStep : kCheckStep + kNearStep;   // it may have gone in twice
+                    sure = false;
+                    again = !again;
+                } else {
+                    again = false;
+                    if (sure && (goal == PtzMove::Wide || Clock::now() - placedAt >= kLensTrust)) { at = kCheckStep; sure = false; }
+                }
+                plan = goal;
+            }
+            lk.unlock();
+            std::string error;
+            bool done = false;
+            try {
+                if (refused_) throw AuthError("identifiant ou mot de passe refusé");
+                if (sock_ == -1) Connect();
+                const PtzMove step = sure && goal == PtzMove::Near ? PtzMove::ZoomIn : PtzMove::ZoomOut;
+                const auto began = Clock::now();
+                Command(step, true, kPtzFast);
+                std::this_thread::sleep_until(began + kSpeeds[kPtzFast].shortest);
+                Command(step, false, kPtzFast);
+                if (step == PtzMove::ZoomIn) at++;
+                else if (at == 0 || --at == 0) sure = true;
+                done = sure && at == (goal == PtzMove::Near ? kNearStep : 0);
+            } catch (const std::exception& e) {
+                Close();
+                if (dynamic_cast<const AuthError*>(&e)) refused_ = true;
+                error = e.what();
+                done = true;
+                at = kUnknownStep;
+                sure = false;
+            }
+            usedAt = Clock::now();
+            lk.lock();
+            if (done) {
+                placedAt = Clock::now();
+                plan = PtzMove::None;
+                if (lens_ == goal || !error.empty()) lens_ = PtzMove::None;
+                if (!error.empty()) shown_ = PtzMove::None;
+                changing_ = lens_ != PtzMove::None;
+                if (!quit_) {
+                    lk.unlock();
+                    onError_(error);
+                    lk.lock();
+                }
+            }
             continue;
         }
         if (!repeat && !work()) {
@@ -149,8 +241,8 @@ void PtzClient::Run() {
         bool report = false;
         try {
             if (moving != PtzMove::None && (moving != next || repeat)) {
-                std::this_thread::sleep_until(startedAt + 200ms);   // a tap still moves a little
-                Command(moving, false);
+                std::this_thread::sleep_until(startedAt + kSpeeds[speed].shortest);   // a tap still moves a little
+                Command(moving, false, speed);
                 moving = PtzMove::None;
                 stopFailures = 0;
             }
@@ -162,8 +254,16 @@ void PtzClient::Run() {
                 // Released long ago (slow connection): too late to move.
                 if (held || Clock::now() - pressedAt < 1500ms) {
                     moving = next;                       // before sending: if in doubt, a stop will follow
+                    speed = speed_;
                     startedAt = Clock::now();
-                    Command(next, true);
+                    Command(next, true, speed);
+                    if (speed == kPtzFine) {
+                        std::this_thread::sleep_until(startedAt + kSpeeds[speed].shortest);
+                        Command(next, false, speed);
+                        moving = PtzMove::None;
+                        stopFailures = 0;
+                        stepped = next;
+                    }
                 }
                 report = !repeat;
             }
@@ -201,6 +301,7 @@ void PtzClient::Close() {
     if (sock_ != -1) closesocket(int(sock_));
 #endif
     sock_ = -1;
+    unread_ = 0;
     buf_.clear();
 }
 
@@ -314,7 +415,7 @@ bool PtzClient::Reply(int msg, int ms, std::string& body) {
     }
 }
 
-void PtzClient::Command(PtzMove move, bool start) {
+void PtzClient::Command(PtzMove move, bool start, int speed) {
     char session[16];
     std::snprintf(session, sizeof session, "0x%08X", unsigned(session_));
     // Preset 65535 starts a move that lasts until the same command with -1.
@@ -322,21 +423,29 @@ void PtzClient::Command(PtzMove move, bool start) {
                "\",\"OPPTZControl\":{\"Command\":\"" + Name(move) +
                "\",\"Parameter\":{\"AUX\":{\"Number\":0,\"Status\":\"On\"},\"Channel\":0,\"MenuOpts\":\"Enter\","
                "\"POINT\":{\"bottom\":0,\"left\":0,\"right\":0,\"top\":0},\"Pattern\":\"SetBegin\",\"Preset\":" +
-               (start ? "65535" : "-1") + ",\"Step\":5,\"Tour\":0}}}");
+               (start ? "65535" : "-1") + ",\"Step\":" + std::to_string(kSpeeds[speed].step) + ",\"Tour\":0}}}");
     std::string r;
     // The answer is only informative while starting (do not delay the stop); a stop must be
     // confirmed (if this camera ever answers).
-    if (Reply(kPtz, start || !answers_ ? 250 : 1500, r)) {
+    if (start) {
+        if (!Reply(kPtz, int(kSpeeds[speed].shortest.count()), r)) { unread_++; return; }
         answers_ = true;
-        if (start && !Ok(Ret(r))) throw std::runtime_error("mouvement refusé (code " + std::to_string(Ret(r)) + ")");
-    } else if (!start && answers_) {
-        throw std::runtime_error("arrêt non confirmé par la caméra");
+        if (!Ok(Ret(r))) throw std::runtime_error("mouvement refusé (code " + std::to_string(Ret(r)) + ")");
+        return;
     }
+    bool confirmed = false;
+    for (int left = unread_ + 1; left > 0; left--) {     // late answers to the starts come first
+        if (!Reply(kPtz, confirmed || !answers_ ? 250 : 1500, r)) break;
+        confirmed = answers_ = true;
+    }
+    unread_ = 0;
+    if (!confirmed && answers_) throw std::runtime_error("arrêt non confirmé par la caméra");
 }
 
 std::vector<PtzButton> PtzButtons(float w, float h, float unit) {
     float s = std::min({44 * unit, h / 5, w / 6}), g = s * 0.08f, x = 14 * unit, y = h - 14 * unit - 3 * s - 2 * g;
     float c = s + g, z = x + 3 * c + s * 0.35f;
     return {{PtzMove::Up, x + c, y, s}, {PtzMove::Left, x, y + c, s}, {PtzMove::Right, x + 2 * c, y + c, s},
-            {PtzMove::Down, x + c, y + 2 * c, s}, {PtzMove::ZoomIn, z, y + c * 0.5f, s}, {PtzMove::ZoomOut, z, y + c * 1.5f, s}};
+            {PtzMove::Down, x + c, y + 2 * c, s}, {PtzMove::ZoomIn, z, y + c * 0.5f, s}, {PtzMove::ZoomOut, z, y + c * 1.5f, s},
+            {PtzMove::Near, z + c, y + c * 0.5f, s}, {PtzMove::Wide, z + c, y + c * 1.5f, s}, {PtzMove::Speed, x + c, y + c, s}};
 }

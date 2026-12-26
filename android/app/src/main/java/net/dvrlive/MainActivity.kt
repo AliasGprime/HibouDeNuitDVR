@@ -61,7 +61,15 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     /** Turns and zooms the IP camera; null when stopped or not available for this camera. */
     private var ptz: PtzClient? = null
     private lateinit var ptzPad: LinearLayout
+    /** Lens of the IP camera when last seen, null = not known. */
+    private var ptzLens: PtzLens?
+        get() = PtzLens.entries.getOrNull(prefs().getInt(KEY_PTZ_LENS + ipConfig.host, -1))
+        set(v) = prefs().edit().putInt(KEY_PTZ_LENS + ipConfig.host, v?.ordinal ?: -1).apply()
+    private var ptzSpeed: PtzSpeed
+        get() = PtzSpeed.entries.getOrElse(prefs().getInt(KEY_PTZ_SPEED, -1)) { PtzSpeed.FAST }
+        set(v) = prefs().edit().putInt(KEY_PTZ_SPEED, v.ordinal).apply()
     private lateinit var ptzError: TextView
+    private var lensButtons = emptyMap<PtzLens, TextView>()
     private var focused: CameraTile? = null
     private var backCallback: Any? = null
     private lateinit var updater: Updater
@@ -168,8 +176,10 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             if (it.channel == IP_CAMERA) ipCam.start() else if (it.decoder != null) c.startChannel(it.channel)
         }
         c.start()
-        if (ipConfig.usable && ipConfig.path.isBlank()) ptz = PtzClient(ipConfig) { e -> ui.post { showPtzError(e) } }
+        if (ipConfig.usable && ipConfig.path.isBlank()) ptz = PtzClient(ipConfig, ptzLens) { e -> ui.post { showPtzError(e); showLens() } }
+        ptz?.speed = ptzSpeed
         ptz?.ready(ptzPad.visibility == View.VISIBLE)
+        showLens()
         ui.post(fpsTicker)
     }
 
@@ -214,6 +224,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
     private fun toggleFocus(tile: CameraTile) {
         if (editing) return
+        if (focused?.resetZoom() == true) return               // first the whole picture, then the grid
         if (focused == null) {
             focused = tile
             registerBack()
@@ -226,6 +237,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
     private fun unfocus() {
         if (editing) { setEditing(false); return }
+        if (focused?.resetZoom() == true) return
         focused = null
         unregisterBack()
         applyLayout()
@@ -242,9 +254,10 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         tiles.forEach { t ->
             val show = if (focused != null) t === focused else l.find(t.channel) != null
             t.visibility = if (show) View.VISIBLE else View.GONE
+            t.zoomable = t === focused
         }
         val pad = focused?.channel == IP_CAMERA && ipConfig.path.isBlank() && !editing
-        if (!pad) { ptz?.move(null); showPtzError(null) }
+        if (!pad) { ptz?.move(null); zoomHeld(0f); showPtzError(null) }
         ptz?.ready(pad)
         ptzPad.visibility = if (pad) View.VISIBLE else View.GONE
         updateStatus()
@@ -258,12 +271,50 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         val gap = (4 * d).toInt()
         val pad = FrameLayout(this)
         fun place(m: PtzMove, col: Float, row: Float) = pad.addView(
-            PtzButton(this, m) { ptz?.move(it) },
+            PtzButton(this, m) {
+                when (it) {
+                    PtzMove.ZOOM_IN -> zoomHeld(1.03f)
+                    PtzMove.ZOOM_OUT -> zoomHeld(1 / 1.03f)
+                    else -> { zoomHeld(0f); ptz?.move(it) }
+                }
+            },
             FrameLayout.LayoutParams(size, size).apply {
                 leftMargin = (col * (size + gap)).toInt(); topMargin = (row * (size + gap)).toInt()
             })
         place(PtzMove.UP, 1f, 0f); place(PtzMove.LEFT, 0f, 1f); place(PtzMove.RIGHT, 2f, 1f); place(PtzMove.DOWN, 1f, 2f)
         place(PtzMove.ZOOM_IN, 3.4f, .5f); place(PtzMove.ZOOM_OUT, 3.4f, 1.5f)
+        fun textButton() = TextView(this).apply {
+            gravity = Gravity.CENTER; setTextColor(Color.WHITE); textSize = 13f; maxLines = 1
+            background = android.graphics.drawable.GradientDrawable().apply { setColor(Color.argb(130, 0, 0, 0)); cornerRadius = size * .16f }
+        }
+        val speed = textButton().apply {
+            fun show() {
+                text = getString(ptzSpeed.label)
+                contentDescription = getString(R.string.ptz_speed, text)
+            }
+            show()
+            setOnClickListener {                               // fast, slow, fine, then fast again
+                val all = PtzSpeed.entries
+                ptzSpeed = all[(ptzSpeed.ordinal + all.size - 1) % all.size]
+                ptz?.speed = ptzSpeed
+                show()
+            }
+        }
+        pad.addView(speed, FrameLayout.LayoutParams(size, size).apply {
+            leftMargin = size + gap; topMargin = size + gap        // in the middle of the arrows
+        })
+        lensButtons = PtzLens.entries.associateWith { l ->
+            textButton().apply {
+                text = getString(l.label)
+                contentDescription = getString(R.string.ptz_lens, text)
+                setOnClickListener { ptz?.choose(l); focused?.resetZoom(); showPtzError(null); showLens() }
+            }
+        }
+        lensButtons.forEach { (l, b) ->
+            pad.addView(b, FrameLayout.LayoutParams(size, size).apply {
+                leftMargin = (4.4f * (size + gap)).toInt(); topMargin = ((.5f + l.ordinal) * (size + gap)).toInt()
+            })
+        }
         ptzError = TextView(this).apply {
             setTextColor(Color.rgb(255, 115, 115)); setShadowLayer(3f, 1f, 1f, Color.BLACK)
             textSize = 13f; setPadding(0, 0, 0, 2 * gap); visibility = View.GONE
@@ -280,9 +331,33 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         }
     }
 
+    private fun showLens() {
+        lensButtons.forEach { (l, b) ->
+            (b.background as android.graphics.drawable.GradientDrawable)
+                .setColor(if (ptz?.lens == l) Color.argb(230, 92, 168, 255) else Color.argb(130, 0, 0, 0))
+        }
+        // Remembered for the next time once it is in place.
+        ptz?.let { val l = if (it.changing) null else it.lens; if (l != ptzLens) ptzLens = l }
+    }
+
+    /** + and - enlarge the picture here, a little at once and then smoothly while held; 0 = released. */
+    private fun zoomHeld(factor: Float) {
+        ui.removeCallbacks(zoomTick)
+        zoomFactor = factor
+        if (factor == 0f) return
+        focused?.zoomBy(if (factor > 1f) 1.15f else 1 / 1.15f)
+        ui.postDelayed(zoomTick, 300)
+    }
+    private var zoomFactor = 0f
+    private val zoomTick = object : Runnable {
+        override fun run() { focused?.zoomBy(zoomFactor); ui.postDelayed(this, 30) }
+    }
+
     private fun showPtzError(e: String?) {
-        ptzError.text = e?.let { getString(R.string.ptz_error, it) }
-        ptzError.visibility = if (e == null) View.GONE else View.VISIBLE
+        val changing = e == null && ptz?.changing == true
+        ptzError.text = if (e != null) getString(R.string.ptz_error, e) else getString(R.string.ptz_changing)
+        ptzError.setTextColor(if (e != null) Color.rgb(255, 115, 115) else Color.WHITE)
+        ptzError.visibility = if (e != null || changing) View.VISIBLE else View.GONE
     }
 
     // ---- layouts ----
@@ -827,6 +902,8 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         private const val MENU_DELETE_LAYOUT = 5
         private const val MENU_IP_CAMERA = 6
         private const val MENU_FORMAT = 7
+        private const val KEY_PTZ_SPEED = "ptz_speed"
+        private const val KEY_PTZ_LENS = "ptz_lens_"
         private const val KEY_FORMAT = "picture_format_"
         private const val KEY_IP_ENABLED = "ip_enabled"
         private const val KEY_IP_HOST = "ip_host"

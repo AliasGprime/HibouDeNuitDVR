@@ -96,8 +96,16 @@ private:
     void OpenPerfSettings();
     void OpenIpCamSettings();
     void ToggleFocus(int channel);
+    PictureSize FitTile(int channel, double w, double h) const;
+    bool CanZoomView() const;
+    void ZoomView(double factor, POINT at);
+    void ZoomViewStep(double factor);  // around the middle
+    void DragView(POINT pt);
     bool PtzShown() const { return ptz_ && focused_ == kIpCamera && !editing_; }
     PtzMove PtzAt(POINT pt);           // on-screen button under the mouse
+    void NextPtzSpeed();
+    void SetLens(PtzMove lens);
+    void SaveLens();
     void PtzHold(PtzMove move);        // turns the IP camera until PtzHold(None)
 
     // layouts
@@ -153,12 +161,16 @@ private:
     std::unique_ptr<RtspClient> ipCam_;  // feeds channels_[kIpCamera]; declared after it: stopped first
     std::unique_ptr<PtzClient> ptz_;     // turns and zooms the IP camera (XiongMai only)
     PtzMove ptzHeld_ = PtzMove::None;
+    ULONGLONG ptzHeldAt_ = 0;
     WPARAM ptzKey_ = 0;                // key holding the move, 0 = mouse
     ULONGLONG ptzMouseAt_ = 0;         // the buttons hide when the mouse rests
     std::array<Tile, kMaxChannels> tiles_;
     PerfMonitor perf_;                 // "Performances" widget
     std::set<int> streaming_;          // channels currently requested from the DVR
     int focused_ = -1;                 // channel shown alone, -1 = layout
+    ViewZoom view_;                    // digital zoom on it
+    bool viewDown_ = false, viewDrag_ = false;   // button held on the enlarged picture, and moving it
+    POINT viewAt_ = {};
     int landscape_ = -1;               // last known window orientation (1 = landscape)
     std::atomic<bool> redrawPending_{false};
 
@@ -223,6 +235,8 @@ void App::StartStreaming() {
             }
             PostMessageW(hwnd_, WM_APP_REDRAW, 0, 0);
         });
+        ptz_->SetSpeed(settings_.ptzSpeed);
+        ptz_->Known(settings_.ipLens == 1 ? PtzMove::Wide : settings_.ipLens == 2 ? PtzMove::Near : PtzMove::None);
     }
     ApplyLayout();
     client_->Start();
@@ -232,6 +246,7 @@ void App::StopStreaming() {
     if (client_) client_->Stop();
     client_.reset();
     PtzHold(PtzMove::None);
+    SaveLens();
     ptz_.reset();
     ptzError_.clear();
     ipCam_.reset();
@@ -243,6 +258,8 @@ void App::StopStreaming() {
 
 // Requests from the DVR exactly the cameras that are visible (the layout's, or the focused one).
 void App::ApplyLayout() {
+    view_ = {};
+    viewDown_ = viewDrag_ = false;
     if (!PtzShown()) PtzHold(PtzMove::None);
     std::set<int> want;
     if (focused_ >= 0) want.insert(focused_);
@@ -290,6 +307,7 @@ void App::OpenPerfSettings() {
 void App::OpenIpCamSettings() {
     AppSettings edited = settings_;
     if (!ShowIpCamDialog(hwnd_, edited.ipCam)) return;
+    if (edited.ipCam.host != settings_.ipCam.host) edited.ipLens = settings_.ipLens = 0;
     UpdateLayouts(settings_, edited);
     StopStreaming();
     settings_ = edited;
@@ -299,8 +317,50 @@ void App::OpenIpCamSettings() {
 
 void App::ToggleFocus(int channel) {
     if (!client_ || channel < 0) return;
+    if (focused_ >= 0 && view_.On()) {           // one step at a time: first the whole picture, then the grid
+        view_ = {};
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
     focused_ = focused_ < 0 ? channel : -1;
     ApplyLayout();
+}
+
+// The picture of a camera in a cell of this size.
+PictureSize App::FitTile(int channel, double w, double h) const {
+    const Tile& t = tiles_[channel];
+    // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
+    // The IP camera is 16:9, also when its small stream is squeezed into a 4:3 frame (704x480).
+    const double ratio = channel != kIpCamera ? 4.0 / 3 : t.picH > 0 && t.picW > 720 ? double(t.picW) / t.picH : 16.0 / 9;
+    return FitPicture(settings_.formats[channel], ratio, w, h);
+}
+
+bool App::CanZoomView() const { return focused_ >= 0 && focused_ != kPerfWidget && !editing_; }
+
+void App::ZoomView(double factor, POINT at) {
+    if (!CanZoomView()) return;
+    const RECT rc = Client();
+    const double w = rc.right, h = rc.bottom;
+    if (w < 4 || h < 4) return;
+    view_.Zoom(factor, at.x - w / 2, at.y - h / 2, FitTile(focused_, w, h), w, h);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::ZoomViewStep(double factor) {
+    const RECT rc = Client();
+    ZoomView(factor, {rc.right / 2, rc.bottom / 2});
+}
+
+// Mouse moved with the button held on the enlarged picture.
+void App::DragView(POINT pt) {
+    const int dx = pt.x - viewAt_.x, dy = pt.y - viewAt_.y;
+    if (!viewDrag_ && std::abs(dx) < Dp(4) && std::abs(dy) < Dp(4)) return;   // still a click
+    viewDrag_ = true;
+    viewAt_ = pt;
+    const RECT rc = Client();
+    if (rc.right < 4 || rc.bottom < 4) return;
+    view_.Move(dx, dy, FitTile(focused_, rc.right, rc.bottom), rc.right, rc.bottom);
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 PtzMove App::PtzAt(POINT pt) {
@@ -311,11 +371,47 @@ PtzMove App::PtzAt(POINT pt) {
     return PtzMove::None;
 }
 
+// Fast, slow, fine, then fast again.
+void App::NextPtzSpeed() {
+    settings_.ptzSpeed = (settings_.ptzSpeed + kPtzSpeeds - 1) % kPtzSpeeds;
+    if (ptz_) ptz_->SetSpeed(settings_.ptzSpeed);
+    SaveSettings(settings_);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 void App::PtzHold(PtzMove move) {
     if (move == ptzHeld_) return;
     ptzHeld_ = move;
     if (move == PtzMove::None) ptzKey_ = 0;
-    if (ptz_) ptz_->Move(move);
+    // + and - enlarge the picture here, a little at once and then smoothly; the arrows turn the camera.
+    const bool zoom = move == PtzMove::ZoomIn || move == PtzMove::ZoomOut;
+    if (zoom) {
+        ZoomViewStep(move == PtzMove::ZoomIn ? 1.15 : 1 / 1.15);
+        ptzHeldAt_ = GetTickCount64();
+        SetTimer(hwnd_, 2, 30, nullptr);
+    } else {
+        KillTimer(hwnd_, 2);
+    }
+    if (ptz_) ptz_->Move(zoom ? PtzMove::None : move);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+// Remembers the lens for the next time, once it is in place (not known while it changes).
+void App::SaveLens() {
+    if (!ptz_) return;
+    const PtzMove lens = ptz_->Changing() ? PtzMove::None : ptz_->Lens();
+    const int now = lens == PtzMove::Wide ? 1 : lens == PtzMove::Near ? 2 : 0;
+    if (now == settings_.ipLens) return;
+    settings_.ipLens = now;
+    SaveSettings(settings_);
+}
+
+void App::SetLens(PtzMove lens) {
+    if (!ptz_) return;
+    ptz_->Lens(lens);
+    SaveLens();
+    ptzMouseAt_ = GetTickCount64();
+    view_ = {};                                  // another picture: start from the whole of it
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -740,17 +836,16 @@ void App::DrawTile(int channel, const D2D1_RECT_F& r) {
     const Tile& t = tiles_[channel];
     float tw = r.right - r.left, th = r.bottom - r.top;
     if (tw < 4 || th < 4) return;
-    // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
-    // The IP camera is 16:9, also when its small stream is squeezed into a 4:3 frame (704x480).
-    float ratio = channel != kIpCamera ? 4.f / 3.f : t.picH > 0 && t.picW > 720 ? float(t.picW) / float(t.picH) : 16.f / 9.f;
-    const PictureSize s = FitPicture(settings_.formats[channel], ratio, tw, th);
-    auto centered = [&](double w, double h) {
-        float x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2, hw = float(w / 2), hh = float(h / 2);
+    const PictureSize s = FitTile(channel, tw, th);
+    ViewZoom z;
+    if (channel == focused_) { view_.Clamp(s, tw, th); z = view_; }   // the window may have changed
+    auto centered = [&](double w, double h, double dx = 0, double dy = 0) {
+        float x = (r.left + r.right) / 2 + float(dx), y = (r.top + r.bottom) / 2 + float(dy), hw = float(w / 2), hh = float(h / 2);
         return D2D1_RECT_F{x - hw, y - hh, x + hw, y + hh};
     };
     if (t.bitmap) {
-        rt_->PushAxisAlignedClip(centered(s.boxW, s.boxH), D2D1_ANTIALIAS_MODE_ALIASED);
-        rt_->DrawBitmap(t.bitmap.Get(), centered(s.imageW, s.imageH), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        rt_->PushAxisAlignedClip(centered(z.ViewW(s, tw), z.ViewH(s, th)), D2D1_ANTIALIAS_MODE_ALIASED);
+        rt_->DrawBitmap(t.bitmap.Get(), centered(s.imageW * z.scale, s.imageH * z.scale, z.x * s.boxW, z.y * s.boxH), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         rt_->PopAxisAlignedClip();
     }
 
@@ -759,7 +854,7 @@ void App::DrawTile(int channel, const D2D1_RECT_F& r) {
     D2D1_RECT_F labelRect = {r.left + pad, r.top + pad / 2, r.right - pad, r.top + Dp(26)};
     // Names stay visible while editing the layout, and a decoder error is always reported.
     if (!settings_.hideText || editing_)
-        DrawShadowText(rt_.Get(), TileName(channel), labelFmt_.Get(), labelRect,
+        DrawShadowText(rt_.Get(), TileName(channel) + (z.On() ? L"  " + z.Text() : L""), labelFmt_.Get(), labelRect,
                        white_.Get(), shadow_.Get(), Dp(1));
     if (!editing_) {
         std::wstring fps;
@@ -865,25 +960,35 @@ void App::DrawEditOverlay() {
     rt_->DrawText(hint.c_str(), UINT32(hint.size()), hintFmt_.Get(), hr, dim_.Get());
 }
 
-// Arrows and zoom of the IP camera, while it is shown alone and the mouse moves.
+// Arrows, zoom and lenses of the IP camera, while it is shown alone and the mouse moves.
 void App::DrawPtz() {
     RECT rc = Client();
     std::wstring error;
     { std::lock_guard<std::mutex> g(stateLock_); error = ptzError_; }
-    if (ptzHeld_ == PtzMove::None && error.empty() && GetTickCount64() - ptzMouseAt_ > 4000) return;
+    if (ptzHeld_ == PtzMove::None && error.empty() && !ptz_->Changing() && GetTickCount64() - ptzMouseAt_ > 4000) return;
     float top = float(rc.bottom);
     for (const auto& b : PtzButtons(float(rc.right), float(rc.bottom), Dp(1))) {
         const wchar_t* glyph = b.move == PtzMove::Up ? L"\xE70E" : b.move == PtzMove::Down ? L"\xE70D"
                              : b.move == PtzMove::Left ? L"\xE76B" : b.move == PtzMove::Right ? L"\xE76C"
                              : b.move == PtzMove::ZoomIn ? L"\xE710" : L"\xE738";
         D2D1_RECT_F r = {b.x, b.y, b.x + b.size, b.y + b.size};
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(r, Dp(6), Dp(6)), b.move == ptzHeld_ ? accent_.Get() : panel_.Get());
-        rt_->DrawText(glyph, 1, gearFmt_.Get(), r, white_.Get());
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(r, Dp(6), Dp(6)), b.move == ptzHeld_ || b.move == ptz_->Lens() ? accent_.Get() : panel_.Get());
+        if (b.move == PtzMove::Speed) {
+            const std::wstring name = settings_.ptzSpeed == kPtzFine ? L"Fin" : settings_.ptzSpeed == kPtzSlow ? L"Lent" : L"Rapide";
+            rt_->DrawText(name.c_str(), UINT32(name.size()), hintFmt_.Get(), r, white_.Get());
+        } else if (b.move == PtzMove::Near || b.move == PtzMove::Wide) {
+            rt_->DrawText(b.move == PtzMove::Near ? L"Proche" : L"Large", b.move == PtzMove::Near ? 6 : 5, hintFmt_.Get(), r, white_.Get());
+        } else {
+            rt_->DrawText(glyph, 1, gearFmt_.Get(), r, white_.Get());
+        }
         top = std::min(top, b.y);
     }
     if (!error.empty())
         DrawShadowText(rt_.Get(), L"Déplacement impossible : " + error, labelFmt_.Get(),
                        {Dp(14), top - Dp(28), float(rc.right), top}, red_.Get(), shadow_.Get(), Dp(1));
+    else if (ptz_->Changing())
+        DrawShadowText(rt_.Get(), L"Changement de lentille…", labelFmt_.Get(),
+                       {Dp(14), top - Dp(28), float(rc.right), top}, white_.Get(), shadow_.Get(), Dp(1));
 }
 
 void App::Render() {
@@ -1142,6 +1247,11 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER:
+        if (wp == 2) {
+            if (GetTickCount64() - ptzHeldAt_ > 300) ZoomViewStep(ptzHeld_ == PtzMove::ZoomIn ? 1.03 : 1 / 1.03);
+            return 0;
+        }
+        SaveLens();
         for (int ch = 0; ch < kMaxChannels; ch++) {
             Tile& t = tiles_[ch];
             VideoChannel* vc = channels_[ch].get();
@@ -1174,11 +1284,24 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         else if (PtzMove m = PtzAt({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}); m != PtzMove::None) {
             swallowUp_ = true;
             SetCapture(hwnd_);
-            ptzKey_ = 0;
-            PtzHold(m);
+            if (m == PtzMove::Speed) NextPtzSpeed();
+            else if (m == PtzMove::Near || m == PtzMove::Wide) SetLens(m);
+            else { ptzKey_ = 0; PtzHold(m); }
+        } else if (POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; CanZoomView() && view_.On() && !In(GearRect(), pt)) {
+            viewDown_ = true;
+            viewDrag_ = false;
+            viewAt_ = pt;
+            SetCapture(hwnd_);
         }
         return 0;
+    case WM_MOUSEWHEEL: {
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ScreenToClient(hwnd_, &pt);
+        ZoomView(std::pow(1.25, GET_WHEEL_DELTA_WPARAM(wp) / double(WHEEL_DELTA)), pt);
+        return 0;
+    }
     case WM_MOUSEMOVE:
+        if (viewDown_) DragView({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         if (PtzShown()) ptzMouseAt_ = GetTickCount64();
         if (editing_ && drag_ != Drag::None) {
             dragNow_ = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -1207,8 +1330,15 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (swallowUp_) {
             swallowUp_ = false;
-            if (ptzHeld_ != PtzMove::None && !ptzKey_) { PtzHold(PtzMove::None); ReleaseCapture(); }
+            if (ptzHeld_ != PtzMove::None && !ptzKey_) PtzHold(PtzMove::None);
+            if (GetCapture() == hwnd_) ReleaseCapture();
             return 0;
+        }
+        if (viewDown_) {
+            const bool dragged = viewDrag_;
+            viewDown_ = viewDrag_ = false;
+            if (GetCapture() == hwnd_) ReleaseCapture();
+            if (dragged) return 0;
         }
         if (editing_) { OnEditMouseUp(pt); return 0; }
         if (In(GearRect(), pt)) {
@@ -1249,10 +1379,13 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (editing_) SetEditing(false);
             else if (focused_ >= 0) ToggleFocus(focused_);
             else if (fullscreen_) ToggleFullscreen();
-        } else if (PtzShown() && !ctrl && !(lp & 1 << 30)) {      // first press only, not the repeats
+        } else if (CanZoomView() && !ctrl && !(lp & 1 << 30)) {      // first press only, not the repeats
             PtzMove m = wp == VK_UP ? PtzMove::Up : wp == VK_DOWN ? PtzMove::Down : wp == VK_LEFT ? PtzMove::Left
                       : wp == VK_RIGHT ? PtzMove::Right : wp == VK_ADD || wp == VK_OEM_PLUS ? PtzMove::ZoomIn
                       : wp == VK_SUBTRACT || wp == VK_OEM_MINUS ? PtzMove::ZoomOut : PtzMove::None;
+            if (!PtzShown() && m != PtzMove::ZoomIn && m != PtzMove::ZoomOut) return 0;   // the others only have the zoom
+            if (wp == 'L') SetLens(ptz_->Lens() == PtzMove::Near ? PtzMove::Wide : PtzMove::Near);
+            if (wp == 'V') { ptzMouseAt_ = GetTickCount64(); NextPtzSpeed(); }   // the button shows the result
             if (m != PtzMove::None) { ptzKey_ = wp; PtzHold(m); }
         }
         return 0;
@@ -1265,6 +1398,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_CAPTURECHANGED:
         if (!ptzKey_ && HWND(lp) != hwnd_) PtzHold(PtzMove::None);
+        if (HWND(lp) != hwnd_) viewDown_ = viewDrag_ = false;
         if (drag_ != Drag::None && HWND(lp) != hwnd_) { drag_ = Drag::None; InvalidateRect(hwnd_, nullptr, FALSE); }
         return 0;
     case WM_CLOSE:

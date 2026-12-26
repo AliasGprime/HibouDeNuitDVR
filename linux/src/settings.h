@@ -6,6 +6,7 @@
 #include "layout.h"
 #include "perf.h"
 #include "picture_format.h"
+#include "view_zoom.h"
 #include "rtsp_client.h"
 
 #include <QByteArray>
@@ -19,6 +20,8 @@ struct AppSettings {
     QString skippedVersion;        // "ignore this version" from the update prompt
     QByteArray geometry;           // QWidget::saveGeometry()
     bool focusDoubleClick = false; // show a camera alone on double-click instead of a single click
+    int ptzSpeed = 2;              // PtzSpeed: how the arrows turn the IP camera
+    int ipLens = 0;                // lens of the IP camera when last seen: 1 wide, 2 near, 0 not known
     bool hideText = false;         // no camera names nor frame rates on the pictures
     PictureFormats formats = {};   // display format of each camera (4:3, 16:9, stretched…)
     LayoutSet layouts;             // camera layouts ([Layouts] section)

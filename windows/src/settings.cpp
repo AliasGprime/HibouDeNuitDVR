@@ -144,6 +144,8 @@ AppSettings LoadSettings() {
     s.ipCam.password = ToUtf8(Unprotect(ReadStr(p, kIpCam, L"Password", L"")));
     s.ipCam.lowRes = ReadInt(p, kIpCam, L"LowRes", 0) != 0;
     s.ipCam.path = ToUtf8(ReadStr(p, kIpCam, L"Path", L""));
+    s.ptzSpeed = std::clamp(int(ReadInt(p, kIpCam, L"Speed", 2)), 0, 2);
+    s.ipLens = std::clamp(int(ReadInt(p, kIpCam, L"Lens", 0)), 0, 2);
     // Camera layouts.
     std::vector<int> enabled = EnabledChannels(s);
     int count = ReadInt(p, kLayouts, L"Count", 0);
@@ -208,6 +210,8 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kIpCam, L"Password", Protect(FromUtf8(s.ipCam.password)));
     WriteStr(p, kIpCam, L"LowRes", s.ipCam.lowRes ? L"1" : L"0");
     WriteStr(p, kIpCam, L"Path", FromUtf8(s.ipCam.path));
+    WriteStr(p, kIpCam, L"Speed", std::to_wstring(s.ptzSpeed));
+    WriteStr(p, kIpCam, L"Lens", std::to_wstring(s.ipLens));
     WritePrivateProfileStringW(kLayouts, nullptr, nullptr, p.c_str());  // rewrite the whole section
     const auto& ls = s.layouts.layouts;
     WriteStr(p, kLayouts, L"Count", std::to_wstring(ls.size()));

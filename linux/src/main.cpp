@@ -98,6 +98,7 @@ protected:
     void mousePressEvent(QMouseEvent* e) override;
     void mouseMoveEvent(QMouseEvent* e) override;
     void mouseReleaseEvent(QMouseEvent* e) override;
+    void wheelEvent(QWheelEvent* e) override;
     void mouseDoubleClickEvent(QMouseEvent* e) override;
     void contextMenuEvent(QContextMenuEvent* e) override;
     void keyPressEvent(QKeyEvent* e) override;
@@ -114,8 +115,15 @@ private:
     void OpenPerfSettings();
     void OpenIpCamSettings();
     void ToggleFocus(int channel);
+    PictureSize FitTile(int channel, double w, double h) const;
+    bool CanZoomView() const;
+    void DragView(QPointF pt);
     bool PtzShown() const { return ptz_ && focused_ == kIpCamera && !editing_; }
     PtzMove PtzAt(QPointF pt) const;   // on-screen button under the mouse
+    void NextPtzSpeed();
+    void SetLens(PtzMove lens);
+    void SaveLens();
+    void ZoomViewStep(double factor);  // around the middle
     void PtzHold(PtzMove move);        // turns the IP camera until PtzHold(None)
     void OnStateChanged(DvrClient::State state, const QString& message);
     void OnPicture(int channel);
@@ -168,7 +176,8 @@ private:
     std::unique_ptr<RtspClient> ipCam_;  // feeds channels_[kIpCamera]; declared after it: stopped first
     std::unique_ptr<PtzClient> ptz_;     // turns and zooms the IP camera (XiongMai only)
     PtzMove ptzHeld_ = PtzMove::None;
-    int ptzKey_ = 0;                   // key holding the move, 0 = mouse
+    QTimer zoomTimer_;                 // + or - held
+    int ptzKey_ = 0;                   // scan code of the key holding the move ("+" may be released as "="), 0 = mouse
     QElapsedTimer ptzMouse_;           // the buttons hide when the mouse rests
     QString ptzError_;
     QString ipStatus_;                 // shown in the IP camera's cell, empty = playing
@@ -177,6 +186,9 @@ private:
     PerfMonitor perf_;                 // "Performances" widget
     std::set<int> streaming_;          // channels currently requested from the DVR
     int focused_ = -1;                 // channel shown alone, -1 = layout
+    ViewZoom view_;                    // digital zoom on it
+    bool viewDown_ = false, viewDrag_ = false;   // button held on the enlarged picture, and moving it
+    QPointF viewAt_;
     int landscape_ = -1;               // last known window orientation (1 = landscape)
 
     // layout editor
@@ -219,6 +231,10 @@ Viewer::Viewer() {
     hintFont_ = make(12.5f);
     bigFont_ = make(30, QFont::Light);
 
+    connect(&zoomTimer_, &QTimer::timeout, this, [this] {
+        zoomTimer_.setInterval(30);
+        ZoomViewStep(ptzHeld_ == PtzMove::ZoomIn ? 1.03 : 1 / 1.03);
+    });
     connect(&fpsTimer_, &QTimer::timeout, this, [this] { UpdateFps(); });
     fpsTimer_.start(1000);
 }
@@ -279,6 +295,8 @@ void Viewer::StartStreaming() {
         ptz_ = std::make_unique<PtzClient>(settings_.ipCam, [this](const std::string& error) {
             QMetaObject::invokeMethod(this, [this, e = QString::fromStdString(error)] { ptzError_ = e; update(); }, Qt::QueuedConnection);
         });
+        ptz_->SetSpeed(settings_.ptzSpeed);
+        ptz_->Known(settings_.ipLens == 1 ? PtzMove::Wide : settings_.ipLens == 2 ? PtzMove::Near : PtzMove::None);
     }
     ApplyLayout();
     client_->Start();
@@ -288,6 +306,7 @@ void Viewer::StopStreaming() {
     if (client_) client_->Stop();
     client_.reset();
     PtzHold(PtzMove::None);
+    SaveLens();
     ptz_.reset();
     ptzError_.clear();
     ipCam_.reset();
@@ -311,6 +330,7 @@ void Viewer::OnPicture(int ch) {
 }
 
 void Viewer::UpdateFps() {
+    SaveLens();
     for (int ch = 0; ch < kMaxChannels; ch++) {
         Tile& t = tiles_[ch];
         VideoChannel* vc = channels_[ch].get();
@@ -326,6 +346,8 @@ void Viewer::UpdateFps() {
 
 // Requests from the DVR exactly the cameras that are visible (the layout's, or the focused one).
 void Viewer::ApplyLayout() {
+    view_ = {};
+    viewDown_ = viewDrag_ = false;
     if (!PtzShown()) PtzHold(PtzMove::None);
     std::set<int> want;
     if (focused_ >= 0) want.insert(focused_);
@@ -376,6 +398,7 @@ void Viewer::OpenPerfSettings() {
 void Viewer::OpenIpCamSettings() {
     AppSettings edited = settings_;
     if (!ShowIpCamDialog(this, edited.ipCam)) return;
+    if (edited.ipCam.host != settings_.ipCam.host) edited.ipLens = settings_.ipLens = 0;
     UpdateLayouts(settings_, edited);
     StopStreaming();
     edited.geometry = saveGeometry();
@@ -386,6 +409,11 @@ void Viewer::OpenIpCamSettings() {
 
 void Viewer::ToggleFocus(int channel) {
     if (!client_ || channel < 0) return;
+    if (focused_ >= 0 && view_.On()) {           // one step at a time: first the whole picture, then the grid
+        view_ = {};
+        update();
+        return;
+    }
     focused_ = focused_ < 0 ? channel : -1;
     ApplyLayout();
 }
@@ -400,6 +428,41 @@ void Viewer::OnStateChanged(DvrClient::State state, const QString& m) {
     update();
 }
 
+// The picture of a camera in a cell of this size.
+PictureSize Viewer::FitTile(int channel, double w, double h) const {
+    const QImage& image = tiles_[channel].image;
+    // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
+    // The IP camera is 16:9, also when its small stream is squeezed into a 4:3 frame (704x480).
+    const double ratio = channel != kIpCamera ? 4.0 / 3 : image.width() > 720 ? double(image.width()) / image.height() : 16.0 / 9;
+    return FitPicture(settings_.formats[channel], ratio, w, h);
+}
+
+bool Viewer::CanZoomView() const { return focused_ >= 0 && focused_ != kPerfWidget && !editing_; }
+
+// Mouse moved with the button held on the enlarged picture.
+void Viewer::DragView(QPointF pt) {
+    const QPointF d = pt - viewAt_;
+    if (!viewDrag_ && std::abs(d.x()) < 4 && std::abs(d.y()) < 4) return;   // still a click
+    viewDrag_ = true;
+    viewAt_ = pt;
+    if (width() < 4 || height() < 4) return;
+    view_.Move(d.x(), d.y(), FitTile(focused_, width(), height()), width(), height());
+    update();
+}
+
+void Viewer::wheelEvent(QWheelEvent* e) {
+    if (!CanZoomView() || width() < 4 || height() < 4) return;
+    const QPointF at = e->position() - QPointF(width() / 2.0, height() / 2.0);
+    view_.Zoom(std::pow(1.25, e->angleDelta().y() / 120.0), at.x(), at.y(), FitTile(focused_, width(), height()), width(), height());
+    update();
+}
+
+void Viewer::ZoomViewStep(double factor) {
+    if (!CanZoomView() || width() < 4 || height() < 4) return;
+    view_.Zoom(factor, 0, 0, FitTile(focused_, width(), height()), width(), height());
+    update();
+}
+
 PtzMove Viewer::PtzAt(QPointF pt) const {
     if (PtzShown())
         for (const auto& b : PtzButtons(float(width()), float(height()), 1))
@@ -407,11 +470,46 @@ PtzMove Viewer::PtzAt(QPointF pt) const {
     return PtzMove::None;
 }
 
+// Fast, slow, fine, then fast again.
+void Viewer::NextPtzSpeed() {
+    settings_.ptzSpeed = (settings_.ptzSpeed + kPtzSpeeds - 1) % kPtzSpeeds;
+    if (ptz_) ptz_->SetSpeed(settings_.ptzSpeed);
+    SaveSettings(settings_);
+    update();
+}
+
 void Viewer::PtzHold(PtzMove move) {
     if (move == ptzHeld_) return;
     ptzHeld_ = move;
     if (move == PtzMove::None) ptzKey_ = 0;
-    if (ptz_) ptz_->Move(move);
+    // + and - enlarge the picture here, a little at once and then smoothly; the arrows turn the camera.
+    const bool zoom = move == PtzMove::ZoomIn || move == PtzMove::ZoomOut;
+    if (zoom) {
+        ZoomViewStep(move == PtzMove::ZoomIn ? 1.15 : 1 / 1.15);
+        zoomTimer_.start(300);
+    } else {
+        zoomTimer_.stop();
+    }
+    if (ptz_) ptz_->Move(zoom ? PtzMove::None : move);
+    update();
+}
+
+// Remembers the lens for the next time, once it is in place (not known while it changes).
+void Viewer::SaveLens() {
+    if (!ptz_) return;
+    const PtzMove lens = ptz_->Changing() ? PtzMove::None : ptz_->Lens();
+    const int now = lens == PtzMove::Wide ? 1 : lens == PtzMove::Near ? 2 : 0;
+    if (now == settings_.ipLens) return;
+    settings_.ipLens = now;
+    SaveSettings(settings_);
+}
+
+void Viewer::SetLens(PtzMove lens) {
+    if (!ptz_) return;
+    ptz_->Lens(lens);
+    SaveLens();
+    ptzMouse_.restart();
+    view_ = {};                                  // another picture: start from the whole of it
     update();
 }
 
@@ -769,15 +867,14 @@ void Viewer::DrawTile(QPainter& p, int channel, const QRectF& r) {
     const Tile& t = tiles_[channel];
     double tw = r.width(), th = r.height();
     if (tw < 4 || th < 4) return;
-    // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
-    // The IP camera is 16:9, also when its small stream is squeezed into a 4:3 frame (704x480).
-    double ratio = channel != kIpCamera ? 4.0 / 3 : t.image.width() > 720 ? double(t.image.width()) / t.image.height() : 16.0 / 9;
+    const PictureSize s = FitTile(channel, tw, th);
+    ViewZoom z;
+    if (channel == focused_) { view_.Clamp(s, tw, th); z = view_; }   // the window may have changed
     if (!t.image.isNull()) {
-        const PictureSize s = FitPicture(settings_.formats[channel], ratio, tw, th);
         auto centered = [&](double w, double h) { return QRectF(r.center().x() - w / 2, r.center().y() - h / 2, w, h); };
         p.save();
-        p.setClipRect(centered(s.boxW, s.boxH));
-        p.drawImage(centered(s.imageW, s.imageH), t.image);
+        p.setClipRect(centered(z.ViewW(s, tw), z.ViewH(s, th)));
+        p.drawImage(centered(s.imageW * z.scale, s.imageH * z.scale).translated(z.x * s.boxW, z.y * s.boxH), t.image);
         p.restore();
     }
 
@@ -787,7 +884,8 @@ void Viewer::DrawTile(QPainter& p, int channel, const QRectF& r) {
     QRectF labelRect(r.left() + pad, r.top() + pad / 2, r.width() - 2 * pad, 22);
     p.setFont(labelFont_);
     // Names stay visible while editing the layout, and a decoder error is always reported.
-    if (!settings_.hideText || editing_) DrawShadowText(p, labelRect, Qt::AlignLeft | Qt::AlignTop, TileName(channel), kWhite);
+    if (!settings_.hideText || editing_) DrawShadowText(p, labelRect, Qt::AlignLeft | Qt::AlignTop,
+                                                         TileName(channel) + (z.On() ? "  " + QString::fromStdWString(z.Text()) : QString()), kWhite);
     if (!editing_) {
         QString fps;
         QColor color = kGreen;
@@ -930,14 +1028,14 @@ void Viewer::DrawGear(QPainter& p, const QRectF& r) {
     p.fillPath(gear, kWhite);
 }
 
-// Arrows and zoom of the IP camera, while it is shown alone and the mouse moves.
+// Arrows, zoom and lenses of the IP camera, while it is shown alone and the mouse moves.
 void Viewer::DrawPtz(QPainter& p) {
-    if (ptzHeld_ == PtzMove::None && ptzError_.isEmpty() && ptzMouse_.elapsed() > 4000) return;
+    if (ptzHeld_ == PtzMove::None && ptzError_.isEmpty() && !ptz_->Changing() && ptzMouse_.elapsed() > 4000) return;
     double top = height();
     for (const auto& b : PtzButtons(float(width()), float(height()), 1)) {
         QRectF r(b.x, b.y, b.size, b.size);
         p.setPen(Qt::NoPen);
-        p.setBrush(b.move == ptzHeld_ ? kAccent : kPanel);
+        p.setBrush(b.move == ptzHeld_ || b.move == ptz_->Lens() ? kAccent : kPanel);
         p.drawRoundedRect(r, 6, 6);
         p.setBrush(Qt::NoBrush);
         p.setPen(QPen(kWhite, std::max(1.5, b.size * 0.06), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
@@ -949,6 +1047,15 @@ void Viewer::DrawPtz(QPainter& p) {
         case PtzMove::Down: arrow << c + QPointF(-k, -h) << c + QPointF(0, h) << c + QPointF(k, -h); break;
         case PtzMove::Left: arrow << c + QPointF(h, -k) << c + QPointF(-h, 0) << c + QPointF(h, k); break;
         case PtzMove::Right: arrow << c + QPointF(-h, -k) << c + QPointF(h, 0) << c + QPointF(-h, k); break;
+        case PtzMove::Speed:
+            p.setFont(hintFont_);
+            p.drawText(r, Qt::AlignCenter, settings_.ptzSpeed == kPtzFine ? "Fin" : settings_.ptzSpeed == kPtzSlow ? "Lent" : "Rapide");
+            break;
+        case PtzMove::Near:
+        case PtzMove::Wide:
+            p.setFont(hintFont_);
+            p.drawText(r, Qt::AlignCenter, b.move == PtzMove::Near ? "Proche" : "Large");
+            break;
         default:
             p.drawLine(c - QPointF(k, 0), c + QPointF(k, 0));
             if (b.move == PtzMove::ZoomIn) p.drawLine(c - QPointF(0, k), c + QPointF(0, k));
@@ -963,6 +1070,9 @@ void Viewer::DrawPtz(QPainter& p) {
         p.drawText(r.translated(1, 1), Qt::AlignLeft | Qt::AlignVCenter, "Déplacement impossible : " + ptzError_);
         p.setPen(QColor(255, 115, 115));
         p.drawText(r, Qt::AlignLeft | Qt::AlignVCenter, "Déplacement impossible : " + ptzError_);
+    } else if (ptz_->Changing()) {
+        p.setFont(labelFont_);
+        DrawShadowText(p, QRectF(14, top - 28, width() - 14, 24), Qt::AlignLeft | Qt::AlignVCenter, "Changement de lentille…", kWhite);
     }
 }
 
@@ -1010,14 +1120,23 @@ void Viewer::mousePressEvent(QMouseEvent* e) {
     if (e->button() != Qt::LeftButton) return;
     if (editing_) { OnEditMouseDown(e->position()); return; }
     PtzMove m = PtzAt(e->position());
-    if (m == PtzMove::None) return;
+    if (m == PtzMove::None) {
+        if (CanZoomView() && view_.On() && !GearRect().contains(e->position())) {
+            viewDown_ = true;
+            viewDrag_ = false;
+            viewAt_ = e->position();
+        }
+        return;
+    }
     swallowUp_ = true;
-    ptzKey_ = 0;
-    PtzHold(m);
+    if (m == PtzMove::Speed) NextPtzSpeed();
+    else if (m == PtzMove::Near || m == PtzMove::Wide) SetLens(m);
+    else { ptzKey_ = 0; PtzHold(m); }
 }
 
 void Viewer::mouseMoveEvent(QMouseEvent* e) {
     if (PtzShown()) { ptzMouse_.restart(); update(); }
+    if (viewDown_) DragView(e->position());
     if (!editing_) return;
     if (drag_ != Drag::None) {
         dragNow_ = e->position();
@@ -1033,6 +1152,11 @@ void Viewer::mouseReleaseEvent(QMouseEvent* e) {
         swallowUp_ = false;
         if (!ptzKey_) PtzHold(PtzMove::None);
         return;
+    }
+    if (viewDown_) {
+        const bool dragged = viewDrag_;
+        viewDown_ = viewDrag_ = false;
+        if (dragged) return;
     }
     if (editing_) { OnEditMouseUp(pt); return; }
     if (GearRect().contains(pt)) { ShowMenu(mapToGlobal(pt.toPoint())); return; }
@@ -1070,17 +1194,22 @@ void Viewer::keyPressEvent(QKeyEvent* e) {
         else if (focused_ >= 0) ToggleFocus(focused_);
         else if (isFullScreen()) ToggleFullscreen();
     } else {
-        PtzMove m = !PtzShown() || ctrl ? PtzMove::None
+        PtzMove m = !CanZoomView() || ctrl ? PtzMove::None
                   : k == Qt::Key_Up ? PtzMove::Up : k == Qt::Key_Down ? PtzMove::Down
                   : k == Qt::Key_Left ? PtzMove::Left : k == Qt::Key_Right ? PtzMove::Right
                   : k == Qt::Key_Plus || k == Qt::Key_Equal ? PtzMove::ZoomIn : k == Qt::Key_Minus ? PtzMove::ZoomOut : PtzMove::None;
-        if (m == PtzMove::None) QWidget::keyPressEvent(e);
-        else if (!e->isAutoRepeat()) { PtzHold(m); ptzKey_ = k; }
+        if (!PtzShown() && m != PtzMove::ZoomIn && m != PtzMove::ZoomOut) m = PtzMove::None;   // the others only have the zoom
+        if (PtzShown() && !ctrl && k == Qt::Key_L) {
+            if (!e->isAutoRepeat()) SetLens(ptz_->Lens() == PtzMove::Near ? PtzMove::Wide : PtzMove::Near);
+        } else if (PtzShown() && !ctrl && k == Qt::Key_V) {
+            if (!e->isAutoRepeat()) { ptzMouse_.restart(); NextPtzSpeed(); }   // the button shows the result
+        } else if (m == PtzMove::None) QWidget::keyPressEvent(e);
+        else if (!e->isAutoRepeat()) { PtzHold(m); ptzKey_ = int(e->nativeScanCode()); }
     }
 }
 
 void Viewer::keyReleaseEvent(QKeyEvent* e) {
-    if (!e->isAutoRepeat() && ptzKey_ && e->key() == ptzKey_) PtzHold(PtzMove::None);
+    if (!e->isAutoRepeat() && ptzKey_ && int(e->nativeScanCode()) == ptzKey_) PtzHold(PtzMove::None);
     else QWidget::keyReleaseEvent(e);
 }
 

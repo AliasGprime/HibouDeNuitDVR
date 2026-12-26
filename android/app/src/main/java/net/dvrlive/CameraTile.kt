@@ -3,11 +3,17 @@ package net.dvrlive
 import android.content.Context
 import android.graphics.Color
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewConfiguration
 import android.widget.FrameLayout
 import android.widget.TextView
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -63,9 +69,88 @@ class CameraTile(
             // When the edges are cut, the system assumes square pixels, which these pictures do not
             // always have (352x240 shown at 4:3): measured as if they were, then scaled to the right width.
             val k = if (pictureFormat.crop) aspect * pictureHeight / pictureWidth else 1f
-            if (scaleX != k) scaleX = k
+            widthScale = k
+            boxWidth = bw; boxHeight = bh
             setMeasuredDimension((bw / k).roundToInt(), bh.roundToInt())
+            applyZoom()
         }
+    }
+
+    // Digital zoom while shown alone (two fingers, then one to move): only the display changes.
+    private var widthScale = 1f
+    private var boxWidth = 0f
+    private var boxHeight = 0f
+    private var zoom = 1f
+    private var panX = 0f
+    private var panY = 0f
+    private var lastX = 0f
+    private var lastY = 0f
+    private var gesture = false                // zooming or moving: no longer a tap
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+
+    var zoomable = false
+        set(value) { field = value; if (!value) resetZoom() }
+
+    /** Back to the whole picture; false if it was already shown. */
+    fun resetZoom(): Boolean {
+        if (zoom == 1f) return false
+        zoom = 1f; panX = 0f; panY = 0f
+        applyZoom()
+        return true
+    }
+
+    /** What is at this point, given from the middle, stays there. */
+    fun zoomBy(factor: Float, x: Float = 0f, y: Float = 0f) {
+        if (!zoomable) return
+        var to = (zoom * factor).coerceIn(1f, MAX_ZOOM)
+        if (to < 1.02f && factor < 1f) to = 1f
+        panX = x - (x - panX) * to / zoom; panY = y - (y - panY) * to / zoom
+        zoom = to
+        applyZoom()
+    }
+
+    /** The enlarged picture may use the black bands around it, and never leaves an empty edge. */
+    private fun applyZoom() {
+        val mx = max(0f, (boxWidth * zoom - min(measuredWidth.toFloat(), boxWidth * zoom)) / 2)
+        val my = max(0f, (boxHeight * zoom - min(measuredHeight.toFloat(), boxHeight * zoom)) / 2)
+        panX = panX.coerceIn(-mx, mx); panY = panY.coerceIn(-my, my)
+        surfaceView.scaleX = widthScale * zoom; surfaceView.scaleY = zoom
+        surfaceView.translationX = panX; surfaceView.translationY = panY
+        val name = cameraName(context, channel)
+        label.text = if (zoom == 1f) name else "$name  ×%.1f".format(java.util.Locale.CANADA_FRENCH, zoom)
+    }
+
+    private val pinch = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(d: ScaleGestureDetector): Boolean {
+            zoomBy(d.scaleFactor, d.focusX - width / 2f, d.focusY - height / 2f)     // between the fingers
+            return true
+        }
+    }).apply { isQuickScaleEnabled = false }
+
+    @android.annotation.SuppressLint("ClickableViewAccessibility")     // taps still go through performClick
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (!zoomable) return super.onTouchEvent(e)
+        pinch.onTouchEvent(e)
+        val up = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP) e.actionIndex else -1
+        val fingers = (0 until e.pointerCount).filter { it != up }
+        val x = fingers.map { e.getX(it) }.average().toFloat(); val y = fingers.map { e.getY(it) }.average().toFloat()
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { gesture = false; lastX = x; lastY = y }
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> { startGesture(e); lastX = x; lastY = y }
+            MotionEvent.ACTION_MOVE -> {
+                if (!gesture && zoom > 1f && (abs(x - lastX) > slop || abs(y - lastY) > slop)) startGesture(e)
+                if (gesture) { panX += x - lastX; panY += y - lastY; lastX = x; lastY = y; applyZoom() }
+            }
+        }
+        return gesture || super.onTouchEvent(e)
+    }
+
+    private fun startGesture(e: MotionEvent) {
+        if (gesture) return
+        gesture = true
+        val cancel = MotionEvent.obtain(e).apply { action = MotionEvent.ACTION_CANCEL }
+        super.onTouchEvent(cancel)
+        cancel.recycle()
     }
 
     private val label = TextView(context).apply {
@@ -187,6 +272,7 @@ class CameraTile(
 
     companion object {
         const val DISPLAY_ASPECT = 4f / 3f
+        private const val MAX_ZOOM = 10f
 
         fun cameraName(context: Context, channel: Int): String =
             if (channel == IP_CAMERA) context.getString(R.string.ip_camera) else context.getString(R.string.camera_label, channel + 1)

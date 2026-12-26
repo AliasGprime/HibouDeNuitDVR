@@ -36,6 +36,7 @@ On peut désactiver la vérification dans les réglages, ou ignorer une version 
 - Cadence affichée par caméra. Sous Windows et Linux, un réglage masque tous les textes sur les images (noms des caméras et cadence).
 - Caméras désactivables dans les réglages : une caméra décochée n'est jamais demandée au DVR et n'utilise aucune bande passante.
 - Caméra IP du réseau local : affichée dans une case à côté des caméras du DVR, en RTSP, sans passer par le service en ligne du fabricant.
+- Zoom dans l'image d'une caméra affichée seule, à la molette ou avec deux doigts, sans bouger la caméra.
 - Format d'image au choix pour chaque caméra : d'origine, 4:3, 16:9 ou toute la case, en étirant l'image ou en coupant ses bords.
 - Widget « Performances » (Windows et Linux) : une case de la disposition peut afficher l'état de l'ordinateur à la place d'une caméra.
 - Reconnexion automatique.
@@ -99,7 +100,15 @@ Tout est enregistré dès qu'on touche « Terminé ».
 
 **Caméra IP** — roue dentée en bas à droite (ou clic droit sous Windows et Linux) → Caméra IP…, puis l'adresse de la caméra, son identifiant et son mot de passe. Laisser le chemin RTSP vide pour les caméras XiongMai (applications iCSee, XMEye…) ; pour les autres marques, l'indiquer (il est dans la documentation de la caméra). La vidéo peut être en H.264 ou en H.265 ; pour le H.265, Windows a besoin des « Extensions vidéo HEVC » du Microsoft Store, souvent déjà installées. Dans le routeur, réserver l'adresse de la caméra pour qu'elle ne change pas.
 
-**Tourner et zoomer** (caméras XiongMai motorisées) — afficher la caméra IP seule : des flèches et les boutons + et − apparaissent en bas à gauche. La caméra bouge tant qu'on garde le bouton enfoncé ; un toucher bref la déplace un peu. Sous Windows et Linux, bouger la souris fait apparaître les boutons, et les touches fléchées, + et − font la même chose. Les commandes passent par le port 34567 de la caméra, sur le réseau local ; ne pas ouvrir ce port sur Internet.
+**Zoom dans l'image** — afficher une caméra seule, puis tourner la molette ou garder enfoncées les touches + et − (Windows et Linux), ou écarter deux doigts (Android). Glisser l'image pour la déplacer. Un clic, un toucher, Échap ou Retour revient d'abord à l'image entière, puis à la grille. Ce zoom est numérique : il agrandit l'image reçue et ne bouge pas la caméra, ce qui permet de viser plus finement qu'avec les moteurs.
+
+**Tourner et changer de lentille** (caméras XiongMai motorisées à deux lentilles) — afficher la caméra IP seule : les boutons apparaissent en bas à gauche. Sous Windows et Linux, bouger la souris les fait apparaître.
+
+- Les flèches (ou les touches fléchées) tournent la caméra tant qu'on les garde enfoncées. Le bouton au milieu, ou la touche V, choisit leur vitesse : « Rapide », « Lent » ou « Fin » (un petit pas par toucher).
+- + et − agrandissent l'image dans l'application, sans utiliser le zoom de la caméra.
+- « Proche » et « Large », ou la touche L, changent de lentille. La caméra n'a pas de commande directe pour ça : l'application passe par les crans de son zoom, ce qui prend quelques secondes, et une dizaine la toute première fois. Plusieurs appareils peuvent s'en servir. Si la lentille affichée n'est pas celle du bouton bleu, parce qu'un autre appareil l'a changée, appuyer sur la lentille voulue ; si une autre application que HibouDeNuitDVR a zoomé, appuyer une deuxième fois.
+
+Les commandes passent par le port 34567 de la caméra, sur le réseau local ; ne pas ouvrir ce port sur Internet.
 
 L'application ne se connecte qu'à l'adresse indiquée, mais elle n'empêche pas la caméra de joindre les serveurs de son fabricant : pour cela, bloquer l'accès Internet de la caméra dans le routeur. Le mot de passe RTSP circule sans chiffrement sur le réseau local.
 

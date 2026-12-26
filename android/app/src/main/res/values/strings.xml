@@ -78,6 +78,14 @@
     <string name="ptz_right">Vers la droite</string>
     <string name="ptz_zoom_in">Zoom avant</string>
     <string name="ptz_zoom_out">Zoom arrière</string>
+    <string name="ptz_fine">Fin</string>
+    <string name="ptz_slow">Lent</string>
+    <string name="ptz_fast">Rapide</string>
+    <string name="ptz_near">Proche</string>
+    <string name="ptz_wide">Large</string>
+    <string name="ptz_changing">Changement de lentille…</string>
+    <string name="ptz_lens">Lentille : %1$s</string>
+    <string name="ptz_speed">Vitesse des flèches : %1$s</string>
     <string name="ptz_error">Déplacement impossible : %1$s</string>
     <plurals name="columns">
         <item quantity="one">%1$d colonne</item>

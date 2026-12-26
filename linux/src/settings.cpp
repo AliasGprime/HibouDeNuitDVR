@@ -80,6 +80,8 @@ AppSettings LoadSettings() {
     s.ipCam.password = Decode(q.value("Password", "").toString());
     s.ipCam.lowRes = q.value("LowRes", 0).toInt() != 0;
     s.ipCam.path = Std(q.value("Path", "").toString());
+    s.ptzSpeed = std::clamp(q.value("Speed", 2).toInt(), 0, 2);
+    s.ipLens = std::clamp(q.value("Lens", 0).toInt(), 0, 2);
     q.endGroup();
 
     // Camera layouts.
@@ -155,6 +157,8 @@ void SaveSettings(const AppSettings& s) {
         q.setValue("Password", Encode(s.ipCam.password));
         q.setValue("LowRes", s.ipCam.lowRes ? 1 : 0);
         q.setValue("Path", Str(s.ipCam.path));
+        q.setValue("Speed", s.ptzSpeed);
+        q.setValue("Lens", s.ipLens);
         q.endGroup();
 
         q.remove("Layouts");  // rewrite the whole section
