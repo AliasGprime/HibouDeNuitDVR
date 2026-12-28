@@ -26,7 +26,7 @@ add_executable(hiboudenuitdvr
   ${SHARED_DIR}/ptz_client.cpp)
 qt_add_resources(hiboudenuitdvr "icon" PREFIX "/" BASE res FILES res/hiboudenuitdvr.png)
 
-# The YouTube player: the only part that needs Qt WebEngine, a large package that may be missing. It is a separate
+# The player of the streams: the only part that needs Qt WebEngine, a large package that may be missing. It is a separate
 # library, carried by the program as a resource and loaded when the first stream is shown.
 add_library(hibouplayer MODULE src/stream_player.cpp)
 target_compile_definitions(hibouplayer PRIVATE QT_NO_KEYWORDS)
@@ -36,7 +36,7 @@ target_link_options(hibouplayer PRIVATE -s)
 add_custom_command(OUTPUT player.so DEPENDS hibouplayer
   COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:hibouplayer> "${CMAKE_CURRENT_BINARY_DIR}/player.so")
 qt_add_resources(hiboudenuitdvr "player" PREFIX "/" BASE "${CMAKE_CURRENT_BINARY_DIR}" FILES "${CMAKE_CURRENT_BINARY_DIR}/player.so")
-qt_add_resources(hiboudenuitdvr "page" PREFIX "/" BASE ../player FILES ../player/youtube.html)
+qt_add_resources(hiboudenuitdvr "page" PREFIX "/" BASE ../player FILES ../player/youtube.html ../player/angelcam.html)
 
 target_include_directories(hiboudenuitdvr PRIVATE src ${SHARED_DIR} "${FFMPEG_PREFIX}/include")
 target_compile_definitions(hiboudenuitdvr PRIVATE APP_VERSION="${APP_VERSION}" QT_NO_KEYWORDS)

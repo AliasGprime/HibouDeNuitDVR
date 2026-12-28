@@ -155,7 +155,7 @@ AppSettings LoadSettings() {
         if (b == std::wstring::npos) continue;
         StreamConfig c{kStreamBase + _wtoi(line.c_str()), line.substr(a + 1, b - a - 1), line.substr(b + 1)};
         const bool known = std::any_of(s.streams.begin(), s.streams.end(), [&](const StreamConfig& o) { return o.channel == c.channel; });
-        if (IsStream(c.channel) && IsYouTubeId(c.video) && !known) s.streams.push_back(c);
+        if (IsStream(c.channel) && IsStreamId(c.video) && !known) s.streams.push_back(c);
     }
     // Camera layouts.
     std::vector<int> enabled = PlacedChannels(s);

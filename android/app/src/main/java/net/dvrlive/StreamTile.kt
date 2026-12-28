@@ -18,18 +18,23 @@ import kotlin.math.min
 const val STREAM_BASE = 200
 const val MAX_STREAMS = 32
 
-/** A YouTube video: [video] is its id (11 characters), [title] is empty until YouTube gives it. */
+/** [video] is a YouTube video id (11 characters) or "angelcam:<camera id>"; [title] is empty until the site gives it. */
 data class StreamConfig(val channel: Int, val video: String, val title: String) {
 
     fun serialize() = "${channel - STREAM_BASE}|$video|$title"
 
     companion object {
         private val ID = Regex("[A-Za-z0-9_-]{11}")
+        private val ANGELCAM = Regex("angelcam:[A-Za-z0-9]{4,32}")
+        private val ANGELCAM_LINK = Regex("""(?:^|[/\s])v\.angelcam\.com/[^\s"'<>#]*?[?&;]v=([A-Za-z0-9]{4,32})(?![A-Za-z0-9_-])""")
+
+        /** What [video] holds for a link; null when the site is not known. */
+        fun videoOf(link: String): String? = ANGELCAM_LINK.find(link)?.let { "angelcam:" + it.groupValues[1] } ?: youTubeId(link)
 
         fun parse(line: String): StreamConfig? {
             val f = line.split('|', limit = 3)
             val slot = f[0].toIntOrNull() ?: return null
-            if (f.size < 3 || slot !in 0 until MAX_STREAMS || !ID.matches(f[1])) return null
+            if (f.size < 3 || slot !in 0 until MAX_STREAMS || !(ID.matches(f[1]) || ANGELCAM.matches(f[1]))) return null
             return StreamConfig(STREAM_BASE + slot, f[1], f[2])
         }
 
@@ -47,7 +52,7 @@ data class StreamConfig(val channel: Int, val video: String, val title: String) 
 }
 
 /**
- * Plays one video with YouTube's own player, muted (assets/youtube.html, shared by all the versions).
+ * Plays one video with the player of its site, muted (assets/youtube.html and angelcam.html, shared by all the versions).
  * The web page exists only while the tile is in the layout; it never receives the touches.
  */
 @SuppressLint("ViewConstructor")
@@ -103,7 +108,7 @@ class StreamTile(context: Context, private var config: StreamConfig, private val
         ready = false
         setStatus(context.getString(R.string.stream_loading))
         showLabel()
-        val page = context.assets.open("youtube.html").use { it.readBytes().toString(Charsets.UTF_8) }
+        val page = context.assets.open(if (config.video.startsWith("angelcam:")) "angelcam.html" else "youtube.html").use { it.readBytes().toString(Charsets.UTF_8) }
         web?.loadDataWithBaseURL(ORIGIN, page.replace("'%VIDEO%'", "'${config.video}'"), "text/html", "utf-8", null)
     }
 

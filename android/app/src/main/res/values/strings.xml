@@ -94,13 +94,13 @@
         <item quantity="one">%1$d rangée</item>
         <item quantity="other">%1$d rangées</item>
     </plurals>
-    <string name="stream_name">YouTube</string>
+    <string name="stream_name">Stream</string>
     <string name="stream_menu">Ajouter un stream live…</string>
-    <string name="stream_link">Lien YouTube (direct ou vidéo)</string>
-    <string name="stream_not_youtube">Ce lien n\'est pas celui d\'une vidéo YouTube.\n\nOuvre la vidéo ou le direct dans YouTube, puis Partager → Copier le lien.</string>
+    <string name="stream_link">Lien YouTube ou Angelcam</string>
+    <string name="stream_unknown">Ce lien n\'est ni une vidéo YouTube, ni une caméra Angelcam (v.angelcam.com).\n\nPour YouTube, ouvre la vidéo ou le direct, puis Partager → Copier le lien.</string>
     <string name="stream_no_room">Il n\'y a plus de place pour un écran de plus.</string>
     <string name="stream_loading">Chargement…</string>
-    <string name="stream_offline">YouTube est injoignable — nouvelle tentative…</string>
+    <string name="stream_offline">Le site du stream est injoignable — nouvelle tentative…</string>
     <string name="stream_bad_link">Lien YouTube invalide</string>
     <string name="stream_missing">Vidéo introuvable ou privée</string>
     <string name="stream_refused">Vidéo introuvable, ou que son propriétaire ne permet pas de lire hors de YouTube</string>

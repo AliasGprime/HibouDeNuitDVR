@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<!-- Shows one Angelcam camera in a tile, with Angelcam's own page for other sites. Shared by the Windows, Linux and
+     Android versions; same messages and functions as youtube.html, %VIDEO% is "angelcam:<id>".
+     The other site's page cannot be asked how it is doing, and its access to the video lasts two hours: it is loaded
+     again regularly, behind the one on screen. -->
+<html><head><meta charset="utf-8">
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}#p{position:absolute;inset:0}iframe{position:absolute;inset:0;width:100%;height:100%;border:0}</style>
+</head><body><div id="p"></div><script>
+const video = '%VIDEO%'.split(':')[1];
+const url = 'https://v.angelcam.com/iframe?autoplay=1&v=' + video;
+const say = m => window.chrome && chrome.webview ? chrome.webview.postMessage(m) : console.log('hibou:' + m);
+const box = document.getElementById('p');
+let shown = true, wasOff = true, ready = false, timer = 0, turn = 0;
+const off = () => !shown || document.hidden;
+function later(seconds) { clearTimeout(timer); timer = setTimeout(open, seconds * 1000); }
+async function open() {
+  const mine = ++turn;
+  later(30 * 60);
+  try { await fetch(url, {mode: 'no-cors', cache: 'no-store'}); }
+  catch (e) {
+    if (mine !== turn || off()) return;
+    if (!box.firstChild) { ready = false; say('error:0'); }
+    later(15);
+    return;
+  }
+  if (mine !== turn || off()) return;
+  const f = document.createElement('iframe'), old = [...box.children];
+  f.allow = 'autoplay';
+  f.onload = () => {
+    setTimeout(() => old.forEach(o => o.remove()), 12000);     // once the new one plays
+    if (!ready) { ready = true; say('ready'); }
+  };
+  f.src = url;
+  box.prepend(f);
+}
+// Nothing is received while the tile is not on screen.
+function visibility() {
+  if (off() === wasOff) return;
+  wasOff = off();
+  if (!wasOff) { open(); return; }
+  turn++;
+  clearTimeout(timer);
+  box.replaceChildren();
+}
+document.addEventListener('visibilitychange', visibility);
+window.addEventListener('online', () => { if (!off()) later(3); });
+function show(on) { shown = on; visibility(); }
+function view(scale, x, y) { box.style.transform = scale > 1 ? `translate(${x * 100}%, ${y * 100}%) scale(${scale})` : ''; }
+say('title:Angelcam');
+visibility();
+</script></body></html>

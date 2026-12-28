@@ -37,7 +37,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var config: DvrConfig
     private lateinit var tiles: Array<CameraTile>
-    /** Videos from the Internet (YouTube), next to the cameras. */
+    /** Videos from the Internet (YouTube, Angelcam), next to the cameras. */
     private val streamTiles = ArrayList<StreamTile>()
     private var streams = emptyList<StreamConfig>()
     private val allTiles: List<Tile> get() = tiles.toList() + streamTiles
@@ -445,7 +445,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         streamTiles.firstOrNull { it.channel == channel }?.title ?: CameraTile.cameraName(this, channel)
 
     private fun addStreamTile(s: StreamConfig) {
-        val t = StreamTile(this, s) { new ->                    // the title, once YouTube gives it
+        val t = StreamTile(this, s) { new ->                    // the title, once the site gives it
             streams = streams.map { if (it.channel == new.channel) new else it }
             saveStreams()
         }
@@ -483,9 +483,9 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             .setView(FrameLayout(this).apply { setPadding(48, 16, 48, 0); addView(edit) })
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 val text = edit.text.toString()
-                val video = StreamConfig.youTubeId(text)
+                val video = StreamConfig.videoOf(text)
                 if (video != null) addStream(video, col, row)
-                else AlertDialog.Builder(this).setMessage(R.string.stream_not_youtube)
+                else AlertDialog.Builder(this).setMessage(R.string.stream_unknown)
                     .setPositiveButton(android.R.string.ok) { _, _ -> askStream(col, row, text) }.show()
             }
             .setNegativeButton(R.string.cancel, null)

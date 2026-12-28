@@ -29,6 +29,10 @@ public:
     void Clear() { views_.clear(); }
     bool Empty() const { return views_.empty(); }
 
+    // Qt WebEngine is missing: Install() adds the system's package, which asks for the password in its own window.
+    bool CanInstall() const;
+    void Install(std::function<void(const QString& error)> done);   // empty error: installed, or cancelled
+
     QString Status(int channel) const;   // empty = playing
     QString Title(int channel) const;    // empty until YouTube gives it
 
@@ -47,4 +51,5 @@ private:
     QWidget* parent_;
     std::function<void()> changed_;
     std::map<int, std::unique_ptr<View>> views_;
+    bool missing_ = false, installing_ = false;
 };

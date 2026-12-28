@@ -1,4 +1,4 @@
-// Videos from the Internet shown as tiles next to the cameras (YouTube for now).
+// Videos from the Internet shown as tiles next to the cameras (YouTube, Angelcam).
 #pragma once
 #include <string>
 #include <vector>
@@ -11,8 +11,8 @@ inline bool IsStream(int channel) { return channel >= kStreamBase && channel < k
 
 struct StreamConfig {
     int channel = 0;
-    std::wstring video;   // YouTube video id (11 characters)
-    std::wstring title;   // as given by YouTube, empty until known
+    std::wstring video;   // YouTube video id (11 characters), or "angelcam:<camera id>"
+    std::wstring title;   // as given by the site, empty until known
 };
 
 inline bool IsYouTubeId(const std::wstring& s) {
@@ -49,4 +49,35 @@ inline std::wstring YouTubeId(std::wstring s) {
     for (const wchar_t* key : {L"?v=", L"&v="})
         if (const size_t v = rest.find(key); v != std::wstring::npos) return idAt(v + 3);
     return L"";
+}
+
+inline bool IsAngelcam(const std::wstring& video) { return video.rfind(L"angelcam:", 0) == 0; }
+
+// "angelcam:<id>" for the link of an Angelcam camera (v.angelcam.com/iframe?v=…), also inside the code given to put
+// it on a site; empty when there is none.
+inline std::wstring AngelcamId(const std::wstring& s) {
+    const std::wstring host = L"v.angelcam.com/";
+    size_t at = s.find(host);
+    if (at == std::wstring::npos || (at > 0 && s[at - 1] != L'/' && s[at - 1] != L' ')) return L"";
+    const size_t end = s.find_first_of(L"\"'<> #", at);
+    const std::wstring link = s.substr(at, end == std::wstring::npos ? end : end - at);
+    for (const wchar_t* key : {L"?v=", L"&v=", L"&amp;v="}) {
+        const size_t v = link.find(key);
+        if (v == std::wstring::npos) continue;
+        std::wstring id = link.substr(v + std::wstring(key).size());
+        id = id.substr(0, id.find(L'&'));
+        for (wchar_t c : id)
+            if (!(c >= L'0' && c <= L'9') && !(c >= L'a' && c <= L'z') && !(c >= L'A' && c <= L'Z')) return L"";
+        return id.size() >= 4 && id.size() <= 32 ? L"angelcam:" + id : L"";
+    }
+    return L"";
+}
+
+// What StreamConfig::video holds for a link; empty when the site is not known.
+inline std::wstring StreamId(const std::wstring& link) {
+    const std::wstring id = AngelcamId(link);
+    return id.empty() ? YouTubeId(link) : id;
+}
+inline bool IsStreamId(const std::wstring& video) {
+    return IsYouTubeId(video) || (IsAngelcam(video) && AngelcamId(L"v.angelcam.com/iframe?v=" + video.substr(9)) == video);
 }

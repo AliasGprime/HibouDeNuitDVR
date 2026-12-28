@@ -123,7 +123,7 @@ private:
     void OnEditMouseUp(POINT pt);
     void AddCameraMenu(int col, int row);
 
-    // streams (YouTube)
+    // streams (YouTube, Angelcam)
     std::wstring NameOf(int channel) const;
     void AddStream(int col = -1, int row = -1);   // -1: first free cell
     std::vector<StreamViews::Place> StreamPlaces();
@@ -556,7 +556,7 @@ void App::AddCameraMenu(int col, int row) {
     }
     if (n == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Toutes les caméras sont déjà placées");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_ADD_STREAM, L"Stream live (YouTube)…");
+    AppendMenuW(m, MF_STRING, ID_ADD_STREAM, L"Stream live (YouTube, Angelcam)…");
     if (!Layout().Find(kPerfWidget)) {
         AppendMenuW(m, MF_STRING, ID_ADD_CAMERA + kPerfWidget, L"Widget « Performances »");
     }
@@ -638,18 +638,18 @@ std::wstring App::NameOf(int channel) const {
     if (!IsStream(channel)) return TileName(channel);
     for (const auto& s : settings_.streams)
         if (s.channel == channel && !s.title.empty()) return s.title.size() > 60 ? s.title.substr(0, 59) + L"…" : s.title;
-    return L"YouTube";
+    return L"Stream";
 }
 
 void App::AddStream(int col, int row) {
     std::wstring text;
     std::wstring video;
     for (;;) {
-        if (!PromptText(hwnd_, L"Ajouter un stream live", L"Lien YouTube (direct ou vidéo) :", text)) return;
-        video = YouTubeId(text);
+        if (!PromptText(hwnd_, L"Ajouter un stream live", L"Lien YouTube ou Angelcam :", text)) return;
+        video = StreamId(text);
         if (!video.empty()) break;
-        MessageBoxW(hwnd_, L"Ce lien n'est pas celui d'une vidéo YouTube.\n\nOuvre la vidéo ou le direct sur YouTube, puis copie son adresse. Par exemple :\n"
-                    L"https://www.youtube.com/watch?v=…\nhttps://youtu.be/…", APP_NAME, MB_ICONWARNING);
+        MessageBoxW(hwnd_, L"Ce lien n'est ni une vidéo YouTube, ni une caméra Angelcam.\n\nPour YouTube, ouvre la vidéo ou le direct, puis copie son adresse. Par exemple :\n"
+                    L"https://www.youtube.com/watch?v=…\nhttps://v.angelcam.com/iframe?v=…", APP_NAME, MB_ICONWARNING);
     }
     int channel = kStreamBase;
     while (std::any_of(settings_.streams.begin(), settings_.streams.end(), [&](const StreamConfig& s) { return s.channel == channel; })) channel++;

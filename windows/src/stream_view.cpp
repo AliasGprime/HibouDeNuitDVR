@@ -1,4 +1,5 @@
 #include "stream_view.h"
+#include "streams.h"
 #include "util.h"
 
 #include <dcomp.h>
@@ -16,12 +17,12 @@ using Microsoft::WRL::Make;
 
 namespace {
 
-// Address of our page (player/youtube.html, see there). Never looked up: the page is given for it.
+// Address of our pages (player/*.html, see there). Never looked up: the page is given for it.
 #define PAGE_ORIGIN L"https://net.dvrlive"
 
-// The page is a resource of the program.
+// The pages are resources of the program.
 std::string PageFor(const std::wstring& video) {
-    HRSRC res = FindResourceW(nullptr, L"YOUTUBE_PAGE", RT_RCDATA);
+    HRSRC res = FindResourceW(nullptr, IsAngelcam(video) ? L"ANGELCAM_PAGE" : L"YOUTUBE_PAGE", RT_RCDATA);
     HGLOBAL data = res ? LoadResource(nullptr, res) : nullptr;
     if (!data) return "";
     std::string page(static_cast<const char*>(LockResource(data)), SizeofResource(nullptr, res));
@@ -31,7 +32,7 @@ std::string PageFor(const std::wstring& video) {
 
 std::wstring ErrorText(int code) {
     switch (code) {
-    case 0: return L"YouTube est injoignable — nouvelle tentative…";
+    case 0: return L"Le site du stream est injoignable — nouvelle tentative…";
     case 2: return L"Lien YouTube invalide";
     case 100: return L"Vidéo introuvable ou privée";
     case 101: case 150: return L"Vidéo introuvable, ou que son propriétaire ne permet pas de lire hors de YouTube";

@@ -92,7 +92,7 @@ AppSettings LoadSettings() {
         bool ok = false;
         StreamConfig c{kStreamBase + line.section('|', 0, 0).toInt(&ok), line.section('|', 1, 1).toStdWString(), line.section('|', 2).toStdWString()};
         const bool known = std::any_of(s.streams.begin(), s.streams.end(), [&](const StreamConfig& o) { return o.channel == c.channel; });
-        if (ok && IsStream(c.channel) && IsYouTubeId(c.video) && !known) s.streams.push_back(c);
+        if (ok && IsStream(c.channel) && IsStreamId(c.video) && !known) s.streams.push_back(c);
     }
     q.endGroup();
 

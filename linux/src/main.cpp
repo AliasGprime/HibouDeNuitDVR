@@ -167,10 +167,11 @@ private:
     void AddCameraMenu(int col, int row, QPoint globalPos);
     void UpdateEditCursor(QPointF pt);
 
-    // streams (YouTube)
+    // streams (YouTube, Angelcam)
     QString NameOf(int channel) const;
     void AddStream(int col = -1, int row = -1);   // -1: first free cell
     void UpdateStreams();
+    void OfferPlayer();                // installs what the streams need
     void DrawStream(QPainter& p, int channel, const QRectF& r);
     void DrawAbove(QPainter& p);       // see Overlay
 
@@ -446,6 +447,7 @@ void Viewer::OpenIpCamSettings() {
 
 void Viewer::ToggleFocus(int channel) {
     if (!client_ || channel < 0) return;
+    if (IsStream(channel) && focused_ < 0 && streams_.CanInstall()) { OfferPlayer(); return; }
     if (focused_ >= 0 && view_.On()) {           // one step at a time: first the whole picture, then the grid
         view_ = {};
         UpdateStreams();
@@ -677,7 +679,7 @@ void Viewer::AddCameraMenu(int col, int row, QPoint pos) {
     }
     if (m.actions().isEmpty()) m.addAction("Toutes les caméras sont déjà placées")->setEnabled(false);
     m.addSeparator();
-    QAction* stream = m.addAction("Stream live (YouTube)…");
+    QAction* stream = m.addAction("Stream live (YouTube, Angelcam)…");
     if (!Layout().Find(kPerfWidget)) {
         m.addAction("Widget « Performances »")->setData(kPerfWidget);
     }
@@ -771,18 +773,18 @@ QString Viewer::NameOf(int channel) const {
     if (!IsStream(channel)) return TileName(channel);
     for (const auto& s : settings_.streams)
         if (s.channel == channel && !s.title.empty()) return W(s.title);
-    return "YouTube";
+    return "Stream";
 }
 
 void Viewer::AddStream(int col, int row) {
     QString text;
     std::wstring video;
     for (;;) {
-        if (!PromptText(this, "Ajouter un stream live", "Lien YouTube (direct ou vidéo) :", text)) return;
-        video = YouTubeId(W(text));
+        if (!PromptText(this, "Ajouter un stream live", "Lien YouTube ou Angelcam :", text)) return;
+        video = StreamId(W(text));
         if (!video.empty()) break;
-        QMessageBox::warning(this, APP_NAME, "Ce lien n'est pas celui d'une vidéo YouTube.\n\nOuvre la vidéo ou le direct sur YouTube, "
-                             "puis copie son adresse. Par exemple :\nhttps://www.youtube.com/watch?v=…\nhttps://youtu.be/…");
+        QMessageBox::warning(this, APP_NAME, "Ce lien n'est ni une vidéo YouTube, ni une caméra Angelcam.\n\nPour YouTube, ouvre la vidéo ou le direct, puis copie son adresse. Par exemple :\n"
+                             "https://www.youtube.com/watch?v=…\nhttps://v.angelcam.com/iframe?v=…");
     }
     int channel = kStreamBase;
     while (std::any_of(settings_.streams.begin(), settings_.streams.end(), [&](const StreamConfig& s) { return s.channel == channel; })) channel++;
@@ -800,6 +802,27 @@ void Viewer::AddStream(int col, int row) {
     if (!editing_) focused_ = -1;
     SaveSettings(settings_);
     ApplyLayout();
+    if (streams_.CanInstall()) OfferPlayer();
+}
+
+void Viewer::OfferPlayer() {
+    QMessageBox box(this);
+    box.setWindowTitle(APP_NAME);
+    box.setIcon(QMessageBox::Question);
+    box.setText("Installer le lecteur vidéo ?");
+    box.setInformativeText("Il manque Qt WebEngine, un paquet de ta distribution. Ton système va te demander ton mot de passe, "
+                           "puis le télécharger. L'application reste utilisable pendant ce temps.");
+    QPushButton* install = box.addButton("Installer", QMessageBox::AcceptRole);
+    box.addButton("Plus tard", QMessageBox::RejectRole);
+    box.setDefaultButton(install);
+    box.exec();
+    if (box.clickedButton() != install || !streams_.CanInstall()) return;
+    streams_.Install([this](const QString& error) {
+        if (error.isEmpty()) return;
+        QMessageBox::warning(this, APP_NAME, "Le lecteur vidéo n'est pas installé.\n\n" + error +
+                             "\n\nMets ton système à jour, puis clique de nouveau sur la case du stream.");
+    });
+    update();
 }
 
 // The players of the current layout. Those of the other layouts are closed.
