@@ -90,7 +90,8 @@ class LayoutGrid(context: Context, private val listener: Listener) : ViewGroup(c
     }
 
     private fun targetRect(t: Tile, w: Int, h: Int): RectF? {
-        if (focused != null) return if (t === focused) RectF(0f, 0f, w.toFloat(), h.toFloat()) else null
+        if (t === focused) return RectF(0f, 0f, w.toFloat(), h.toFloat())
+        if (focused != null && t !is StreamTile) return null      // the streams keep their size, out of sight
         val c = layout.find(t.channel) ?: return null
         val cw = w.toFloat() / layout.cols
         val ch = h.toFloat() / layout.rows

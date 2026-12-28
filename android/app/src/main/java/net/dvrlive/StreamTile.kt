@@ -91,7 +91,7 @@ class StreamTile(context: Context, private var config: StreamConfig, private val
     /** The name is not written over the picture, except while the layout is edited. */
     private fun showLabel() { label.visibility = if (editing || !ready) View.VISIBLE else View.GONE }
 
-    /** [placed]: in the current layout; [shown]: on screen (not behind a camera shown alone, nor the application in the background). */
+    /** [placed]: in the current layout; [shown]: the application is in front (also behind a camera shown alone). */
     fun update(placed: Boolean, shown: Boolean) {
         if (!placed) { close(); return }
         if (web == null) { if (shown) open() else return }

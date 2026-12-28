@@ -265,8 +265,12 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         grid.layout = l
         grid.focused = focused
         allTiles.forEach { t ->
-            val show = if (focused != null) t === focused else l.find(t.channel) != null
-            t.visibility = if (show) View.VISIBLE else View.GONE
+            val placed = l.find(t.channel) != null
+            val show = if (focused != null) t === focused else placed
+            // The streams keep playing out of sight: YouTube shows its title and buttons each time a video starts again.
+            val behind = t is StreamTile && placed && !show
+            t.visibility = if (show || behind) View.VISIBLE else View.GONE
+            t.translationX = if (behind) OUT_OF_SIGHT else 0f
             t.zoomable = t === focused
         }
         showStreams()
@@ -996,6 +1000,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         private const val MENU_IP_CAMERA = 6
         private const val MENU_FORMAT = 7
         private const val MENU_STREAM = 8
+        private const val OUT_OF_SIGHT = 100000f
         private const val KEY_STREAMS = "streams"
         private const val KEY_PTZ_SPEED = "ptz_speed"
         private const val KEY_PTZ_LENS = "ptz_lens_"

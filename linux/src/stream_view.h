@@ -16,7 +16,8 @@ public:
         int channel = 0;
         std::wstring video;
         QRect rect;
-        bool active = true;      // false: behind a camera shown alone, or window minimized: paused
+        bool active = true;      // false: window minimized: paused
+        bool covered = false;    // out of sight behind a tile shown alone, still playing
         double scale = 1, x = 0, y = 0;   // digital zoom, moved by fractions of `rect`
     };
 

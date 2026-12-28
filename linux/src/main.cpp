@@ -839,11 +839,13 @@ void Viewer::UpdateStreams() {
         if (!IsStream(c.channel)) continue;
         auto s = std::find_if(settings_.streams.begin(), settings_.streams.end(), [&](const StreamConfig& q) { return q.channel == c.channel; });
         if (s == settings_.streams.end()) continue;
+        // Behind a tile shown alone the others keep playing, out of sight: YouTube shows its title and buttons for a
+        // few seconds each time a video starts again.
         const bool alone = focused_ == c.channel;
         QRectF r = alone ? QRectF(rect()) : CellRect(c.col, c.row, c.w, c.h);
         if (editing_) r.adjust(3, 36, -3, -28);   // room for the name and the buttons
         const bool room = r.width() >= 16 && r.height() >= 16;
-        StreamViews::Place p{c.channel, s->video, r.toRect(), !isMinimized() && room && (focused_ < 0 || alone)};
+        StreamViews::Place p{c.channel, s->video, r.toRect(), !isMinimized() && room, focused_ >= 0 && !alone};
         if (alone && room) {
             const PictureSize size = FitTile(c.channel, r.width(), r.height());
             view_.Clamp(size, r.width(), r.height());

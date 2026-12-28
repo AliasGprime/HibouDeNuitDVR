@@ -112,7 +112,9 @@ void StreamViews::Apply(View& v) {
     if (!v.player) return;
     QWidget* w = v.player->Widget();
     if (!w) return;
-    if (w->geometry() != v.place.rect) w->setGeometry(v.place.rect);
+    // Out of the window rather than hidden: a hidden page pauses.
+    const QRect r = v.place.covered ? v.place.rect.translated(-v.place.rect.right() - 100, 0) : v.place.rect;
+    if (w->geometry() != r) w->setGeometry(r);
     const bool show = v.place.active && !v.failed;   // our own message instead of the player's
     if (w->isVisibleTo(parent_) != show) w->setVisible(show);
     if (!v.ready) return;

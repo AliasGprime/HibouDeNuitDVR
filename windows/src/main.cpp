@@ -677,12 +677,14 @@ std::vector<StreamViews::Place> App::StreamPlaces() {
         if (!IsStream(c.channel)) continue;
         auto s = std::find_if(settings_.streams.begin(), settings_.streams.end(), [&](const StreamConfig& q) { return q.channel == c.channel; });
         if (s == settings_.streams.end()) continue;
+        // Behind a tile shown alone the others keep playing, out of sight: YouTube shows its title and buttons for a
+        // few seconds each time a video starts again.
         const bool alone = focused_ == c.channel;
         D2D1_RECT_F r = alone ? ToF(Client()) : CellRect(c.col, c.row, c.w, c.h);
         if (editing_) { r.top += Dp(36); r.bottom -= Dp(28); r.left += Dp(3); r.right -= Dp(3); }   // room for the name and the buttons
         const bool room = r.right - r.left >= 16 && r.bottom - r.top >= 16;
         v.push_back({c.channel, s->video, {LONG(r.left), LONG(r.top), LONG(r.right), LONG(r.bottom)},
-                     !minimized && room && (focused_ < 0 || alone), drag_ != Drag::None});
+                     !minimized && room, drag_ != Drag::None || (focused_ >= 0 && !alone)});
         if (!alone || !room) continue;
         const double w = r.right - r.left, h = r.bottom - r.top;
         const PictureSize size = FitTile(c.channel, w, h);
