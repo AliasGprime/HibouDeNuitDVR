@@ -8,6 +8,7 @@
 #include "picture_format.h"
 #include "view_zoom.h"
 #include "rtsp_client.h"
+#include "streams.h"
 
 #include <QByteArray>
 #include <QString>
@@ -15,6 +16,7 @@
 struct AppSettings {
     DvrConfig dvr;
     IpCamConfig ipCam;             // camera outside the DVR ([CameraIP] section)
+    std::vector<StreamConfig> streams;   // videos from the Internet ([Streams] section)
     bool configured = false;
     bool checkUpdates = true;
     QString skippedVersion;        // "ignore this version" from the update prompt
@@ -30,6 +32,12 @@ struct AppSettings {
 
 // Enabled cameras (0-based, kIpCamera last), in order.
 std::vector<int> EnabledChannels(const AppSettings& s);
+
+// What a layout can hold: the enabled cameras, then the streams.
+std::vector<int> PlacedChannels(const AppSettings& s);
+
+// Forgets the streams that are in no layout any more.
+void PruneStreams(AppSettings& s);
 
 // After the settings dialog: brings `edited.layouts` in line with the cameras and widget now enabled.
 void UpdateLayouts(const AppSettings& before, AppSettings& edited);

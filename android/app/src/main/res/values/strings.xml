@@ -49,7 +49,6 @@
     <string name="done">Terminé</string>
     <string name="edit_hint">Glisse une caméra sur une autre pour les échanger · coin ◢ pour l\'agrandir · × pour la retirer · touche une case vide pour en ajouter une</string>
     <string name="add_camera">Ajouter une caméra</string>
-    <string name="all_cameras_placed">Toutes les caméras actives sont déjà placées.</string>
     <string name="no_camera">Aucune caméra active : ouvre les réglages (engrenage)</string>
     <string name="layout_empty">La disposition « %1$s » est vide : engrenage → Modifier la disposition</string>
     <string name="format_menu">Format des images…</string>
@@ -95,4 +94,17 @@
         <item quantity="one">%1$d rangée</item>
         <item quantity="other">%1$d rangées</item>
     </plurals>
+    <string name="stream_name">YouTube</string>
+    <string name="stream_menu">Ajouter un stream live…</string>
+    <string name="stream_link">Lien YouTube (direct ou vidéo)</string>
+    <string name="stream_not_youtube">Ce lien n\'est pas celui d\'une vidéo YouTube.\n\nOuvre la vidéo ou le direct dans YouTube, puis Partager → Copier le lien.</string>
+    <string name="stream_no_room">Il n\'y a plus de place pour un écran de plus.</string>
+    <string name="stream_loading">Chargement…</string>
+    <string name="stream_offline">YouTube est injoignable — nouvelle tentative…</string>
+    <string name="stream_bad_link">Lien YouTube invalide</string>
+    <string name="stream_missing">Vidéo introuvable ou privée</string>
+    <string name="stream_refused">Vidéo introuvable, ou que son propriétaire ne permet pas de lire hors de YouTube</string>
+    <string name="stream_error">Erreur YouTube %1$d — nouvelle tentative…</string>
+    <string name="stream_stopped">Le lecteur vidéo s\'est arrêté — nouvelle tentative…</string>
+    <string name="stream_no_webview">Android System WebView est absent ou désactivé sur cet appareil</string>
 </resources>

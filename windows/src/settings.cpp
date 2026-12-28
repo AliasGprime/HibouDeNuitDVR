@@ -14,6 +14,7 @@ const wchar_t* kApp = L"Application";
 const wchar_t* kLayouts = L"Layouts";
 const wchar_t* kPerf = L"Performances";
 const wchar_t* kIpCam = L"CameraIP";
+const wchar_t* kStreams = L"Streams";
 
 bool CanWriteIn(const std::wstring& dir) {
     std::wstring probe = dir + L"\\.hibou_write_test";
@@ -146,8 +147,18 @@ AppSettings LoadSettings() {
     s.ipCam.path = ToUtf8(ReadStr(p, kIpCam, L"Path", L""));
     s.ptzSpeed = std::clamp(int(ReadInt(p, kIpCam, L"Speed", 2)), 0, 2);
     s.ipLens = std::clamp(int(ReadInt(p, kIpCam, L"Lens", 0)), 0, 2);
+    // Streams: "slot|video id|title".
+    const int streams = std::min(ReadInt(p, kStreams, L"Count", 0), kMaxStreams);
+    for (int i = 0; i < streams; i++) {
+        const std::wstring line = ReadStr(p, kStreams, (L"S" + std::to_wstring(i)).c_str(), L"");
+        const size_t a = line.find(L'|'), b = a == std::wstring::npos ? a : line.find(L'|', a + 1);
+        if (b == std::wstring::npos) continue;
+        StreamConfig c{kStreamBase + _wtoi(line.c_str()), line.substr(a + 1, b - a - 1), line.substr(b + 1)};
+        const bool known = std::any_of(s.streams.begin(), s.streams.end(), [&](const StreamConfig& o) { return o.channel == c.channel; });
+        if (IsStream(c.channel) && IsYouTubeId(c.video) && !known) s.streams.push_back(c);
+    }
     // Camera layouts.
-    std::vector<int> enabled = EnabledChannels(s);
+    std::vector<int> enabled = PlacedChannels(s);
     int count = ReadInt(p, kLayouts, L"Count", 0);
     for (int i = 0; i < count && i < 64; i++) {
         CameraLayout l;
@@ -166,6 +177,7 @@ AppSettings LoadSettings() {
         s.layouts.lastLandscape = idx(L"LastLandscape", -1);
         s.layouts.lastPortrait = idx(L"LastPortrait", -1);
     }
+    PruneStreams(s);
     // If the password could not be decrypted (other PC / account), ask again.
     if (!ReadStr(p, kSection, L"Password", L"").empty() && s.dvr.password.empty()) s.configured = false;
     return s;
@@ -212,6 +224,11 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kIpCam, L"Path", FromUtf8(s.ipCam.path));
     WriteStr(p, kIpCam, L"Speed", std::to_wstring(s.ptzSpeed));
     WriteStr(p, kIpCam, L"Lens", std::to_wstring(s.ipLens));
+    WritePrivateProfileStringW(kStreams, nullptr, nullptr, p.c_str());
+    if (!s.streams.empty()) WriteStr(p, kStreams, L"Count", std::to_wstring(s.streams.size()));
+    for (size_t i = 0; i < s.streams.size(); i++)
+        WriteStr(p, kStreams, (L"S" + std::to_wstring(i)).c_str(),
+                 std::to_wstring(s.streams[i].channel - kStreamBase) + L"|" + s.streams[i].video + L"|" + s.streams[i].title);
     WritePrivateProfileStringW(kLayouts, nullptr, nullptr, p.c_str());  // rewrite the whole section
     const auto& ls = s.layouts.layouts;
     WriteStr(p, kLayouts, L"Count", std::to_wstring(ls.size()));
@@ -222,8 +239,21 @@ void SaveSettings(const AppSettings& s) {
 }
 
 void UpdateLayouts(const AppSettings& before, AppSettings& edited) {
-    edited.layouts.UpdateChannels(EnabledChannels(before), EnabledChannels(edited));
+    edited.layouts.UpdateChannels(PlacedChannels(before), PlacedChannels(edited));
     if (edited.perf.enabled != before.perf.enabled) edited.layouts.EnablePerfWidget(edited.perf.enabled);
+}
+
+std::vector<int> PlacedChannels(const AppSettings& s) {
+    std::vector<int> v = EnabledChannels(s);
+    for (const auto& c : s.streams) v.push_back(c.channel);
+    return v;
+}
+
+void PruneStreams(AppSettings& s) {
+    auto placed = [&](const StreamConfig& c) {
+        return std::any_of(s.layouts.layouts.begin(), s.layouts.layouts.end(), [&](const CameraLayout& l) { return l.Find(c.channel) != nullptr; });
+    };
+    s.streams.erase(std::remove_if(s.streams.begin(), s.streams.end(), [&](const StreamConfig& c) { return !placed(c); }), s.streams.end());
 }
 
 std::vector<int> EnabledChannels(const AppSettings& s) {

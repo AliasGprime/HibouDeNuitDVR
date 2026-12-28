@@ -63,3 +63,4 @@ inline void DebugLog(const char* fmt, ...) {
 #define WM_APP_REDRAW   (WM_APP + 1)
 #define WM_APP_STATE    (WM_APP + 2)
 #define WM_APP_UPDATE   (WM_APP + 3)
+#define WM_APP_STREAMS  (WM_APP + 4)

@@ -2,9 +2,9 @@
 # Builds linux/HibouDeNuitDVR-linux-x86_64.
 #
 # Needs: a C/C++ compiler, cmake, nasm, curl and the Qt 6 development files. On Ubuntu/Debian:
-#   sudo apt install build-essential cmake nasm curl qt6-base-dev
+#   sudo apt install build-essential cmake nasm curl qt6-base-dev qt6-webengine-dev
 # On Arch/CachyOS:
-#   sudo pacman -S --needed base-devel cmake nasm curl qt6-base
+#   sudo pacman -S --needed base-devel cmake nasm curl qt6-base qt6-webengine
 #
 # FFmpeg is built from source with only the H.264 and H.265 decoders and linked into the program, so it does
 # not depend on the FFmpeg version of the system (Arch updates it often).

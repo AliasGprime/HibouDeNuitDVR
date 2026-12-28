@@ -47,6 +47,16 @@ elif ! have_qt; then
     fi
 fi
 
+# Qt WebEngine plays the YouTube tiles. Optional: without it, everything else works.
+if ! ldconfig -p 2>/dev/null | grep -q 'libQt6WebEngineWidgets\.so\.6'; then
+    say "Qt WebEngine sert à lire YouTube dans l'application (facultatif) :"
+    if command -v pacman >/dev/null 2>&1; then as_root pacman -S --needed qt6-webengine
+    elif command -v apt-get >/dev/null 2>&1; then as_root apt-get install libqt6webenginewidgets6
+    elif command -v dnf >/dev/null 2>&1; then as_root dnf install qt6-qtwebengine
+    elif command -v zypper >/dev/null 2>&1; then as_root zypper install libQt6WebEngineWidgets6
+    else false; fi || say "(Qt WebEngine n'est pas installé : les cases YouTube resteront vides.)"
+fi
+
 say "Téléchargement de HibouDeNuitDVR…"
 mkdir -p "$DEST"
 TMP="$BIN.download"

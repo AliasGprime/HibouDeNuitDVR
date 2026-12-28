@@ -14,6 +14,9 @@ android {
     namespace = "net.dvrlive"
     compileSdk = 36
 
+    // The page that plays YouTube, shared by the three versions.
+    sourceSets["main"].assets.srcDir("../../player")
+
     buildFeatures {
         resValues = true
     }

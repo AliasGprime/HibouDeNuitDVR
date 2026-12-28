@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<!-- Plays one YouTube video in a tile, with YouTube's own player. Shared by the Windows, Linux and Android versions,
+     which replace %VIDEO% and give the page the address https://net.dvrlive/ (YouTube wants to know which application
+     embeds its player, error 153 otherwise, and asks for the application's id in this form; it is never looked up).
+     Muted, without controls. A video starts again at its end; a live stream comes back to the present when shown again.
+     Messages to the application: "ready", "title:…", "error:<code>", "reload" (load the page again).
+     Called by the application: show(on), view(scale, x, y). -->
+<html><head><meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}iframe{position:absolute;inset:0;width:100%;height:100%;border:0}</style>
+</head><body><div id="p"></div><script>
+const video = '%VIDEO%';
+const say = m => window.chrome && chrome.webview ? chrome.webview.postMessage(m) : console.log('hibou:' + m);
+let player = null, failed = false, stuck = 0, shown = true;
+const off = () => !shown || document.hidden;
+const again = s => setTimeout(() => say('reload'), s * 1000);
+const live = () => { try { return !!player.getVideoData().isLive; } catch (e) { return false; } };
+function title() { try { const t = player.getVideoData().title; if (t) say('title:' + t); } catch (e) {} }
+// YouTube turns the subtitles on when the sound is off.
+function noCaptions() { try { player.unloadModule('captions'); player.setOption('captions', 'track', {}); } catch (e) {} }
+function onYouTubeIframeAPIReady() {
+  player = new YT.Player('p', {
+    host: 'https://www.youtube-nocookie.com', videoId: video,
+    playerVars: {autoplay: 1, mute: 1, controls: 0, disablekb: 1, fs: 0, rel: 0, playsinline: 1, iv_load_policy: 3, origin: location.origin},
+    events: {
+      onReady: () => { say('ready'); title(); player.mute(); if (!off()) player.playVideo(); },
+      onStateChange: e => {
+        if (e.data === 1) { title(); noCaptions(); if (off()) player.pauseVideo(); }
+        if (e.data === 0) { player.seekTo(0, true); player.playVideo(); }
+      },
+      onError: e => {
+        failed = true;
+        say('error:' + e.data);
+        if (![2, 101, 150].includes(e.data)) again(60);
+      }
+    }
+  });
+}
+let wasOff = false;
+function visibility() {
+  if (off() === wasOff) return;
+  wasOff = off();
+  stuck = 0;
+  if (!player || !player.playVideo || failed) return;
+  if (off()) player.pauseVideo();
+  else if (live()) player.loadVideoById(video);
+  else player.playVideo();
+}
+document.addEventListener('visibilitychange', visibility);
+function show(on) { shown = on; visibility(); }
+// Digital zoom around the middle, moved by x and y (fractions of the page).
+function view(scale, x, y) {
+  const f = document.getElementById('p');
+  if (f) f.style.transform = scale > 1 ? `translate(${x * 100}%, ${y * 100}%) scale(${scale})` : '';
+}
+// Starts again just before the end: at the very end YouTube shows its own screen.
+setInterval(() => {
+  if (failed || off() || !player || !player.getPlayerState || player.getPlayerState() !== 1 || live()) return;
+  const end = player.getDuration();
+  if (end > 3 && end - player.getCurrentTime() < 0.5) player.seekTo(0, true);
+}, 200);
+// Network cut, computer asleep: start again. Advertisements also count as "not playing", hence the long wait.
+setInterval(() => {
+  if (failed || off() || !player || !player.getPlayerState) return;
+  const s = player.getPlayerState();
+  if (s === 1) { stuck = 0; return; }
+  if (s === 2) player.playVideo();
+  if (++stuck >= 18) { stuck = 0; say('reload'); }
+}, 5000);
+const api = document.createElement('script');
+api.src = 'https://www.youtube.com/iframe_api';
+api.onerror = () => { say('error:0'); again(15); };
+document.head.appendChild(api);
+</script></body></html>

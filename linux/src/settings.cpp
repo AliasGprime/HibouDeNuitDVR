@@ -84,8 +84,20 @@ AppSettings LoadSettings() {
     s.ipLens = std::clamp(q.value("Lens", 0).toInt(), 0, 2);
     q.endGroup();
 
+    // Streams: "slot|video id|title".
+    q.beginGroup("Streams");
+    const int streams = std::min(q.value("Count", 0).toInt(), kMaxStreams);
+    for (int i = 0; i < streams; i++) {
+        const QString line = q.value("S" + QString::number(i), "").toString();
+        bool ok = false;
+        StreamConfig c{kStreamBase + line.section('|', 0, 0).toInt(&ok), line.section('|', 1, 1).toStdWString(), line.section('|', 2).toStdWString()};
+        const bool known = std::any_of(s.streams.begin(), s.streams.end(), [&](const StreamConfig& o) { return o.channel == c.channel; });
+        if (ok && IsStream(c.channel) && IsYouTubeId(c.video) && !known) s.streams.push_back(c);
+    }
+    q.endGroup();
+
     // Camera layouts.
-    std::vector<int> enabled = EnabledChannels(s);
+    std::vector<int> enabled = PlacedChannels(s);
     q.beginGroup("Layouts");
     int count = q.value("Count", 0).toInt();
     for (int i = 0; i < count && i < 64; i++) {
@@ -106,6 +118,7 @@ AppSettings LoadSettings() {
         s.layouts.lastPortrait = idx("LastPortrait", -1);
     }
     q.endGroup();
+    PruneStreams(s);
     return s;
 }
 
@@ -161,6 +174,14 @@ void SaveSettings(const AppSettings& s) {
         q.setValue("Lens", s.ipLens);
         q.endGroup();
 
+        q.remove("Streams");
+        q.beginGroup("Streams");
+        q.setValue("Count", int(s.streams.size()));
+        for (size_t i = 0; i < s.streams.size(); i++)
+            q.setValue("S" + QString::number(i), QString::number(s.streams[i].channel - kStreamBase) + "|" +
+                       QString::fromStdWString(s.streams[i].video) + "|" + QString::fromStdWString(s.streams[i].title));
+        q.endGroup();
+
         q.remove("Layouts");  // rewrite the whole section
         q.beginGroup("Layouts");
         const auto& ls = s.layouts.layouts;
@@ -176,8 +197,21 @@ void SaveSettings(const AppSettings& s) {
 }
 
 void UpdateLayouts(const AppSettings& before, AppSettings& edited) {
-    edited.layouts.UpdateChannels(EnabledChannels(before), EnabledChannels(edited));
+    edited.layouts.UpdateChannels(PlacedChannels(before), PlacedChannels(edited));
     if (edited.perf.enabled != before.perf.enabled) edited.layouts.EnablePerfWidget(edited.perf.enabled);
+}
+
+std::vector<int> PlacedChannels(const AppSettings& s) {
+    std::vector<int> v = EnabledChannels(s);
+    for (const auto& c : s.streams) v.push_back(c.channel);
+    return v;
+}
+
+void PruneStreams(AppSettings& s) {
+    auto placed = [&](const StreamConfig& c) {
+        return std::any_of(s.layouts.layouts.begin(), s.layouts.layouts.end(), [&](const CameraLayout& l) { return l.Find(c.channel) != nullptr; });
+    };
+    s.streams.erase(std::remove_if(s.streams.begin(), s.streams.end(), [&](const StreamConfig& c) { return !placed(c); }), s.streams.end());
 }
 
 std::vector<int> EnabledChannels(const AppSettings& s) {

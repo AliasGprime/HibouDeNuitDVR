@@ -36,7 +36,7 @@ On peut désactiver la vérification dans les réglages, ou ignorer une version 
 - Cadence affichée par caméra. Sous Windows et Linux, un réglage masque tous les textes sur les images (noms des caméras et cadence).
 - Caméras désactivables dans les réglages : une caméra décochée n'est jamais demandée au DVR et n'utilise aucune bande passante.
 - Caméra IP du réseau local : affichée dans une case à côté des caméras du DVR, en RTSP, sans passer par le service en ligne du fabricant.
-- Zoom dans l'image d'une caméra affichée seule, à la molette ou avec deux doigts, sans bouger la caméra.
+- Zoom dans l'image d'une caméra ou d'un stream affiché seul, à la molette ou avec deux doigts, sans bouger la caméra.
 - Format d'image au choix pour chaque caméra : d'origine, 4:3, 16:9 ou toute la case, en étirant l'image ou en coupant ses bords.
 - Widget « Performances » (Windows et Linux) : une case de la disposition peut afficher l'état de l'ordinateur à la place d'une caméra.
 - Reconnexion automatique.
@@ -70,9 +70,9 @@ L'APK est produit dans `android/app/build/outputs/apk/release/`. Il est signé a
 windows\build.bat
 ```
 
-Le programme est produit dans `windows\HibouDeNuitDVR.exe`. Il est autonome (bibliothèque C++ liée statiquement). La première compilation fabrique aussi le décodeur H.265 de FFmpeg (code source téléchargé, empreinte vérifiée), ce qui demande WSL avec `sudo apt install make nasm curl xz-utils`.
+Le programme est produit dans `windows\HibouDeNuitDVR.exe`. Il est autonome (bibliothèque C++ liée statiquement). La première compilation fabrique aussi le décodeur H.265 de FFmpeg (code source téléchargé, empreinte vérifiée), ce qui demande WSL avec `sudo apt install make nasm curl xz-utils`, et télécharge le kit WebView2 de Microsoft (empreinte vérifiée). Les licences de ces composants sont dans `windows/THIRD-PARTY.md`.
 
-**Linux** — il faut un compilateur C++, CMake, NASM, curl et les fichiers de développement de Qt 6 (sur Ubuntu : `sudo apt install build-essential cmake nasm curl qt6-base-dev` ; sur Arch/CachyOS : `sudo pacman -S --needed base-devel cmake nasm curl qt6-base`) :
+**Linux** — il faut un compilateur C++, CMake, NASM, curl et les fichiers de développement de Qt 6 (sur Ubuntu : `sudo apt install build-essential cmake nasm curl qt6-base-dev qt6-webengine-dev` ; sur Arch/CachyOS : `sudo pacman -S --needed base-devel cmake nasm curl qt6-base qt6-webengine`) :
 
 ```
 sh linux/build.sh
@@ -100,7 +100,9 @@ Tout est enregistré dès qu'on touche « Terminé ».
 
 **Caméra IP** — roue dentée en bas à droite (ou clic droit sous Windows et Linux) → Caméra IP…, puis l'adresse de la caméra, son identifiant et son mot de passe. Laisser le chemin RTSP vide pour les caméras XiongMai (applications iCSee, XMEye…) ; pour les autres marques, l'indiquer (il est dans la documentation de la caméra). La vidéo peut être en H.264 ou en H.265, sans rien installer de plus. Dans le routeur, réserver l'adresse de la caméra pour qu'elle ne change pas.
 
-**Zoom dans l'image** — afficher une caméra seule, puis tourner la molette ou garder enfoncées les touches + et − (Windows et Linux), ou écarter deux doigts (Android). Glisser l'image pour la déplacer. Un clic, un toucher, Échap ou Retour revient d'abord à l'image entière, puis à la grille. Ce zoom est numérique : il agrandit l'image reçue et ne bouge pas la caméra, ce qui permet de viser plus finement qu'avec les moteurs.
+**Streams live** — clic droit ou roue dentée → « Ajouter un stream live… », puis coller le lien d'une vidéo YouTube ; ou, en modifiant la disposition, choisir une case vide. Un direct joue en direct, une autre vidéo recommence sans fin, toujours sans le son. On peut en ajouter plusieurs, les déplacer, les agrandir et les retirer (×) comme une caméra. Chaque disposition a ses propres cases : un stream ajouté à la disposition verticale n'est pas dans l'horizontale, mais une case vide de celle-ci le propose. La lecture passe par le lecteur officiel de YouTube, affiché par WebView2 (Microsoft Edge, présent dans Windows 11), Android System WebView ou, sous Linux, Qt WebEngine (paquet `qt6-webengine` sur Arch/CachyOS, `libqt6webenginewidgets6` sur Ubuntu ; sans lui, le reste de l'application fonctionne) : une vidéo que son propriétaire interdit de lire hors de YouTube ne s'affiche pas, et YouTube peut montrer des publicités. Sous Windows, son cache est dans `%LOCALAPPDATA%\HibouDeNuitDVR`.
+
+**Zoom dans l'image** — afficher une caméra ou un stream seul, puis tourner la molette ou garder enfoncées les touches + et − (Windows et Linux), ou écarter deux doigts (Android). Glisser l'image pour la déplacer. Un clic, un toucher, Échap ou Retour revient d'abord à l'image entière, puis à la grille. Ce zoom est numérique : il agrandit l'image reçue et ne bouge pas la caméra, ce qui permet de viser plus finement qu'avec les moteurs.
 
 **Tourner et changer de lentille** (caméras XiongMai motorisées à deux lentilles) — afficher la caméra IP seule : les boutons apparaissent en bas à gauche. Sous Windows et Linux, bouger la souris les fait apparaître.
 

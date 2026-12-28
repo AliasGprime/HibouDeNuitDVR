@@ -37,6 +37,12 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var config: DvrConfig
     private lateinit var tiles: Array<CameraTile>
+    /** Videos from the Internet (YouTube), next to the cameras. */
+    private val streamTiles = ArrayList<StreamTile>()
+    private var streams = emptyList<StreamConfig>()
+    private val allTiles: List<Tile> get() = tiles.toList() + streamTiles
+    private val placeable: List<Int> get() = enabledChannels + streams.map { it.channel }
+    private var started = false
     /** Tile for each DVR channel, null when the camera is disabled. */
     private lateinit var tileByChannel: Array<CameraTile?>
     private lateinit var grid: LayoutGrid
@@ -51,7 +57,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     private lateinit var orientButton: Button
     private var editing = false
     private var focusDoubleTap = false
-    private var lastTapTile: CameraTile? = null
+    private var lastTapTile: Tile? = null
     private var lastTapTime = 0L
     private var connectionText: String? = null
     private lateinit var status: TextView
@@ -70,7 +76,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         set(v) = prefs().edit().putInt(KEY_PTZ_SPEED, v.ordinal).apply()
     private lateinit var ptzError: TextView
     private var lensButtons = emptyMap<PtzLens, TextView>()
-    private var focused: CameraTile? = null
+    private var focused: Tile? = null
     private var backCallback: Any? = null
     private lateinit var updater: Updater
 
@@ -91,6 +97,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         enabledChannels = channelsOf(config.channels, config.disabled, ipConfig)
+        streams = prefs().getString(KEY_STREAMS, "")!!.split('\n').mapNotNull { StreamConfig.parse(it) }.distinctBy { it.channel }
         layouts = loadLayouts()
         focusDoubleTap = prefs().getBoolean(KEY_FOCUS_DOUBLE_TAP, false)
         grid = LayoutGrid(this, this)
@@ -102,6 +109,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         }
         tileByChannel = arrayOfNulls(IP_CAMERA + 1)
         tiles.forEach { tileByChannel[it.channel] = it; grid.addView(it) }
+        streams.forEach { addStreamTile(it) }
 
         toolbar = buildToolbar()
         hint = TextView(this).apply {
@@ -164,6 +172,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     }
 
     override fun onDestroy() {
+        streamTiles.forEach { it.close() }
         updater.release()
         super.onDestroy()
     }
@@ -180,11 +189,15 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         ptz?.speed = ptzSpeed
         ptz?.ready(ptzPad.visibility == View.VISIBLE)
         showLens()
+        started = true
+        showStreams()
         ui.post(fpsTicker)
     }
 
     override fun onStop() {
         ui.removeCallbacks(fpsTicker)
+        started = false
+        showStreams()
         client?.stop()
         client = null
         ipCam.stop()
@@ -210,7 +223,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     }
 
     /** One tap (or two quick taps, depending on the settings) shows a camera alone / returns to the grid. */
-    private fun onTileTapped(tile: CameraTile) {
+    private fun onTileTapped(tile: Tile) {
         if (!focusDoubleTap) { toggleFocus(tile); return }
         val now = android.os.SystemClock.uptimeMillis()
         if (lastTapTile === tile && now - lastTapTime <= ViewConfiguration.getDoubleTapTimeout()) {
@@ -222,7 +235,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         }
     }
 
-    private fun toggleFocus(tile: CameraTile) {
+    private fun toggleFocus(tile: Tile) {
         if (editing) return
         if (focused?.resetZoom() == true) return               // first the whole picture, then the grid
         if (focused == null) {
@@ -251,11 +264,12 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         val l = layouts.currentLayout
         grid.layout = l
         grid.focused = focused
-        tiles.forEach { t ->
+        allTiles.forEach { t ->
             val show = if (focused != null) t === focused else l.find(t.channel) != null
             t.visibility = if (show) View.VISIBLE else View.GONE
             t.zoomable = t === focused
         }
+        showStreams()
         val pad = focused?.channel == IP_CAMERA && ipConfig.path.isBlank() && !editing
         if (!pad) { ptz?.move(null); zoomHeld(0f); showPtzError(null) }
         ptz?.ready(pad)
@@ -366,7 +380,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         val p = prefs()
         return LayoutSet.parse(
             p.getString(KEY_LAYOUTS, null), p.getInt(KEY_LAYOUT_CURRENT, 0),
-            p.getInt(KEY_LAYOUT_LAST_LAND, -1), p.getInt(KEY_LAYOUT_LAST_PORT, -1), enabledChannels,
+            p.getInt(KEY_LAYOUT_LAST_LAND, -1), p.getInt(KEY_LAYOUT_LAST_PORT, -1), placeable,
         )
     }
 
@@ -394,10 +408,11 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             registerBack()
         } else {
             unregisterBack()
+            pruneStreams()
             saveLayouts()
         }
         grid.editing = on
-        tiles.forEach { it.setFpsVisible(!on) }
+        allTiles.forEach { it.setEditing(on) }
         toolbar.visibility = if (on) View.VISIBLE else View.GONE
         hint.visibility = if (on) View.VISIBLE else View.GONE
         gear.visibility = if (on) View.GONE else View.VISIBLE
@@ -411,20 +426,93 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     }
 
     override fun onEmptyCellTapped(col: Int, row: Int) {
-        val free = enabledChannels.filter { layouts.currentLayout.find(it) == null }
-        if (free.isEmpty()) {
-            AlertDialog.Builder(this).setMessage(R.string.all_cameras_placed).setPositiveButton(android.R.string.ok, null).show()
-            return
-        }
-        val names = free.map { CameraTile.cameraName(this, it) }.toTypedArray()
+        val free = placeable.filter { layouts.currentLayout.find(it) == null }
+        val names = (free.map { nameOf(it) } + getString(R.string.stream_menu)).toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(R.string.add_camera)
             .setItems(names) { _, which ->
+                if (which == free.size) { askStream(col, row); return@setItems }
                 layouts.currentLayout.cells.add(CameraCell(free[which], col, row, 1, 1))
                 onLayoutEdited()
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
+    }
+
+    // ---- streams ----
+
+    override fun nameOf(channel: Int): String =
+        streamTiles.firstOrNull { it.channel == channel }?.title ?: CameraTile.cameraName(this, channel)
+
+    private fun addStreamTile(s: StreamConfig) {
+        val t = StreamTile(this, s) { new ->                    // the title, once YouTube gives it
+            streams = streams.map { if (it.channel == new.channel) new else it }
+            saveStreams()
+        }
+        t.setOnClickListener { onTileTapped(t) }
+        t.setEditing(editing)
+        streamTiles.add(t)
+        grid.addView(t)
+    }
+
+    private fun saveStreams() = prefs().edit().putString(KEY_STREAMS, streams.joinToString("\n") { it.serialize() }).apply()
+
+    /** The players of the current layout run while they are on screen; the others are closed. */
+    private fun showStreams() {
+        streamTiles.forEach { it.update(layouts.currentLayout.find(it.channel) != null, started && it.visibility == View.VISIBLE) }
+    }
+
+    /** Forgets the streams that are in no layout any more. */
+    private fun pruneStreams() {
+        val gone = streamTiles.filter { t -> layouts.layouts.none { it.find(t.channel) != null } }
+        if (gone.isEmpty()) return
+        gone.forEach { it.close(); grid.removeView(it) }
+        streamTiles.removeAll(gone.toSet())
+        streams = streams.filter { s -> gone.none { it.channel == s.channel } }
+        saveStreams()
+    }
+
+    /** Asks for a link, then adds the video in this cell, or in the first free one. */
+    private fun askStream(col: Int = -1, row: Int = -1, initial: String = "") {
+        val edit = EditText(this).apply {
+            setSingleLine(); setText(initial); setHint(R.string.stream_link)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(R.string.stream_menu)
+            .setView(FrameLayout(this).apply { setPadding(48, 16, 48, 0); addView(edit) })
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val text = edit.text.toString()
+                val video = StreamConfig.youTubeId(text)
+                if (video != null) addStream(video, col, row)
+                else AlertDialog.Builder(this).setMessage(R.string.stream_not_youtube)
+                    .setPositiveButton(android.R.string.ok) { _, _ -> askStream(col, row, text) }.show()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+        dlg.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        dlg.show()
+        edit.requestFocus()
+    }
+
+    private fun addStream(video: String, col: Int, row: Int) {
+        val l = layouts.currentLayout
+        val channel = (STREAM_BASE until STREAM_BASE + MAX_STREAMS).firstOrNull { c -> streams.none { it.channel == c } }
+        if (channel != null) {
+            val cell = CameraCell(channel, col, row, 1, 1)
+            if (col >= 0 && l.fits(cell)) l.cells.add(cell) else l.add(channel)
+        }
+        if (channel == null || l.find(channel) == null) {
+            AlertDialog.Builder(this).setMessage(R.string.stream_no_room).setPositiveButton(android.R.string.ok, null).show()
+            return
+        }
+        val s = StreamConfig(channel, video, "")
+        streams = streams + s
+        addStreamTile(s)
+        saveStreams()
+        saveLayouts()
+        if (focused != null) { focused = null; if (!editing) unregisterBack() }
+        onLayoutEdited()
     }
 
     private fun showMainMenu(anchor: View) {
@@ -439,13 +527,15 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         m.add(0, MENU_EDIT, 1, R.string.edit_layout)
         if (tiles.isNotEmpty()) m.add(0, MENU_FORMAT, 2, R.string.format_menu)
         m.add(0, MENU_IP_CAMERA, 2, R.string.ip_camera_menu)
+        m.add(0, MENU_STREAM, 2, R.string.stream_menu)
         m.add(0, MENU_SETTINGS, 3, R.string.settings_menu)
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 MENU_EDIT -> setEditing(true)
                 MENU_SETTINGS -> showSettings()
                 MENU_IP_CAMERA -> showIpCamera()
-                MENU_FORMAT -> focused?.let { chooseFormat(listOf(it)) } ?: chooseFormatCamera()
+                MENU_STREAM -> askStream()
+                MENU_FORMAT -> (focused as? CameraTile)?.let { chooseFormat(listOf(it)) } ?: chooseFormatCamera()
                 MENU_NEW_LAYOUT -> newLayout()
                 else -> if (item.itemId >= MENU_LAYOUT_BASE) selectLayout(item.itemId - MENU_LAYOUT_BASE)
             }
@@ -542,6 +632,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             .setMessage(getString(R.string.delete_layout_confirm, layouts.currentLayout.name))
             .setPositiveButton(R.string.delete) { _, _ ->
                 layouts.erase(layouts.current)
+                if (!editing) pruneStreams()
                 selectLayout(layouts.current)
             }
             .setNegativeButton(R.string.cancel, null)
@@ -582,7 +673,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         val reset = button(getString(R.string.reset_layout)) {
             val l = layouts.currentLayout
             val shape = if (grid.width >= grid.height) LayoutOrientation.LANDSCAPE else LayoutOrientation.PORTRAIT
-            val fresh = CameraLayout.auto(l.name, shape, enabledChannels)
+            val fresh = CameraLayout.auto(l.name, shape, placeable)
             l.cols = fresh.cols; l.rows = fresh.rows
             l.cells.clear(); l.cells.addAll(fresh.cells)
             onLayoutEdited()
@@ -692,10 +783,10 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     }
 
     private fun updateStatus() {
-        // The connection text is about the DVR: useless while the IP camera is shown alone.
-        val text = connectionText.takeIf { focused?.channel != IP_CAMERA } ?: when {
+        // The connection text is about the DVR: useless while the IP camera or a stream is shown alone.
+        val text = connectionText.takeIf { (focused?.channel ?: 0) < IP_CAMERA } ?: when {
             editing || focused != null -> null
-            enabledChannels.isEmpty() -> getString(R.string.no_camera)
+            placeable.isEmpty() -> getString(R.string.no_camera)
             layouts.currentLayout.cells.isEmpty() -> getString(R.string.layout_empty, layouts.currentLayout.name)
             else -> null
         }
@@ -721,6 +812,8 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
     private fun channelsOf(count: Int, disabled: Set<Int>, ip: IpCamConfig): List<Int> =
         (0 until count).filter { it !in disabled } + if (ip.usable) listOf(IP_CAMERA) else emptyList()
+
+    private fun updateChannels(after: List<Int>) = streams.map { it.channel }.let { layouts.updateChannels(enabledChannels + it, after + it) }
 
     private fun loadIpConfig(): IpCamConfig {
         val p = prefs()
@@ -762,7 +855,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
                     port.text.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: 554,
                     user.text.toString().trim(), pass.text.toString(), low.isChecked, path.text.toString().trim(),
                 )
-                layouts.updateChannels(enabledChannels, channelsOf(config.channels, config.disabled, c))
+                updateChannels(channelsOf(config.channels, config.disabled, c))
                 saveLayouts()
                 prefs().edit()
                     .putBoolean(KEY_IP_ENABLED, c.enabled)
@@ -848,7 +941,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             .setPositiveButton(R.string.save) { _, _ ->
                 val count = (chans.text.toString().toIntOrNull() ?: 8).coerceIn(1, 16)
                 val disabled = (0 until count).filter { !enabled[it] }.toSet()
-                layouts.updateChannels(enabledChannels, channelsOf(count, disabled, ipConfig))
+                updateChannels(channelsOf(count, disabled, ipConfig))
                 saveLayouts()
                 prefs().edit()
                     .putString(KEY_HOST, host.text.toString().trim())
@@ -902,6 +995,8 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         private const val MENU_DELETE_LAYOUT = 5
         private const val MENU_IP_CAMERA = 6
         private const val MENU_FORMAT = 7
+        private const val MENU_STREAM = 8
+        private const val KEY_STREAMS = "streams"
         private const val KEY_PTZ_SPEED = "ptz_speed"
         private const val KEY_PTZ_LENS = "ptz_lens_"
         private const val KEY_FORMAT = "picture_format_"

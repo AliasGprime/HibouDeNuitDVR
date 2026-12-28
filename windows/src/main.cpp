@@ -8,6 +8,7 @@
 #include "ptz_client.h"
 #include "settings.h"
 #include "settings_dialog.h"
+#include "stream_view.h"
 #include "updater.h"
 #include "util.h"
 #include "video_channel.h"
@@ -37,7 +38,7 @@ namespace {
 
 enum MenuId {
     ID_SETTINGS = 1, ID_FULLSCREEN, ID_CHECK_UPDATES, ID_ABOUT, ID_QUIT, ID_EDIT_LAYOUT,
-    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_IPCAM_SETTINGS,
+    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_IPCAM_SETTINGS, ID_ADD_STREAM,
     ID_LAYOUT_BASE = 1000,   // + layout index
     ID_FORMAT_BASE = 3000,   // + (channel + 1) * kPictureFormats + format; channel -1 = all
     ID_ADD_CAMERA = 2000,    // + channel (or kPerfWidget)
@@ -122,6 +123,14 @@ private:
     void OnEditMouseUp(POINT pt);
     void AddCameraMenu(int col, int row);
 
+    // streams (YouTube)
+    std::wstring NameOf(int channel) const;
+    void AddStream(int col = -1, int row = -1);   // -1: first free cell
+    std::vector<StreamViews::Place> StreamPlaces();
+    void UpdateStreams();
+    void DrawStream(int channel, const D2D1_RECT_F& r);
+    void ShowGearWindow(bool on);
+
     // window
     void ToggleFullscreen();
     void ShowMenu(POINT screenPt, int channel = -1);   // channel: camera under the mouse
@@ -165,6 +174,11 @@ private:
     WPARAM ptzKey_ = 0;                // key holding the move, 0 = mouse
     ULONGLONG ptzMouseAt_ = 0;         // the buttons hide when the mouse rests
     std::array<Tile, kMaxChannels> tiles_;
+    std::unique_ptr<StreamViews> streams_;
+    std::vector<StreamViews::Place> streamPlaces_;   // as last given to streams_
+    bool streamsPosted_ = false;
+    HWND gearWnd_ = nullptr;           // the gear button again, above a stream
+    int gearDpi_ = 0;
     PerfMonitor perf_;                 // "Performances" widget
     std::set<int> streaming_;          // channels currently requested from the DVR
     int focused_ = -1;                 // channel shown alone, -1 = layout
@@ -265,6 +279,7 @@ void App::ApplyLayout() {
     if (focused_ >= 0) want.insert(focused_);
     else for (const auto& c : Layout().cells) want.insert(c.channel);
     want.erase(kPerfWidget);
+    want.erase(want.lower_bound(kStreamBase), want.end());
     for (auto it = want.begin(); it != want.end();) it = channels_[*it] ? std::next(it) : want.erase(it);
     // The widget measures only while it is in the layout (kept running behind a camera shown alone).
     if (Layout().Find(kPerfWidget)) perf_.Start();
@@ -328,6 +343,7 @@ void App::ToggleFocus(int channel) {
 
 // The picture of a camera in a cell of this size.
 PictureSize App::FitTile(int channel, double w, double h) const {
+    if (IsStream(channel)) return FitPicture(0, 16.0 / 9, w, h);
     const Tile& t = tiles_[channel];
     // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
     // The IP camera is 16:9, also when its small stream is squeezed into a 4:3 frame (704x480).
@@ -444,7 +460,7 @@ void App::SetEditing(bool on) {
     drag_ = Drag::None;
     if (GetCapture() == hwnd_) ReleaseCapture();
     if (on) focused_ = -1;
-    else SaveSettings(settings_);
+    else { PruneStreams(settings_); SaveSettings(settings_); }
     ApplyLayout();
 }
 
@@ -519,7 +535,7 @@ void App::OnToolbar(ToolId id) {
     case TB_RESET: {
         RECT rc = Client();
         Orientation shape = rc.right >= rc.bottom ? Orientation::Landscape : Orientation::Portrait;
-        CameraLayout fresh = CameraLayout::Auto(l.name, shape, EnabledChannels(settings_));
+        CameraLayout fresh = CameraLayout::Auto(l.name, shape, PlacedChannels(settings_));
         fresh.orientation = l.orientation;
         l = fresh;
         break;
@@ -533,21 +549,24 @@ void App::OnToolbar(ToolId id) {
 void App::AddCameraMenu(int col, int row) {
     HMENU m = CreatePopupMenu();
     int n = 0;
-    for (int ch : EnabledChannels(settings_)) {
+    for (int ch : PlacedChannels(settings_)) {
         if (Layout().Find(ch)) continue;
-        AppendMenuW(m, MF_STRING, ID_ADD_CAMERA + ch, TileName(ch).c_str());
+        AppendMenuW(m, MF_STRING, ID_ADD_CAMERA + ch, NameOf(ch).c_str());
         n++;
     }
     if (n == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Toutes les caméras sont déjà placées");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_ADD_STREAM, L"Stream live (YouTube)…");
     if (!Layout().Find(kPerfWidget)) {
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, ID_ADD_CAMERA + kPerfWidget, L"Widget « Performances »");
     }
     POINT p;
     GetCursorPos(&p);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd_, nullptr);
     DestroyMenu(m);
-    if (cmd >= ID_ADD_CAMERA && cmd <= ID_ADD_CAMERA + kPerfWidget) {
+    if (cmd == ID_ADD_STREAM) {
+        AddStream(col, row);
+    } else if (cmd >= ID_ADD_CAMERA && cmd < ID_ADD_CAMERA + kStreamBase + kMaxStreams) {
         if (cmd == ID_ADD_CAMERA + kPerfWidget) settings_.perf.enabled = true;
         Layout().cells.push_back({cmd - ID_ADD_CAMERA, col, row, 1, 1});
         ApplyLayout();
@@ -608,6 +627,162 @@ void App::OnEditMouseUp(POINT pt) {
         }
     }
     ApplyLayout();
+}
+
+// ---------------------------------------------------------------- streams
+
+void DrawShadowText(ID2D1RenderTarget* rt, const std::wstring& s, IDWriteTextFormat* fmt, D2D1_RECT_F r,
+                    ID2D1Brush* fg, ID2D1Brush* shadow, float off);
+
+std::wstring App::NameOf(int channel) const {
+    if (!IsStream(channel)) return TileName(channel);
+    for (const auto& s : settings_.streams)
+        if (s.channel == channel && !s.title.empty()) return s.title.size() > 60 ? s.title.substr(0, 59) + L"…" : s.title;
+    return L"YouTube";
+}
+
+void App::AddStream(int col, int row) {
+    std::wstring text;
+    std::wstring video;
+    for (;;) {
+        if (!PromptText(hwnd_, L"Ajouter un stream live", L"Lien YouTube (direct ou vidéo) :", text)) return;
+        video = YouTubeId(text);
+        if (!video.empty()) break;
+        MessageBoxW(hwnd_, L"Ce lien n'est pas celui d'une vidéo YouTube.\n\nOuvre la vidéo ou le direct sur YouTube, puis copie son adresse. Par exemple :\n"
+                    L"https://www.youtube.com/watch?v=…\nhttps://youtu.be/…", APP_NAME, MB_ICONWARNING);
+    }
+    int channel = kStreamBase;
+    while (std::any_of(settings_.streams.begin(), settings_.streams.end(), [&](const StreamConfig& s) { return s.channel == channel; })) channel++;
+    CameraLayout& l = Layout();
+    const CameraCell cell = {channel, col, row, 1, 1};
+    if (IsStream(channel)) {
+        if (col >= 0 && l.Fits(cell)) l.cells.push_back(cell);
+        else l.Add(channel);
+    }
+    if (!l.Find(channel)) {
+        MessageBoxW(hwnd_, L"Il n'y a plus de place pour un écran de plus.", APP_NAME, MB_ICONWARNING);
+        return;
+    }
+    settings_.streams.push_back({channel, video, L""});
+    if (!editing_) focused_ = -1;
+    SaveSettings(settings_);
+    ApplyLayout();
+}
+
+// The players of the current layout. Those of the other layouts are closed.
+std::vector<StreamViews::Place> App::StreamPlaces() {
+    std::vector<StreamViews::Place> v;
+    const bool minimized = IsIconic(hwnd_) != 0;
+    for (const auto& c : Layout().cells) {
+        if (!IsStream(c.channel)) continue;
+        auto s = std::find_if(settings_.streams.begin(), settings_.streams.end(), [&](const StreamConfig& q) { return q.channel == c.channel; });
+        if (s == settings_.streams.end()) continue;
+        const bool alone = focused_ == c.channel;
+        D2D1_RECT_F r = alone ? ToF(Client()) : CellRect(c.col, c.row, c.w, c.h);
+        if (editing_) { r.top += Dp(36); r.bottom -= Dp(28); r.left += Dp(3); r.right -= Dp(3); }   // room for the name and the buttons
+        const bool room = r.right - r.left >= 16 && r.bottom - r.top >= 16;
+        v.push_back({c.channel, s->video, {LONG(r.left), LONG(r.top), LONG(r.right), LONG(r.bottom)},
+                     !minimized && room && (focused_ < 0 || alone), drag_ != Drag::None});
+        if (!alone || !room) continue;
+        const double w = r.right - r.left, h = r.bottom - r.top;
+        const PictureSize size = FitTile(c.channel, w, h);
+        view_.Clamp(size, w, h);
+        v.back().scale = view_.scale;
+        v.back().x = view_.x * size.boxW / w;
+        v.back().y = view_.y * size.boxH / h;
+    }
+    return v;
+}
+
+void App::UpdateStreams() {
+    streamsPosted_ = false;
+    streamPlaces_ = StreamPlaces();
+    if (!streams_) {
+        if (streamPlaces_.empty()) return;
+        streams_ = std::make_unique<StreamViews>(hwnd_, [this] {
+            bool renamed = false;
+            for (auto& s : settings_.streams) {
+                const std::wstring t = streams_ ? streams_->Title(s.channel) : L"";
+                if (!t.empty() && t != s.title) { s.title = t; renamed = true; }
+            }
+            if (renamed) SaveSettings(settings_);
+            PostMessageW(hwnd_, WM_APP_REDRAW, 0, 0);
+        });
+    }
+    streams_->Show(streamPlaces_);
+    const D2D1_RECT_F g = GearRect();
+    ShowGearWindow(!editing_ && std::any_of(streamPlaces_.begin(), streamPlaces_.end(), [&](const StreamViews::Place& p) {
+        return p.active && p.rect.right > g.left && p.rect.left < g.right && p.rect.bottom > g.top && p.rect.top < g.bottom;
+    }));
+}
+
+// The streams are composed over what the window draws: the gear button gets a small window of its own above them.
+void App::ShowGearWindow(bool on) {
+    if (!on) {
+        if (gearWnd_) ShowWindow(gearWnd_, SW_HIDE);
+        return;
+    }
+    if (!gearWnd_) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+            return m == WM_NCHITTEST ? HTTRANSPARENT : DefWindowProcW(h, m, w, l);   // clicks go to the main window
+        };
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"HibouGear";
+        RegisterClassW(&wc);
+        gearWnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_CHILD, 0, 0, 1, 1, hwnd_, nullptr, wc.hInstance, nullptr);
+        if (!gearWnd_) return;
+    }
+    const D2D1_RECT_F g = GearRect();
+    const int size = int(g.right - g.left);
+    if (gearDpi_ != dpi_) {
+        gearDpi_ = dpi_;
+        HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen);
+        BITMAPINFO bi = {{sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB}};
+        uint32_t* px = nullptr;
+        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&px), nullptr, 0);
+        HFONT font = CreateFontW(-int(Dp(20)), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe MDL2 Assets");
+        if (bmp) {
+            HGDIOBJ oldBmp = SelectObject(dc, bmp), oldFont = SelectObject(dc, font);
+            RECT r = {0, 0, size, size};
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(255, 255, 255));
+            DrawTextW(dc, L"\xE713", 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            GdiFlush();
+            for (int i = 0; i < size * size; i++) {   // white glyph on black, 67 % opaque; premultiplied
+                const uint32_t v = px[i] & 0xFF;
+                px[i] = (171 + v * 84 / 255) << 24 | v << 16 | v << 8 | v;
+            }
+            POINT zero = {};
+            SIZE sz = {size, size};
+            BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            UpdateLayeredWindow(gearWnd_, screen, nullptr, &sz, dc, &zero, 0, &blend, ULW_ALPHA);
+            SelectObject(dc, oldFont);
+            SelectObject(dc, oldBmp);
+            DeleteObject(bmp);
+        }
+        DeleteObject(font);
+        DeleteDC(dc);
+        ReleaseDC(nullptr, screen);
+    }
+    SetWindowPos(gearWnd_, HWND_TOP, int(g.left), int(g.top), size, size, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+// What is under the player: its name while editing, and why there is no picture.
+void App::DrawStream(int channel, const D2D1_RECT_F& r) {
+    if (r.right - r.left < 4 || r.bottom - r.top < 4) return;
+    rt_->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
+    const float pad = Dp(6);
+    if (!settings_.hideText || editing_) {
+        const D2D1_RECT_F label = {r.left + pad, r.top + pad / 2, r.right - (editing_ ? Dp(36) : pad), r.top + Dp(26)};
+        rt_->PushAxisAlignedClip(label, D2D1_ANTIALIAS_MODE_ALIASED);   // long titles
+        DrawShadowText(rt_.Get(), NameOf(channel), labelFmt_.Get(), label, white_.Get(), shadow_.Get(), Dp(1));
+        rt_->PopAxisAlignedClip();
+    }
+    const std::wstring status = streams_ ? streams_->Status(channel) : L"";
+    if (!status.empty())
+        rt_->DrawText(status.c_str(), UINT32(status.size()), statusFmt_.Get(), {r.left + pad, r.top + Dp(28), r.right - pad, r.bottom - Dp(8)}, white_.Get());
+    rt_->PopAxisAlignedClip();
 }
 
 // ---------------------------------------------------------------- geometry
@@ -792,7 +967,7 @@ void App::DrawPerf(const D2D1_RECT_F& r) {
     const bool title = !settings_.hideText || editing_;
     float pad = Dp(6);
     D2D1_RECT_F label = {r.left + pad, r.top + pad / 2, r.right - pad, r.top + Dp(26)};
-    std::wstring name = TileName(kPerfWidget);
+    std::wstring name = NameOf(kPerfWidget);
     if (title) rt_->DrawText(name.c_str(), UINT32(name.size()), labelFmt_.Get(), label, brush(colors.text));
 
     std::vector<PerfRow> rows = PerfRows(perf_.Latest(), settings_.perf);
@@ -833,6 +1008,7 @@ void App::DrawPerf(const D2D1_RECT_F& r) {
 
 void App::DrawTile(int channel, const D2D1_RECT_F& r) {
     if (channel == kPerfWidget) { DrawPerf(r); return; }
+    if (channel >= kMaxChannels) { DrawStream(channel, r); return; }
     const Tile& t = tiles_[channel];
     float tw = r.right - r.left, th = r.bottom - r.top;
     if (tw < 4 || th < 4) return;
@@ -854,7 +1030,7 @@ void App::DrawTile(int channel, const D2D1_RECT_F& r) {
     D2D1_RECT_F labelRect = {r.left + pad, r.top + pad / 2, r.right - pad, r.top + Dp(26)};
     // Names stay visible while editing the layout, and a decoder error is always reported.
     if (!settings_.hideText || editing_)
-        DrawShadowText(rt_.Get(), TileName(channel) + (z.On() ? L"  " + z.Text() : L""), labelFmt_.Get(), labelRect,
+        DrawShadowText(rt_.Get(), NameOf(channel) + (z.On() ? L"  " + z.Text() : L""), labelFmt_.Get(), labelRect,
                        white_.Get(), shadow_.Get(), Dp(1));
     if (!editing_) {
         std::wstring fps;
@@ -938,7 +1114,7 @@ void App::DrawEditOverlay() {
             D2D1_RECT_F g = {dragNow_.x - gw / 2, dragNow_.y - gh / 2, dragNow_.x + gw / 2, dragNow_.y + gh / 2};
             if (src->channel < kMaxChannels && tiles_[src->channel].bitmap) rt_->DrawBitmap(tiles_[src->channel].bitmap.Get(), g, 0.6f);
             rt_->FillRectangle(g, ghost_.Get());
-            std::wstring name = TileName(src->channel);
+            std::wstring name = NameOf(src->channel);
             rt_->DrawText(name.c_str(), UINT32(name.size()), toolFmt_.Get(), g, white_.Get());
         }
     }
@@ -1013,9 +1189,9 @@ void App::Render() {
     if (PtzShown()) DrawPtz();
 
     std::wstring status = status_;
-    if (focused_ == kIpCamera && status.rfind(L"Connexion", 0) == 0) status.clear();   // about the DVR, which is not on screen
+    if (focused_ >= kIpCamera && status.rfind(L"Connexion", 0) == 0) status.clear();   // about the DVR, which is not on screen
     if (status.empty() && !editing_ && focused_ < 0 && Layout().cells.empty())
-        status = EnabledChannels(settings_).empty()
+        status = PlacedChannels(settings_).empty()
                      ? L"Aucune caméra active : ouvre les réglages (clic droit)"
                      : L"La disposition « " + Layout().name + L" » est vide : clic droit → Modifier la disposition";
     if (!status.empty()) {
@@ -1032,6 +1208,8 @@ void App::Render() {
     }
 
     if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) DiscardDeviceResources();
+    // Not from here: WebView2 must not be called while painting.
+    if (!streamsPosted_ && StreamPlaces() != streamPlaces_) streamsPosted_ = PostMessageW(hwnd_, WM_APP_STREAMS, 0, 0) != 0;
 }
 
 // ---------------------------------------------------------------- window behaviour
@@ -1079,7 +1257,7 @@ void App::ShowMenu(POINT pt, int channel) {
     };
     if (focused_ >= 0) channel = focused_;
     if (channel >= 0 && channel < kMaxChannels) {
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)formatMenu(channel), (L"Format de l'image : " + TileName(channel)).c_str());
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)formatMenu(channel), (L"Format de l'image : " + NameOf(channel)).c_str());
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
     HMENU layouts = CreatePopupMenu();
@@ -1097,12 +1275,13 @@ void App::ShowMenu(POINT pt, int channel) {
         HMENU formats = CreatePopupMenu();
         AppendMenuW(formats, MF_POPUP, (UINT_PTR)formatMenu(-1), L"Toutes les caméras");
         AppendMenuW(formats, MF_SEPARATOR, 0, nullptr);
-        for (int ch : cameras) AppendMenuW(formats, MF_POPUP, (UINT_PTR)formatMenu(ch), TileName(ch).c_str());
+        for (int ch : cameras) AppendMenuW(formats, MF_POPUP, (UINT_PTR)formatMenu(ch), NameOf(ch).c_str());
         AppendMenuW(m, MF_POPUP, (UINT_PTR)formats, L"Format des images");
     }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Réglages…");
     AppendMenuW(m, MF_STRING, ID_IPCAM_SETTINGS, L"Caméra IP…");
+    AppendMenuW(m, MF_STRING, ID_ADD_STREAM, L"Ajouter un stream live…");
     if (settings_.perf.enabled) AppendMenuW(m, MF_STRING, ID_PERF_SETTINGS, L"Widget Performances…");
     AppendMenuW(m, MF_STRING | (fullscreen_ ? MF_CHECKED : 0), ID_FULLSCREEN, L"Plein écran\tF11");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -1123,6 +1302,7 @@ void App::ShowMenu(POINT pt, int channel) {
     case ID_EDIT_LAYOUT: SetEditing(!editing_); break;
     case ID_SETTINGS: OpenSettings(); break;
     case ID_IPCAM_SETTINGS: OpenIpCamSettings(); break;
+    case ID_ADD_STREAM: AddStream(); break;
     case ID_PERF_SETTINGS: OpenPerfSettings(); break;
     case ID_FULLSCREEN: ToggleFullscreen(); break;
     case ID_CHECK_UPDATES: StartUpdateCheck(true); break;
@@ -1252,6 +1432,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         SaveLens();
+        if (streams_) UpdateStreams();   // a stopped player is started again
         for (int ch = 0; ch < kMaxChannels; ch++) {
             Tile& t = tiles_[ch];
             VideoChannel* vc = channels_[ch].get();
@@ -1276,6 +1457,9 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
+    case WM_APP_STREAMS:
+        UpdateStreams();
+        return 0;
     case WM_APP_UPDATE:
         OnUpdateResult(reinterpret_cast<UpdateInfo*>(lp), wp != 0);
         return 0;
@@ -1408,6 +1592,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd_, 1);
+        streams_.reset();
         StopStreaming();
         PostQuitMessage(0);
         return 0;

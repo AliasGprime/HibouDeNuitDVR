@@ -22,11 +22,12 @@ class LayoutGrid(context: Context, private val listener: Listener) : ViewGroup(c
     interface Listener {
         fun onLayoutEdited()
         fun onEmptyCellTapped(col: Int, row: Int)
+        fun nameOf(channel: Int): String
     }
 
     var layout: CameraLayout = CameraLayout("")
         set(value) { field = value; requestLayout(); invalidate() }
-    var focused: CameraTile? = null
+    var focused: Tile? = null
         set(value) { field = value; requestLayout() }
     var editing = false
         set(value) { field = value; drag = Drag.NONE; requestLayout(); invalidate() }
@@ -81,14 +82,14 @@ class LayoutGrid(context: Context, private val listener: Listener) : ViewGroup(c
         val h = MeasureSpec.getSize(heightMeasureSpec)
         setMeasuredDimension(w, h)
         for (i in 0 until childCount) {
-            val t = getChildAt(i) as? CameraTile ?: continue
+            val t = getChildAt(i) as? Tile ?: continue
             val r = targetRect(t, w, h) ?: continue
             t.measure(MeasureSpec.makeMeasureSpec(r.width().toInt().coerceAtLeast(0), MeasureSpec.EXACTLY),
                       MeasureSpec.makeMeasureSpec(r.height().toInt().coerceAtLeast(0), MeasureSpec.EXACTLY))
         }
     }
 
-    private fun targetRect(t: CameraTile, w: Int, h: Int): RectF? {
+    private fun targetRect(t: Tile, w: Int, h: Int): RectF? {
         if (focused != null) return if (t === focused) RectF(0f, 0f, w.toFloat(), h.toFloat()) else null
         val c = layout.find(t.channel) ?: return null
         val cw = w.toFloat() / layout.cols
@@ -98,7 +99,7 @@ class LayoutGrid(context: Context, private val listener: Listener) : ViewGroup(c
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         for (i in 0 until childCount) {
-            val tile = getChildAt(i) as? CameraTile ?: continue
+            val tile = getChildAt(i) as? Tile ?: continue
             val rect = targetRect(tile, r - l, b - t) ?: continue
             tile.layout(rect.left.toInt(), rect.top.toInt(), rect.right.toInt(), rect.bottom.toInt())
         }
@@ -153,7 +154,7 @@ class LayoutGrid(context: Context, private val listener: Listener) : ViewGroup(c
                 val gw = minOf(sr.width(), dp(160f)); val gh = gw * 3 / 4
                 val g = RectF(nowX - gw / 2, nowY - gh / 2, nowX + gw / 2, nowY + gh / 2)
                 canvas.drawRoundRect(g, dp(6f), dp(6f), ghost)
-                canvas.drawText(CameraTile.cameraName(context, src.channel), g.centerX(),
+                canvas.drawText(listener.nameOf(src.channel), g.centerX(),
                     g.centerY() - (ghostText.ascent() + ghostText.descent()) / 2, ghostText)
             }
             Drag.NONE -> {}

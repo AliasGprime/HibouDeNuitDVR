@@ -9,6 +9,7 @@
 #include "ptz_client.h"
 #include "settings.h"
 #include "settings_dialog.h"
+#include "stream_view.h"
 #include "updater.h"
 #include "util.h"
 #include "video_channel.h"
@@ -76,6 +77,27 @@ const QColor kWhite(255, 255, 255), kGreen(160, 255, 160), kShadow(0, 0, 0, 204)
     kRed(255, 115, 115), kAccent(92, 168, 255), kGhost(255, 255, 255, 56), kOkFill(77, 217, 102, 89),
     kBadFill(255, 77, 77, 89), kButton(56, 61, 74), kDim(255, 255, 255, 115);
 
+// Drawn above the streams, which are widgets of their own: their messages, the layout editor, the gear button.
+class Overlay : public QWidget {
+public:
+    Overlay(QWidget* parent, std::function<void(QPainter&)> draw) : QWidget(parent), draw_(std::move(draw)) {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setFocusPolicy(Qt::NoFocus);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        draw_(p);
+    }
+
+private:
+    std::function<void(QPainter&)> draw_;
+};
+
+void DrawShadowText(QPainter& p, const QRectF& r, int flags, const QString& s, const QColor& fg);
+
 class Viewer : public QWidget, public DvrClient::Listener {
 public:
     Viewer();
@@ -105,6 +127,7 @@ protected:
     void keyReleaseEvent(QKeyEvent* e) override;
     void focusOutEvent(QFocusEvent* e) override;
     void closeEvent(QCloseEvent* e) override;
+    void changeEvent(QEvent* e) override;
 
 private:
     // streaming
@@ -143,6 +166,13 @@ private:
     void OnEditMouseUp(QPointF pt);
     void AddCameraMenu(int col, int row, QPoint globalPos);
     void UpdateEditCursor(QPointF pt);
+
+    // streams (YouTube)
+    QString NameOf(int channel) const;
+    void AddStream(int col = -1, int row = -1);   // -1: first free cell
+    void UpdateStreams();
+    void DrawStream(QPainter& p, int channel, const QRectF& r);
+    void DrawAbove(QPainter& p);       // see Overlay
 
     // window
     void ToggleFullscreen();
@@ -183,6 +213,8 @@ private:
     QString ipStatus_;                 // shown in the IP camera's cell, empty = playing
     std::array<Tile, kMaxChannels> tiles_;
     std::array<std::atomic<bool>, kMaxChannels> picturePending_{};
+    StreamViews streams_{this, [this] { UpdateStreams(); update(); }};
+    Overlay* overlay_ = nullptr;       // shown while there are streams
     PerfMonitor perf_;                 // "Performances" widget
     std::set<int> streaming_;          // channels currently requested from the DVR
     int focused_ = -1;                 // channel shown alone, -1 = layout
@@ -193,6 +225,7 @@ private:
 
     // layout editor
     bool editing_ = false;
+    bool closing_ = false;
     enum class Drag { None, Move, Resize } drag_ = Drag::None;
     int dragChannel_ = -1;
     QPointF dragStart_, dragNow_;
@@ -231,6 +264,8 @@ Viewer::Viewer() {
     hintFont_ = make(12.5f);
     bigFont_ = make(30, QFont::Light);
 
+    overlay_ = new Overlay(this, [this](QPainter& p) { DrawAbove(p); });
+    overlay_->hide();
     connect(&zoomTimer_, &QTimer::timeout, this, [this] {
         zoomTimer_.setInterval(30);
         ZoomViewStep(ptzHeld_ == PtzMove::ZoomIn ? 1.03 : 1 / 1.03);
@@ -341,6 +376,7 @@ void Viewer::UpdateFps() {
         t.lastDecoded = d;
         t.lastReceived = r;
     }
+    UpdateStreams();
     update();
 }
 
@@ -352,7 +388,7 @@ void Viewer::ApplyLayout() {
     std::set<int> want;
     if (focused_ >= 0) want.insert(focused_);
     else for (const auto& c : Layout().cells) want.insert(c.channel);
-    want.erase(kPerfWidget);
+    want.erase(want.lower_bound(kMaxChannels), want.end());   // cameras only
     for (auto it = want.begin(); it != want.end();) it = channels_[*it] ? std::next(it) : want.erase(it);
     // The widget measures only while it is in the layout (kept running behind a camera shown alone).
     if (Layout().Find(kPerfWidget)) perf_.Start();
@@ -373,6 +409,7 @@ void Viewer::ApplyLayout() {
     }
     setMouseTracking(editing_ || PtzShown());
     if (!editing_) unsetCursor();
+    UpdateStreams();
     update();
 }
 
@@ -411,6 +448,7 @@ void Viewer::ToggleFocus(int channel) {
     if (!client_ || channel < 0) return;
     if (focused_ >= 0 && view_.On()) {           // one step at a time: first the whole picture, then the grid
         view_ = {};
+        UpdateStreams();
         update();
         return;
     }
@@ -430,6 +468,7 @@ void Viewer::OnStateChanged(DvrClient::State state, const QString& m) {
 
 // The picture of a camera in a cell of this size.
 PictureSize Viewer::FitTile(int channel, double w, double h) const {
+    if (IsStream(channel)) return FitPicture(0, 16.0 / 9, w, h);
     const QImage& image = tiles_[channel].image;
     // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
     // The IP camera is 16:9, also when its small stream is squeezed into a 4:3 frame (704x480).
@@ -447,6 +486,7 @@ void Viewer::DragView(QPointF pt) {
     viewAt_ = pt;
     if (width() < 4 || height() < 4) return;
     view_.Move(d.x(), d.y(), FitTile(focused_, width(), height()), width(), height());
+    UpdateStreams();
     update();
 }
 
@@ -454,12 +494,14 @@ void Viewer::wheelEvent(QWheelEvent* e) {
     if (!CanZoomView() || width() < 4 || height() < 4) return;
     const QPointF at = e->position() - QPointF(width() / 2.0, height() / 2.0);
     view_.Zoom(std::pow(1.25, e->angleDelta().y() / 120.0), at.x(), at.y(), FitTile(focused_, width(), height()), width(), height());
+    UpdateStreams();
     update();
 }
 
 void Viewer::ZoomViewStep(double factor) {
     if (!CanZoomView() || width() < 4 || height() < 4) return;
     view_.Zoom(factor, 0, 0, FitTile(focused_, width(), height()), width(), height());
+    UpdateStreams();
     update();
 }
 
@@ -540,7 +582,7 @@ void Viewer::SetEditing(bool on) {
     editing_ = on;
     drag_ = Drag::None;
     if (on) focused_ = -1;
-    else SaveSettings(settings_);
+    else { PruneStreams(settings_); SaveSettings(settings_); }
     ApplyLayout();
 }
 
@@ -592,6 +634,7 @@ void Viewer::DeleteLayout() {
     if (QMessageBox::question(this, APP_NAME, q, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
     settings_.layouts.Erase(settings_.layouts.current);
+    if (!editing_) PruneStreams(settings_);
     SelectLayout(settings_.layouts.current);
 }
 
@@ -615,7 +658,7 @@ void Viewer::OnToolbar(ToolId id) {
         break;
     case TB_RESET: {
         Orientation shape = width() >= height() ? Orientation::Landscape : Orientation::Portrait;
-        CameraLayout fresh = CameraLayout::Auto(l.name, shape, EnabledChannels(settings_));
+        CameraLayout fresh = CameraLayout::Auto(l.name, shape, PlacedChannels(settings_));
         fresh.orientation = l.orientation;
         l = fresh;
         break;
@@ -628,16 +671,18 @@ void Viewer::OnToolbar(ToolId id) {
 
 void Viewer::AddCameraMenu(int col, int row, QPoint pos) {
     QMenu m(this);
-    for (int ch : EnabledChannels(settings_)) {
+    for (int ch : PlacedChannels(settings_)) {
         if (Layout().Find(ch)) continue;
-        m.addAction(TileName(ch))->setData(ch);
+        m.addAction(NameOf(ch))->setData(ch);
     }
     if (m.actions().isEmpty()) m.addAction("Toutes les caméras sont déjà placées")->setEnabled(false);
+    m.addSeparator();
+    QAction* stream = m.addAction("Stream live (YouTube)…");
     if (!Layout().Find(kPerfWidget)) {
-        m.addSeparator();
         m.addAction("Widget « Performances »")->setData(kPerfWidget);
     }
     QAction* a = m.exec(pos);
+    if (a == stream) { AddStream(col, row); return; }
     if (!a || !a->data().isValid()) return;
     if (a->data().toInt() == kPerfWidget) settings_.perf.enabled = true;
     Layout().cells.push_back({a->data().toInt(), col, row, 1, 1});
@@ -718,6 +763,95 @@ void Viewer::UpdateEditCursor(QPointF p) {
         }
     }
     setCursor(cur);
+}
+
+// ---------------------------------------------------------------- streams
+
+QString Viewer::NameOf(int channel) const {
+    if (!IsStream(channel)) return TileName(channel);
+    for (const auto& s : settings_.streams)
+        if (s.channel == channel && !s.title.empty()) return W(s.title);
+    return "YouTube";
+}
+
+void Viewer::AddStream(int col, int row) {
+    QString text;
+    std::wstring video;
+    for (;;) {
+        if (!PromptText(this, "Ajouter un stream live", "Lien YouTube (direct ou vidéo) :", text)) return;
+        video = YouTubeId(W(text));
+        if (!video.empty()) break;
+        QMessageBox::warning(this, APP_NAME, "Ce lien n'est pas celui d'une vidéo YouTube.\n\nOuvre la vidéo ou le direct sur YouTube, "
+                             "puis copie son adresse. Par exemple :\nhttps://www.youtube.com/watch?v=…\nhttps://youtu.be/…");
+    }
+    int channel = kStreamBase;
+    while (std::any_of(settings_.streams.begin(), settings_.streams.end(), [&](const StreamConfig& s) { return s.channel == channel; })) channel++;
+    CameraLayout& l = Layout();
+    const CameraCell cell = {channel, col, row, 1, 1};
+    if (IsStream(channel)) {
+        if (col >= 0 && l.Fits(cell)) l.cells.push_back(cell);
+        else l.Add(channel);
+    }
+    if (!l.Find(channel)) {
+        QMessageBox::warning(this, APP_NAME, "Il n'y a plus de place pour un écran de plus.");
+        return;
+    }
+    settings_.streams.push_back({channel, video, L""});
+    if (!editing_) focused_ = -1;
+    SaveSettings(settings_);
+    ApplyLayout();
+}
+
+// The players of the current layout. Those of the other layouts are closed.
+void Viewer::UpdateStreams() {
+    if (closing_ || !client_) return;
+    bool titles = false;
+    for (auto& s : settings_.streams) {
+        const QString title = streams_.Title(s.channel);
+        if (!title.isEmpty() && W(s.title) != title) { s.title = W(title); titles = true; }
+    }
+    if (titles) SaveSettings(settings_);
+    std::vector<StreamViews::Place> v;
+    for (const auto& c : Layout().cells) {
+        if (!IsStream(c.channel)) continue;
+        auto s = std::find_if(settings_.streams.begin(), settings_.streams.end(), [&](const StreamConfig& q) { return q.channel == c.channel; });
+        if (s == settings_.streams.end()) continue;
+        const bool alone = focused_ == c.channel;
+        QRectF r = alone ? QRectF(rect()) : CellRect(c.col, c.row, c.w, c.h);
+        if (editing_) r.adjust(3, 36, -3, -28);   // room for the name and the buttons
+        const bool room = r.width() >= 16 && r.height() >= 16;
+        StreamViews::Place p{c.channel, s->video, r.toRect(), !isMinimized() && room && (focused_ < 0 || alone)};
+        if (alone && room) {
+            const PictureSize size = FitTile(c.channel, r.width(), r.height());
+            view_.Clamp(size, r.width(), r.height());
+            p.scale = view_.scale;
+            p.x = view_.x * size.boxW / r.width();
+            p.y = view_.y * size.boxH / r.height();
+        }
+        v.push_back(p);
+    }
+    streams_.Show(v);
+    overlay_->setGeometry(rect());
+    if (overlay_->isHidden() != streams_.Empty()) overlay_->setVisible(!streams_.Empty());
+    if (!streams_.Empty()) overlay_->raise();
+}
+
+// The name while the layout is edited, and the message of a stream that is not playing.
+void Viewer::DrawStream(QPainter& p, int channel, const QRectF& r) {
+    if (r.width() < 4 || r.height() < 4) return;
+    p.save();
+    p.setClipRect(r);
+    const QString status = streams_.Status(channel);
+    if (editing_ || !status.isEmpty()) {
+        p.setFont(labelFont_);
+        const QRectF line(r.left() + 6, r.top() + 3, r.width() - (editing_ ? 42 : 12), 22);
+        DrawShadowText(p, line, Qt::AlignLeft | Qt::AlignTop, QFontMetricsF(labelFont_).elidedText(NameOf(channel), Qt::ElideRight, line.width()), kWhite);
+    }
+    if (!status.isEmpty()) {
+        p.setFont(fpsFont_);
+        DrawShadowText(p, r.adjusted(8, 26, -8, -8), Qt::AlignCenter | Qt::TextWordWrap, status, kWhite);
+    }
+    p.restore();
 }
 
 // ---------------------------------------------------------------- geometry
@@ -864,6 +998,7 @@ void Viewer::DrawPerf(QPainter& p, const QRectF& r) {
 
 void Viewer::DrawTile(QPainter& p, int channel, const QRectF& r) {
     if (channel == kPerfWidget) { DrawPerf(p, r); return; }
+    if (channel >= kMaxChannels) return;   // drawn above its player
     const Tile& t = tiles_[channel];
     double tw = r.width(), th = r.height();
     if (tw < 4 || th < 4) return;
@@ -980,7 +1115,7 @@ void Viewer::DrawEditOverlay(QPainter& p) {
             p.fillRect(g, kGhost);
             p.setFont(toolFont_);
             p.setPen(kWhite);
-            p.drawText(g, Qt::AlignCenter, TileName(src->channel));
+            p.drawText(g.adjusted(6, 0, -6, 0), Qt::AlignCenter | Qt::TextWordWrap, NameOf(src->channel));
         }
     }
     // Toolbar.
@@ -1086,14 +1221,20 @@ void Viewer::paintEvent(QPaintEvent*) {
     } else {
         for (const auto& c : Layout().cells) DrawTile(p, c.channel, CellRect(c.col, c.row, c.w, c.h));
     }
-    if (editing_) DrawEditOverlay(p);
     if (ptz_) ptz_->Ready(PtzShown());   // logged in while the arrows are available
     if (PtzShown()) DrawPtz(p);
+    if (overlay_->isHidden()) DrawAbove(p);
+    else overlay_->update();
+}
 
+void Viewer::DrawAbove(QPainter& p) {
+    for (const auto& c : Layout().cells)
+        if (IsStream(c.channel) && (focused_ < 0 || focused_ == c.channel)) DrawStream(p, c.channel, TileRect(c.channel));
+    if (editing_) DrawEditOverlay(p);
     QString status = status_;
-    if (focused_ == kIpCamera && status.startsWith("Connexion")) status.clear();   // about the DVR, which is not on screen
+    if (focused_ >= kIpCamera && status.startsWith("Connexion")) status.clear();   // about the DVR, which is not on screen
     if (status.isEmpty() && !editing_ && focused_ < 0 && Layout().cells.empty())
-        status = EnabledChannels(settings_).empty()
+        status = PlacedChannels(settings_).empty()
                      ? "Aucune caméra active : ouvre les réglages (clic droit)"
                      : "La disposition « " + W(Layout().name) + " » est vide : clic droit → Modifier la disposition";
     if (!status.isEmpty()) {
@@ -1113,7 +1254,13 @@ void Viewer::paintEvent(QPaintEvent*) {
 
 void Viewer::resizeEvent(QResizeEvent*) {
     CheckOrientation();
+    UpdateStreams();
     update();
+}
+
+void Viewer::changeEvent(QEvent* e) {
+    if (e->type() == QEvent::WindowStateChange) UpdateStreams();
+    QWidget::changeEvent(e);
 }
 
 void Viewer::mousePressEvent(QMouseEvent* e) {
@@ -1222,6 +1369,8 @@ void Viewer::closeEvent(QCloseEvent* e) {
     if (!isFullScreen()) settings_.geometry = saveGeometry();
     SaveSettings(settings_);
     StopStreaming();
+    closing_ = true;
+    streams_.Clear();
     e->accept();
 }
 
@@ -1287,6 +1436,7 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
     m.addSeparator();
     QAction* sets = m.addAction("Réglages…");
     QAction* ipCam = m.addAction("Caméra IP…");
+    QAction* stream = m.addAction("Ajouter un stream live…");
     QAction* perf = settings_.perf.enabled ? m.addAction("Widget Performances…") : nullptr;
     QAction* full = m.addAction("Plein écran\tF11");
     full->setCheckable(true);
@@ -1305,6 +1455,7 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
     else if (chosen == edit) SetEditing(!editing_);
     else if (chosen == sets) OpenSettings();
     else if (chosen == ipCam) OpenIpCamSettings();
+    else if (chosen == stream) AddStream();
     else if (chosen == perf) OpenPerfSettings();
     else if (chosen == full) ToggleFullscreen();
     else if (chosen == upd) StartUpdateCheck(true);
@@ -1393,6 +1544,7 @@ int main(int argc, char** argv) {
     bool updated = false;
     for (int i = 1; i < argc; i++) if (std::string(argv[i]) == "--updated") updated = true;
 
+    QApplication::setAttribute(Qt::AA_ShareOpenGLContexts);   // wanted by Qt WebEngine, which may be loaded later
     QApplication app(argc, argv);
     QApplication::setApplicationName(APP_NAME);
     QApplication::setApplicationVersion(APP_VERSION);

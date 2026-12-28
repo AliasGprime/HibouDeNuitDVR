@@ -15,16 +15,28 @@ if(HIBOU_VERSION)  # test builds only (an older version number, to try the self-
 endif()
 set(FFMPEG_PREFIX "" CACHE PATH "Static minimal FFmpeg (include/ and lib/libavcodec.a, libavutil.a)")
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network WebEngineWidgets)
 
 # Shared with the Windows app: layout model, missing-frame detection, "Performances" widget, IP camera.
 set(SHARED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../windows/src")
 
 add_executable(hiboudenuitdvr
   src/main.cpp src/dvr_client.cpp src/video_channel.cpp src/settings.cpp src/settings_dialog.cpp
-  src/updater.cpp src/desktop.cpp src/perf_source.cpp ${SHARED_DIR}/layout.cpp ${SHARED_DIR}/perf.cpp ${SHARED_DIR}/rtsp_client.cpp
+  src/updater.cpp src/desktop.cpp src/perf_source.cpp src/stream_view.cpp ${SHARED_DIR}/layout.cpp ${SHARED_DIR}/perf.cpp ${SHARED_DIR}/rtsp_client.cpp
   ${SHARED_DIR}/ptz_client.cpp)
 qt_add_resources(hiboudenuitdvr "icon" PREFIX "/" BASE res FILES res/hiboudenuitdvr.png)
+
+# The YouTube player: the only part that needs Qt WebEngine, a large package that may be missing. It is a separate
+# library, carried by the program as a resource and loaded when the first stream is shown.
+add_library(hibouplayer MODULE src/stream_player.cpp)
+target_compile_definitions(hibouplayer PRIVATE QT_NO_KEYWORDS)
+target_compile_options(hibouplayer PRIVATE -Wall -Wextra -fvisibility=hidden)
+target_link_libraries(hibouplayer PRIVATE Qt6::WebEngineWidgets)
+target_link_options(hibouplayer PRIVATE -s)
+add_custom_command(OUTPUT player.so DEPENDS hibouplayer
+  COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:hibouplayer> "${CMAKE_CURRENT_BINARY_DIR}/player.so")
+qt_add_resources(hiboudenuitdvr "player" PREFIX "/" BASE "${CMAKE_CURRENT_BINARY_DIR}" FILES "${CMAKE_CURRENT_BINARY_DIR}/player.so")
+qt_add_resources(hiboudenuitdvr "page" PREFIX "/" BASE ../player FILES ../player/youtube.html)
 
 target_include_directories(hiboudenuitdvr PRIVATE src ${SHARED_DIR} "${FFMPEG_PREFIX}/include")
 target_compile_definitions(hiboudenuitdvr PRIVATE APP_VERSION="${APP_VERSION}" QT_NO_KEYWORDS)
