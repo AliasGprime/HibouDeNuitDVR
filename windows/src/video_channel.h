@@ -30,7 +30,6 @@ public:
     std::atomic<uint64_t> decodedFrames{0};
     std::atomic<uint64_t> receivedFrames{0};
     std::atomic<bool> decoderFailed{false};
-    std::atomic<bool> h265Missing{false};  // Windows has no H.265 decoder (Microsoft Store extension)
     std::atomic<uint64_t> gaps{0};  // missing-frame resynchronisations
 
 private:

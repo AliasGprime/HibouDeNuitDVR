@@ -860,7 +860,7 @@ void App::DrawTile(int channel, const D2D1_RECT_F& r) {
         std::wstring fps;
         VideoChannel* vc = channels_[channel].get();
         ID2D1Brush* fpsBrush = green_.Get();
-        if (vc && vc->decoderFailed) { fps = vc->h265Missing ? L"H.265 : installer « Extensions vidéo HEVC » (Microsoft Store)" : L"Erreur décodeur"; fpsBrush = red_.Get(); }
+        if (vc && vc->decoderFailed) { fps = L"Erreur décodeur"; fpsBrush = red_.Get(); }
         else if (settings_.hideText) {}
         else if (t.rxFps - t.fps > 2) fps = std::to_wstring(t.fps) + L" i/s (reçu " + std::to_wstring(t.rxFps) + L")";
         else if (client_) fps = std::to_wstring(t.fps) + L" i/s";

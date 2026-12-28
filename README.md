@@ -70,7 +70,7 @@ L'APK est produit dans `android/app/build/outputs/apk/release/`. Il est signé a
 windows\build.bat
 ```
 
-Le programme est produit dans `windows\HibouDeNuitDVR.exe`. Il est autonome (bibliothèque C++ liée statiquement).
+Le programme est produit dans `windows\HibouDeNuitDVR.exe`. Il est autonome (bibliothèque C++ liée statiquement). La première compilation fabrique aussi le décodeur H.265 de FFmpeg (code source téléchargé, empreinte vérifiée), ce qui demande WSL avec `sudo apt install make nasm curl xz-utils`.
 
 **Linux** — il faut un compilateur C++, CMake, NASM, curl et les fichiers de développement de Qt 6 (sur Ubuntu : `sudo apt install build-essential cmake nasm curl qt6-base-dev` ; sur Arch/CachyOS : `sudo pacman -S --needed base-devel cmake nasm curl qt6-base`) :
 
@@ -98,7 +98,7 @@ Tout est enregistré dès qu'on touche « Terminé ».
 
 **Format des images** — roue dentée → Format des images, puis une caméra ou « Toutes les caméras » ; sous Windows et Linux, un clic droit sur une caméra propose directement son format. « Étirer » montre toute l'image mais la déforme ; « remplir » garde les proportions et coupe ce qui dépasse. « Toute la case » ne laisse aucune bande noire. Seul l'affichage change, pas les réglages du DVR ni des caméras.
 
-**Caméra IP** — roue dentée en bas à droite (ou clic droit sous Windows et Linux) → Caméra IP…, puis l'adresse de la caméra, son identifiant et son mot de passe. Laisser le chemin RTSP vide pour les caméras XiongMai (applications iCSee, XMEye…) ; pour les autres marques, l'indiquer (il est dans la documentation de la caméra). La vidéo peut être en H.264 ou en H.265 ; pour le H.265, Windows a besoin des « Extensions vidéo HEVC » du Microsoft Store, souvent déjà installées. Dans le routeur, réserver l'adresse de la caméra pour qu'elle ne change pas.
+**Caméra IP** — roue dentée en bas à droite (ou clic droit sous Windows et Linux) → Caméra IP…, puis l'adresse de la caméra, son identifiant et son mot de passe. Laisser le chemin RTSP vide pour les caméras XiongMai (applications iCSee, XMEye…) ; pour les autres marques, l'indiquer (il est dans la documentation de la caméra). La vidéo peut être en H.264 ou en H.265, sans rien installer de plus. Dans le routeur, réserver l'adresse de la caméra pour qu'elle ne change pas.
 
 **Zoom dans l'image** — afficher une caméra seule, puis tourner la molette ou garder enfoncées les touches + et − (Windows et Linux), ou écarter deux doigts (Android). Glisser l'image pour la déplacer. Un clic, un toucher, Échap ou Retour revient d'abord à l'image entière, puis à la grille. Ce zoom est numérique : il agrandit l'image reçue et ne bouge pas la caméra, ce qui permet de viser plus finement qu'avec les moteurs.
 

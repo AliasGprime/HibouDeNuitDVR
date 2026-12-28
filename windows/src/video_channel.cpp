@@ -15,6 +15,11 @@
 #include <initguid.h>
 #include <codecapi.h>
 
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/log.h>
+}
+
 using Microsoft::WRL::ComPtr;
 
 namespace {
@@ -23,49 +28,119 @@ constexpr size_t kMaxBacklog = 10;  // ~330 ms at 30 fps
 
 inline uint8_t Clamp(int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); }
 
-// NV12 (BT.601, limited range) -> BGRA
-void Nv12ToBgra(const uint8_t* y, const uint8_t* uv, int pitch, int w, int h, uint8_t* out) {
-    for (int j = 0; j < h; j++) {
-        const uint8_t* yr = y + size_t(j) * pitch;
-        const uint8_t* uvr = uv + size_t(j / 2) * pitch;
-        uint8_t* o = out + size_t(j) * w * 4;
-        for (int i = 0; i < w; i++) {
-            int c = (yr[i] - 16) * 298;
-            int d = uvr[i & ~1] - 128;
-            int e = uvr[(i & ~1) + 1] - 128;
-            o[0] = Clamp((c + 516 * d + 128) >> 8);
-            o[1] = Clamp((c - 100 * d - 208 * e + 128) >> 8);
-            o[2] = Clamp((c + 409 * e + 128) >> 8);
+// Decoded picture, 4:2:0. Chroma: two separate planes (step 1) or one with U and V in turn (NV12, step 2).
+struct Yuv {
+    const uint8_t *y, *u, *v;
+    int yPitch, uvPitch, uvStep;
+    int w, h;
+    bool full;   // full range (0-255) instead of 16-235
+};
+
+// BT.601 -> BGRA
+void YuvToBgra(const Yuv& p, uint8_t* out) {
+    for (int j = 0; j < p.h; j++) {
+        const uint8_t* yr = p.y + size_t(j) * p.yPitch;
+        const uint8_t* ur = p.u + size_t(j / 2) * p.uvPitch;
+        const uint8_t* vr = p.v + size_t(j / 2) * p.uvPitch;
+        uint8_t* o = out + size_t(j) * p.w * 4;
+        for (int i = 0; i < p.w; i++) {
+            const int d = ur[i / 2 * p.uvStep] - 128;
+            const int e = vr[i / 2 * p.uvStep] - 128;
+            if (p.full) {
+                const int c = yr[i] * 256;
+                o[0] = Clamp((c + 454 * d + 128) >> 8);
+                o[1] = Clamp((c - 88 * d - 183 * e + 128) >> 8);
+                o[2] = Clamp((c + 359 * e + 128) >> 8);
+            } else {
+                const int c = (yr[i] - 16) * 298;
+                o[0] = Clamp((c + 516 * d + 128) >> 8);
+                o[1] = Clamp((c - 100 * d - 208 * e + 128) >> 8);
+                o[2] = Clamp((c + 409 * e + 128) >> 8);
+            }
             o[3] = 255;
             o += 4;
         }
     }
 }
 
-// Synchronous wrapper around Microsoft's H.264 or H.265 decoder MFT, in low-latency mode.
-// H.264 is part of Windows; H.265 comes with the "HEVC Video Extensions" of the Microsoft Store.
+using PictureFn = std::function<void(const Yuv&)>;
+
+// One access unit in, pictures out at once.
 class Decoder {
 public:
-    using PictureFn = std::function<void(const uint8_t* y, const uint8_t* uv, int pitch, int w, int h)>;
+    virtual ~Decoder() = default;
+    virtual bool Init() = 0;
+    virtual bool Decode(const uint8_t* data, size_t len, const PictureFn& fn) = 0;
+};
 
-    bool Init(bool h265) {
-        if (h265 ? !FindH265() : FAILED(CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft_))))
-            return false;
+// FFmpeg's H.265 decoder, inside the program: Windows only has one if the user installed the "HEVC Video Extensions"
+// of the Microsoft Store.
+class H265Decoder : public Decoder {
+public:
+    ~H265Decoder() override {
+        av_packet_free(&pkt_);
+        av_frame_free(&frame_);
+        avcodec_free_context(&ctx_);
+    }
+
+    bool Init() override {
+        av_log_set_level(AV_LOG_QUIET);
+        const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+        if (!codec) return false;
+        ctx_ = avcodec_alloc_context3(codec);
+        if (!ctx_) return false;
+        ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        ctx_->thread_count = 1;  // frame threading would add a frame of delay per thread
+        if (avcodec_open2(ctx_, codec, nullptr) < 0) return false;
+        pkt_ = av_packet_alloc();
+        frame_ = av_frame_alloc();
+        return pkt_ && frame_;
+    }
+
+    bool Decode(const uint8_t* data, size_t len, const PictureFn& fn) override {
+        // FFmpeg reads a little past the end of the input: give it zeroed padding.
+        buf_.resize(len + AV_INPUT_BUFFER_PADDING_SIZE);
+        std::memcpy(buf_.data(), data, len);
+        std::memset(buf_.data() + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+        pkt_->data = buf_.data();
+        pkt_->size = int(len);
+        int rc = avcodec_send_packet(ctx_, pkt_);
+        if (rc < 0 && rc != AVERROR(EAGAIN)) { DebugLog("send_packet failed %d (len %zu)", rc, len); return false; }
+        for (;;) {
+            rc = avcodec_receive_frame(ctx_, frame_);
+            if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) return true;
+            if (rc < 0) { DebugLog("receive_frame failed %d", rc); return false; }
+            const AVFrame* f = frame_;
+            if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P)
+                fn({f->data[0], f->data[1], f->data[2], f->linesize[0], f->linesize[1], 1, f->width, f->height,
+                    f->format == AV_PIX_FMT_YUVJ420P || f->color_range == AVCOL_RANGE_JPEG});
+            av_frame_unref(frame_);
+        }
+    }
+
+private:
+    AVCodecContext* ctx_ = nullptr;
+    AVPacket* pkt_ = nullptr;
+    AVFrame* frame_ = nullptr;
+    std::vector<uint8_t> buf_;
+};
+
+// Synchronous wrapper around the H.264 decoder of Windows (MFT), in low-latency mode.
+class H264Decoder : public Decoder {
+public:
+    bool Init() override {
+        if (FAILED(CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft_)))) return false;
         ComPtr<ICodecAPI> codecApi;
         if (SUCCEEDED(mft_.As(&codecApi))) {
             VARIANT v; VariantInit(&v);
             v.vt = VT_UI4; v.ulVal = TRUE;
             codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &v);
         }
-        // The H.265 decoder ignores the codec property above: without this it holds back 9 pictures.
-        ComPtr<IMFAttributes> attributes;
-        if (SUCCEEDED(mft_->GetAttributes(&attributes))) attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
-        h265_ = h265;
         ComPtr<IMFMediaType> in;
         MFCreateMediaType(&in);
         in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        in->SetGUID(MF_MT_SUBTYPE, h265 ? MFVideoFormat_HEVC : MFVideoFormat_H264);
-        MFSetAttributeSize(in.Get(), MF_MT_FRAME_SIZE, h265 ? 1920 : 352, h265 ? 1080 : 240);
+        in->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        MFSetAttributeSize(in.Get(), MF_MT_FRAME_SIZE, 352, 240);
         MFSetAttributeRatio(in.Get(), MF_MT_FRAME_RATE, 30, 1);
         in->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         if (FAILED(mft_->SetInputType(0, in.Get(), 0))) return false;
@@ -75,19 +150,14 @@ public:
         return true;
     }
 
-    bool Decode(const uint8_t* data, size_t len, const PictureFn& fn) {
+    bool Decode(const uint8_t* data, size_t len, const PictureFn& fn) override {
         ComPtr<IMFMediaBuffer> buf;
-        // H.265: the start of the next picture (access unit delimiter) tells the decoder that this one
-        // is complete; otherwise it waits for the next picture before showing this one.
-        static const uint8_t kEnd[] = {0, 0, 0, 1, 0x46, 0x01, 0x50};
-        const size_t end = h265_ ? sizeof kEnd : 0;
-        if (FAILED(MFCreateMemoryBuffer(DWORD(len + end), &buf))) return false;
+        if (FAILED(MFCreateMemoryBuffer(DWORD(len), &buf))) return false;
         BYTE* p = nullptr;
         buf->Lock(&p, nullptr, nullptr);
         std::memcpy(p, data, len);
-        std::memcpy(p + len, kEnd, end);
         buf->Unlock();
-        buf->SetCurrentLength(DWORD(len + end));
+        buf->SetCurrentLength(DWORD(len));
         ComPtr<IMFSample> sample;
         MFCreateSample(&sample);
         sample->AddBuffer(buf.Get());
@@ -104,20 +174,6 @@ public:
     }
 
 private:
-    bool FindH265() {
-        MFT_REGISTER_TYPE_INFO in = {MFMediaType_Video, MFVideoFormat_HEVC};
-        IMFActivate** list = nullptr;
-        UINT32 n = 0;
-        if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, &in, nullptr, &list, &n)))
-            return false;
-        for (UINT32 i = 0; i < n; i++) {
-            if (!mft_) list[i]->ActivateObject(IID_PPV_ARGS(&mft_));
-            list[i]->Release();
-        }
-        CoTaskMemFree(list);
-        return mft_ != nullptr;
-    }
-
     bool SetOutputNv12() {
         for (DWORD i = 0;; i++) {
             ComPtr<IMFMediaType> t;
@@ -194,7 +250,8 @@ private:
             int alignedH = height_;
             if (curLen >= DWORD(pitch) * height_ * 3 / 2) alignedH = int(curLen * 2 / 3 / DWORD(pitch));
             if (alignedH < height_) alignedH = height_;
-            fn(base, base + size_t(pitch) * alignedH, int(pitch), showW_, showH_);
+            const uint8_t* uv = base + size_t(pitch) * alignedH;
+            fn({base, uv, uv + 1, int(pitch), int(pitch), 2, showW_, showH_, false});
         }
         if (locked2d) b2d->Unlock2D(); else buf->Unlock();
     }
@@ -202,7 +259,6 @@ private:
     ComPtr<IMFTransform> mft_;
     ComPtr<IMFSample> outSample_;
     DWORD outSize_ = 0;
-    bool h265_ = false;
     int width_ = 0, height_ = 0, stride_ = 0;
     int showW_ = 0, showH_ = 0;   // visible part
     LONGLONG pts_ = 0;
@@ -275,17 +331,18 @@ void VideoChannel::Run() {
         bool h265 = false;
         std::vector<uint8_t> bgra;
         double avgLuma = -1;
-        auto onPicture = [&](const uint8_t* y, const uint8_t* uv, int pitch, int w, int h) {
+        auto onPicture = [&](const Yuv& p) {
+            const int w = p.w, h = p.h;
             if (DebugEnabled()) {
                 // Diagnostic: report pictures much darker than the recent average (black flashes).
                 long long sum = 0;
-                for (int j = 0; j < h; j += 4) for (int i = 0; i < w; i += 4) sum += y[size_t(j) * pitch + i];
+                for (int j = 0; j < h; j += 4) for (int i = 0; i < w; i += 4) sum += p.y[size_t(j) * p.yPitch + i];
                 double luma = double(sum) / ((h + 3) / 4 * ((w + 3) / 4));
                 if (avgLuma > 30 && luma < avgLuma * 0.5) DebugLog("dark picture: luma %.0f (usual %.0f)", luma, avgLuma);
                 avgLuma = avgLuma < 0 ? luma : avgLuma * 0.95 + luma * 0.05;
             }
             bgra.resize(size_t(w) * h * 4);
-            Nv12ToBgra(y, uv, pitch, w, h, bgra.data());
+            YuvToBgra(p, bgra.data());
             {
                 std::lock_guard<std::mutex> g(plock_);
                 picture_.swap(bgra);
@@ -306,9 +363,8 @@ void VideoChannel::Run() {
             }
             if (!decoder || h265 != f.h265) {
                 h265 = f.h265;
-                decoder = std::make_unique<Decoder>();
-                decoderFailed = !decoder->Init(h265);
-                h265Missing = decoderFailed && h265;
+                if (h265) decoder = std::make_unique<H265Decoder>(); else decoder = std::make_unique<H264Decoder>();
+                decoderFailed = !decoder->Init();
             }
             if (!decoderFailed && !decoder->Decode(f.data.data(), f.data.size(), onPicture)) {
                 // Corrupt or unexpected data: resynchronise on the next key frame.
