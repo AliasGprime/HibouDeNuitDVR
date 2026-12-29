@@ -105,6 +105,13 @@ public:
 
     void Start();
 
+    // Behind a stream that fills the window, Qt no longer paints the window: the texts above it are asked for too.
+    using QWidget::update;
+    void update() {
+        QWidget::update();
+        if (overlay_ && !overlay_->isHidden()) overlay_->update();
+    }
+
     // DvrClient::Listener (network thread)
     void OnState(DvrClient::State state, const std::string& message) override {
         QString m = QString::fromStdString(message);
@@ -1437,6 +1444,11 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
         fillFormats(m.addMenu("Format de l'image : " + TileName(channel)), channel);
         m.addSeparator();
     }
+    QAction* refresh = nullptr;
+    if (IsStream(channel)) {
+        refresh = m.addAction("Actualiser le stream");
+        m.addSeparator();
+    }
     QMenu* layouts = m.addMenu("Disposition");
     auto& ls = settings_.layouts.layouts;
     for (size_t i = 0; i < ls.size(); i++) {
@@ -1481,6 +1493,7 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
     else if (chosen == sets) OpenSettings();
     else if (chosen == ipCam) OpenIpCamSettings();
     else if (chosen == stream) AddStream();
+    else if (chosen == refresh) { streams_.Refresh(channel); UpdateStreams(); update(); }
     else if (chosen == perf) OpenPerfSettings();
     else if (chosen == full) ToggleFullscreen();
     else if (chosen == upd) StartUpdateCheck(true);

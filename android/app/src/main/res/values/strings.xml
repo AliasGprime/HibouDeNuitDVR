@@ -99,6 +99,7 @@
     <string name="stream_link">Lien YouTube ou Angelcam</string>
     <string name="stream_unknown">Ce lien n\'est ni une vidéo YouTube, ni une caméra Angelcam (v.angelcam.com).\n\nPour YouTube, ouvre la vidéo ou le direct, puis Partager → Copier le lien.</string>
     <string name="stream_no_room">Il n\'y a plus de place pour un écran de plus.</string>
+    <string name="stream_refresh">Actualiser le stream</string>
     <string name="stream_loading">Chargement…</string>
     <string name="stream_offline">Le site du stream est injoignable — nouvelle tentative…</string>
     <string name="stream_bad_link">Lien YouTube invalide</string>

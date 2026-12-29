@@ -178,6 +178,9 @@ class StreamTile(context: Context, private var config: StreamConfig, private val
         }
     }
 
+    /** Starts the player again from scratch. */
+    fun refresh() { close(); open() }
+
     fun close() {
         removeCallbacks(reopen)
         val w = web ?: return

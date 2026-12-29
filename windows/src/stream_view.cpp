@@ -305,6 +305,15 @@ void StreamViews::Show(const std::vector<Place>& places) {
     if (!m.retryAt) m.CreateMissing();
 }
 
+void StreamViews::Refresh(int channel) {
+    Impl& m = *impl_;
+    if (!m.envError.empty()) { m.envError.clear(); m.env.Reset(); m.envAsked = false; }   // WebView2 did not start: tried again
+    auto it = m.views.find(channel);
+    if (it == m.views.end()) return;
+    m.CloseView(it->second);
+    m.views.erase(it);
+}
+
 std::wstring StreamViews::Status(int channel) const {
     if (!impl_->envError.empty()) return impl_->envError;
     auto it = impl_->views.find(channel);

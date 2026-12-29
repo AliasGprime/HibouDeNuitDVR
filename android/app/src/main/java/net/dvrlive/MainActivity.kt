@@ -454,9 +454,18 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             saveStreams()
         }
         t.setOnClickListener { onTileTapped(t) }
+        t.setOnLongClickListener { showStreamMenu(t); true }
         t.setEditing(editing)
         streamTiles.add(t)
         grid.addView(t)
+    }
+
+    private fun showStreamMenu(t: StreamTile) {
+        if (editing) return
+        val menu = PopupMenu(this, t, android.view.Gravity.CENTER)
+        menu.menu.add(R.string.stream_refresh)
+        menu.setOnMenuItemClickListener { t.refresh(); true }
+        menu.show()
     }
 
     private fun saveStreams() = prefs().edit().putString(KEY_STREAMS, streams.joinToString("\n") { it.serialize() }).apply()
@@ -528,6 +537,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         }
         sub.setGroupCheckable(1, true, true)
         sub.add(0, MENU_NEW_LAYOUT, 100, R.string.new_layout)
+        if (focused is StreamTile) m.add(0, MENU_REFRESH, 0, R.string.stream_refresh)
         m.add(0, MENU_EDIT, 1, R.string.edit_layout)
         if (tiles.isNotEmpty()) m.add(0, MENU_FORMAT, 2, R.string.format_menu)
         m.add(0, MENU_IP_CAMERA, 2, R.string.ip_camera_menu)
@@ -539,6 +549,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
                 MENU_SETTINGS -> showSettings()
                 MENU_IP_CAMERA -> showIpCamera()
                 MENU_STREAM -> askStream()
+                MENU_REFRESH -> (focused as? StreamTile)?.refresh()
                 MENU_FORMAT -> (focused as? CameraTile)?.let { chooseFormat(listOf(it)) } ?: chooseFormatCamera()
                 MENU_NEW_LAYOUT -> newLayout()
                 else -> if (item.itemId >= MENU_LAYOUT_BASE) selectLayout(item.itemId - MENU_LAYOUT_BASE)
@@ -1000,6 +1011,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         private const val MENU_IP_CAMERA = 6
         private const val MENU_FORMAT = 7
         private const val MENU_STREAM = 8
+        private const val MENU_REFRESH = 9
         private const val OUT_OF_SIGHT = 100000f
         private const val KEY_STREAMS = "streams"
         private const val KEY_PTZ_SPEED = "ptz_speed"

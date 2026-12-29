@@ -27,6 +27,8 @@ public:
 
     // Opens, moves and closes the players: those not listed are closed.
     void Show(const std::vector<Place>& places);
+    // Closes one player: the next Show() starts it from scratch.
+    void Refresh(int channel) { if (!installing_) views_.erase(channel); }
     void Clear() { views_.clear(); }
     bool Empty() const { return views_.empty(); }
 

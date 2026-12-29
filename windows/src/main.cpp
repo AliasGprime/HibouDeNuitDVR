@@ -38,7 +38,7 @@ namespace {
 
 enum MenuId {
     ID_SETTINGS = 1, ID_FULLSCREEN, ID_CHECK_UPDATES, ID_ABOUT, ID_QUIT, ID_EDIT_LAYOUT,
-    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_IPCAM_SETTINGS, ID_ADD_STREAM,
+    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_IPCAM_SETTINGS, ID_ADD_STREAM, ID_REFRESH_STREAM,
     ID_LAYOUT_BASE = 1000,   // + layout index
     ID_FORMAT_BASE = 3000,   // + (channel + 1) * kPictureFormats + format; channel -1 = all
     ID_ADD_CAMERA = 2000,    // + channel (or kPerfWidget)
@@ -1262,6 +1262,10 @@ void App::ShowMenu(POINT pt, int channel) {
         AppendMenuW(m, MF_POPUP, (UINT_PTR)formatMenu(channel), (L"Format de l'image : " + NameOf(channel)).c_str());
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
+    if (IsStream(channel) && streams_) {
+        AppendMenuW(m, MF_STRING, ID_REFRESH_STREAM, L"Actualiser le stream");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
     HMENU layouts = CreatePopupMenu();
     auto& ls = settings_.layouts.layouts;
     for (size_t i = 0; i < ls.size(); i++) {
@@ -1305,6 +1309,9 @@ void App::ShowMenu(POINT pt, int channel) {
     case ID_SETTINGS: OpenSettings(); break;
     case ID_IPCAM_SETTINGS: OpenIpCamSettings(); break;
     case ID_ADD_STREAM: AddStream(); break;
+    case ID_REFRESH_STREAM:
+        if (streams_) { streams_->Refresh(channel); UpdateStreams(); InvalidateRect(hwnd_, nullptr, FALSE); }
+        break;
     case ID_PERF_SETTINGS: OpenPerfSettings(); break;
     case ID_FULLSCREEN: ToggleFullscreen(); break;
     case ID_CHECK_UPDATES: StartUpdateCheck(true); break;

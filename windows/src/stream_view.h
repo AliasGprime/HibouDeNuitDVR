@@ -29,6 +29,8 @@ public:
 
     // Makes, moves and closes the players. Not from WM_PAINT: WebView2 may run messages.
     void Show(const std::vector<Place>& places);
+    // Closes one player: the next Show() starts it from scratch.
+    void Refresh(int channel);
     // Text for the tile while there is no picture; empty = playing.
     std::wstring Status(int channel) const;
     std::wstring Title(int channel) const;
