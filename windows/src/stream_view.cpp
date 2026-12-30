@@ -216,7 +216,13 @@ struct StreamViews::Impl : std::enable_shared_from_this<StreamViews::Impl> {
                 return S_OK;
             }).Get(), &token);
         Apply(v);
-        v.web->Navigate(PAGE_ORIGIN L"/player");
+        // The page is opened once the script is in place.
+        v.web->AddScriptToExecuteOnDocumentCreated(L"" STREAM_FRAME_SCRIPT, Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
+            [self, channel, serial](HRESULT, LPCWSTR) -> HRESULT {
+                View* v = self->Find(channel, serial);
+                if (v && v->web) v->web->Navigate(PAGE_ORIGIN L"/player");
+                return S_OK;
+            }).Get());
     }
 
     void Message(int channel, int serial, const std::wstring& m) {

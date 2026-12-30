@@ -1,4 +1,5 @@
 #include "stream_player.h"
+#include "streams.h"
 
 #include <QApplication>
 #include <QChildEvent>
@@ -6,6 +7,8 @@
 #include <QUrl>
 #include <QWebEnginePage>
 #include <QWebEngineProfile>
+#include <QWebEngineScript>
+#include <QWebEngineScriptCollection>
 #include <QWebEngineSettings>
 #include <QWebEngineView>
 
@@ -63,6 +66,12 @@ public:
         page->setAudioMuted(true);
         page->settings()->setAttribute(QWebEngineSettings::PlaybackRequiresUserGesture, false);
         page->settings()->setAttribute(QWebEngineSettings::ShowScrollBars, false);
+        QWebEngineScript script;
+        script.setSourceCode(STREAM_FRAME_SCRIPT);
+        script.setInjectionPoint(QWebEngineScript::DocumentCreation);
+        script.setWorldId(QWebEngineScript::MainWorld);
+        script.setRunsOnSubFrames(true);
+        page->scripts().insert(script);
         QObject::connect(page, &QWebEnginePage::renderProcessTerminated, view_, [message] { message("gone"); });
         view_->setPage(page);
     }

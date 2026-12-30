@@ -51,6 +51,14 @@ inline std::wstring YouTubeId(std::wstring s) {
     return L"";
 }
 
+// Runs in every page of a player, the site's own included. A web engine keeps the screens on while at least three
+// quarters of a playing video are visible: an empty margin, out of the page, makes the video count as less than that.
+// The picture does not change, and the screens can go to sleep.
+#define STREAM_FRAME_SCRIPT \
+    "(() => { const s = new CSSStyleSheet();" \
+    " s.replaceSync('video { box-sizing: content-box !important; padding-bottom: 500vh !important; }');" \
+    " document.adoptedStyleSheets = [...document.adoptedStyleSheets, s]; })();"
+
 inline bool IsAngelcam(const std::wstring& video) { return video.rfind(L"angelcam:", 0) == 0; }
 
 // "angelcam:<id>" for the link of an Angelcam camera (v.angelcam.com/iframe?v=…), also inside the code given to put

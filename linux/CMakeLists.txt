@@ -30,6 +30,7 @@ qt_add_resources(hiboudenuitdvr "icon" PREFIX "/" BASE res FILES res/hiboudenuit
 # library, carried by the program as a resource and loaded when the first stream is shown.
 add_library(hibouplayer MODULE src/stream_player.cpp)
 target_compile_definitions(hibouplayer PRIVATE QT_NO_KEYWORDS)
+target_include_directories(hibouplayer PRIVATE ../windows/src)
 target_compile_options(hibouplayer PRIVATE -Wall -Wextra -fvisibility=hidden)
 target_link_libraries(hibouplayer PRIVATE Qt6::WebEngineWidgets)
 target_link_options(hibouplayer PRIVATE -s)
