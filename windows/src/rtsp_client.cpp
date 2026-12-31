@@ -491,6 +491,7 @@ RtspClient::Response RtspClient::Request(const std::string& method, const std::s
 }
 
 std::vector<std::string> RtspClient::Paths() const {
+    if (config_.Kind() == IpCamKind::Tapo && config_.lowRes) return {"/stream2"};
     if (!config_.path.empty()) return {config_.path[0] == '/' ? config_.path : "/" + config_.path};
     // XiongMai: the account is part of the path. Most firmwares take the hashed password, some the plain one.
     std::string a = "/user=" + UrlEscape(config_.user) + "_password=";

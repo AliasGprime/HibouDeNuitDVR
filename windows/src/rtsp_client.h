@@ -8,7 +8,13 @@
 #include <thread>
 #include <vector>
 
+// What the settings show as the kind of camera; it is told by the path.
+enum class IpCamKind { Tapo, XiongMai, Other };
+
 struct IpCamConfig {
+    int channel = 0;                // number in the layouts
+    std::string name;               // given by the user; empty = "Caméra IP"
+    int lens = 0;                   // when last seen: 1 wide, 2 near, 0 not known (XiongMai)
     bool enabled = false;
     std::string host;               // all strings are UTF-8
     int port = 554;
@@ -16,6 +22,10 @@ struct IpCamConfig {
     std::string password;
     bool lowRes = false;            // secondary stream: smaller picture, less work
     std::string path;               // RTSP path for other brands; empty = XiongMai cameras (iCSee, XMEye…)
+
+    IpCamKind Kind() const { return path.empty() ? IpCamKind::XiongMai : path == kTapoPath ? IpCamKind::Tapo : IpCamKind::Other; }
+    bool Shown() const { return enabled && !host.empty(); }
+    static constexpr const char* kTapoPath = "/stream1";   // "/stream2" is its smaller picture
 };
 
 // Rebuilds pictures (Annex B) from RTP packets: H.264 (RFC 6184) or H.265 (RFC 7798).

@@ -2,6 +2,7 @@
 
 #include <QCheckBox>
 #include <QColorDialog>
+#include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -10,6 +11,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QVBoxLayout>
@@ -183,16 +185,18 @@ bool ShowPerfDialog(QWidget* parent, PerfConfig& config) {
     return true;
 }
 
-bool ShowIpCamDialog(QWidget* parent, IpCamConfig& config) {
+IpCamAnswer ShowIpCamDialog(QWidget* parent, IpCamConfig& config, bool isNew) {
     QDialog dlg(parent);
-    dlg.setWindowTitle("Caméra IP");
+    dlg.setWindowTitle(isNew ? "Ajouter une caméra IP" : "Caméra IP");
     auto* root = new QVBoxLayout(&dlg);
-    // First opening: ticked already, since filling the form is meant to show the camera.
-    auto* enabled = new QCheckBox("Afficher une caméra IP du réseau local");
-    enabled->setChecked(config.enabled || config.host.empty());
-    root->addWidget(enabled);
     auto* form = new QFormLayout;
     root->addLayout(form);
+    auto* name = new QLineEdit(QString::fromStdString(config.name));
+    name->setPlaceholderText("Par exemple : Salon");
+    name->setMaxLength(40);
+    auto* kind = new QComboBox;
+    kind->addItems({"Tapo (TP-Link)", "iCSee, XMEye", "Autre marque"});   // in the order of IpCamKind
+    kind->setCurrentIndex(int(config.Kind()));
     auto* host = new QLineEdit(QString::fromStdString(config.host));
     auto* port = new QSpinBox;
     port->setRange(1, 65535);
@@ -200,8 +204,10 @@ bool ShowIpCamDialog(QWidget* parent, IpCamConfig& config) {
     auto* user = new QLineEdit(QString::fromStdString(config.user));
     auto* pass = new QLineEdit(QString::fromStdString(config.password));
     pass->setEchoMode(QLineEdit::Password);
-    auto* path = new QLineEdit(QString::fromStdString(config.path));
-    path->setPlaceholderText("autres marques ; sinon laisser vide");
+    auto* path = new QLineEdit(config.Kind() == IpCamKind::Other ? QString::fromStdString(config.path) : QString());
+    path->setPlaceholderText("autre marque");
+    form->addRow("Nom", name);
+    form->addRow("Marque", kind);
     form->addRow("Adresse IP ou nom", host);
     form->addRow("Port RTSP", port);
     form->addRow("Identifiant", user);
@@ -210,26 +216,54 @@ bool ShowIpCamDialog(QWidget* parent, IpCamConfig& config) {
     auto* low = new QCheckBox("Image réduite (moins de travail pour l'ordinateur)");
     low->setChecked(config.lowRes);
     root->addWidget(low);
-    auto* note = new QLabel("Le mot de passe est celui de la caméra elle-même, pas forcément celui du compte de l'application du fabricant.");
+    auto* enabled = new QCheckBox("Afficher cette caméra");
+    enabled->setChecked(config.enabled);
+    root->addWidget(enabled);
+    auto* note = new QLabel;
     note->setWordWrap(true);
+    note->setMinimumSize(360, 3 * note->fontMetrics().lineSpacing());
+    note->setAlignment(Qt::AlignLeft | Qt::AlignTop);
     root->addWidget(note);
+    auto onKind = [=] {
+        const auto k = IpCamKind(kind->currentIndex());
+        path->setEnabled(k == IpCamKind::Other);
+        note->setText(k == IpCamKind::Tapo ? "Tape le compte créé dans la caméra elle-même, pas celui de TP-Link."
+                      : k == IpCamKind::XiongMai ? "Le mot de passe est celui de la caméra elle-même, pas forcément celui du compte de l'application du fabricant."
+                      : "Le chemin RTSP est donné par le fabricant. Par exemple : /live/ch0");
+        // The account every iCSee camera comes with.
+        if (k == IpCamKind::XiongMai && user->text().isEmpty()) user->setText("admin");
+        else if (k == IpCamKind::Tapo && user->text() == "admin") user->clear();
+    };
+    QObject::connect(kind, &QComboBox::currentIndexChanged, &dlg, onKind);
+    onKind();
     auto* buttons = new QDialogButtonBox;
     buttons->addButton("Enregistrer", QDialogButtonBox::AcceptRole)->setDefault(true);
     buttons->addButton("Annuler", QDialogButtonBox::RejectRole);
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    constexpr int kRemove = 2;
+    if (!isNew) QObject::connect(buttons->addButton("Retirer…", QDialogButtonBox::DestructiveRole), &QPushButton::clicked, &dlg, [&dlg] { dlg.done(kRemove); });
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, [&dlg, host] {
+        if (!host->text().trimmed().isEmpty()) { dlg.accept(); return; }
+        QMessageBox::warning(&dlg, "Caméra IP", "Il manque l'adresse de la caméra. Par exemple : 192.168.1.50");
+        host->setFocus();
+    });
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     root->addWidget(buttons);
-    host->setFocus();
-    if (dlg.exec() != QDialog::Accepted) return false;
+    (isNew ? name : host)->setFocus();
+    const int answer = dlg.exec();
+    if (answer == kRemove) return IpCamAnswer::Remove;
+    if (answer != QDialog::Accepted) return IpCamAnswer::Cancel;
 
+    const auto k = IpCamKind(kind->currentIndex());
+    config.name = name->text().trimmed().toStdString();
     config.host = host->text().trimmed().toStdString();
-    config.enabled = enabled->isChecked() && !config.host.empty();
+    config.enabled = enabled->isChecked();
     config.port = port->value();
     config.user = user->text().trimmed().toStdString();
     config.password = pass->text().toStdString();
-    config.path = path->text().trimmed().toStdString();
+    config.path = k == IpCamKind::Tapo ? IpCamConfig::kTapoPath : k == IpCamKind::XiongMai ? "" : path->text().trimmed().toStdString();
+    if (k == IpCamKind::Other && config.path.empty()) config.path = "/";
     config.lowRes = low->isChecked();
-    return true;
+    return IpCamAnswer::Save;
 }
 
 bool PromptText(QWidget* parent, const QString& title, const QString& label, QString& text) {

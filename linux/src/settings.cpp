@@ -24,6 +24,9 @@ std::string Decode(const QString& stored) {
     return Std(stored);
 }
 
+// First camera: "CameraIP"; the others have their number behind (CameraIP2…).
+QString IpSection(int slot) { return slot ? "CameraIP" + QString::number(slot + 1) : QString("CameraIP"); }
+
 }  // namespace
 
 QString SettingsPath() {
@@ -71,18 +74,24 @@ AppSettings LoadSettings() {
     s.perf.bars = q.value("Bars", 1).toInt() != 0;
     q.endGroup();
 
-    q.beginGroup("CameraIP");
-    s.ipCam.host = Std(q.value("Host", "").toString());
-    s.ipCam.enabled = q.value("Enabled", 0).toInt() != 0 && !s.ipCam.host.empty();
-    s.ipCam.port = q.value("Port", 554).toInt();
-    if (s.ipCam.port <= 0 || s.ipCam.port > 65535) s.ipCam.port = 554;
-    s.ipCam.user = Std(q.value("User", "admin").toString());
-    s.ipCam.password = Decode(q.value("Password", "").toString());
-    s.ipCam.lowRes = q.value("LowRes", 0).toInt() != 0;
-    s.ipCam.path = Std(q.value("Path", "").toString());
-    s.ptzSpeed = std::clamp(q.value("Speed", 2).toInt(), 0, 2);
-    s.ipLens = std::clamp(q.value("Lens", 0).toInt(), 0, 2);
-    q.endGroup();
+    for (int slot = 0; slot < kMaxIpCameras; slot++) {
+        q.beginGroup(IpSection(slot));
+        IpCamConfig c;
+        c.channel = kIpCamera + slot;
+        c.host = Std(q.value("Host", "").toString());
+        c.name = Std(q.value("Name", "").toString());
+        c.enabled = q.value("Enabled", 0).toInt() != 0;
+        c.port = q.value("Port", 554).toInt();
+        if (c.port <= 0 || c.port > 65535) c.port = 554;
+        c.user = Std(q.value("User", "admin").toString());
+        c.password = Decode(q.value("Password", "").toString());
+        c.lowRes = q.value("LowRes", 0).toInt() != 0;
+        c.path = Std(q.value("Path", "").toString());
+        c.lens = std::clamp(q.value("Lens", 0).toInt(), 0, 2);
+        if (slot == 0) s.ptzSpeed = std::clamp(q.value("Speed", 2).toInt(), 0, 2);
+        q.endGroup();
+        if (!c.host.empty()) s.ipCams.push_back(c);
+    }
 
     // Streams: "slot|video id|title".
     q.beginGroup("Streams");
@@ -162,17 +171,24 @@ void SaveSettings(const AppSettings& s) {
         q.setValue("Bars", s.perf.bars ? 1 : 0);
         q.endGroup();
 
-        q.beginGroup("CameraIP");
-        q.setValue("Enabled", s.ipCam.enabled ? 1 : 0);
-        q.setValue("Host", Str(s.ipCam.host));
-        q.setValue("Port", s.ipCam.port);
-        q.setValue("User", Str(s.ipCam.user));
-        q.setValue("Password", Encode(s.ipCam.password));
-        q.setValue("LowRes", s.ipCam.lowRes ? 1 : 0);
-        q.setValue("Path", Str(s.ipCam.path));
-        q.setValue("Speed", s.ptzSpeed);
-        q.setValue("Lens", s.ipLens);
-        q.endGroup();
+        for (int slot = 0; slot < kMaxIpCameras; slot++) {
+            const IpCamConfig* c = FindIpCam(s, kIpCamera + slot);
+            q.remove(IpSection(slot));
+            q.beginGroup(IpSection(slot));
+            if (c) {
+                q.setValue("Name", Str(c->name));
+                q.setValue("Enabled", c->enabled ? 1 : 0);
+                q.setValue("Host", Str(c->host));
+                q.setValue("Port", c->port);
+                q.setValue("User", Str(c->user));
+                q.setValue("Password", Encode(c->password));
+                q.setValue("LowRes", c->lowRes ? 1 : 0);
+                q.setValue("Path", Str(c->path));
+                q.setValue("Lens", c->lens);
+            }
+            if (slot == 0) q.setValue("Speed", s.ptzSpeed);
+            q.endGroup();
+        }
 
         q.remove("Streams");
         q.beginGroup("Streams");
@@ -214,9 +230,16 @@ void PruneStreams(AppSettings& s) {
     s.streams.erase(std::remove_if(s.streams.begin(), s.streams.end(), [&](const StreamConfig& c) { return !placed(c); }), s.streams.end());
 }
 
+IpCamConfig* FindIpCam(AppSettings& s, int channel) {
+    for (auto& c : s.ipCams) if (c.channel == channel) return &c;
+    return nullptr;
+}
+
+const IpCamConfig* FindIpCam(const AppSettings& s, int channel) { return FindIpCam(const_cast<AppSettings&>(s), channel); }
+
 std::vector<int> EnabledChannels(const AppSettings& s) {
     std::vector<int> v;
     for (int ch = 0; ch < s.dvr.channels; ch++) if (!s.dvr.disabled.count(ch)) v.push_back(ch);
-    if (s.ipCam.enabled) v.push_back(kIpCamera);
+    for (const auto& c : s.ipCams) if (c.Shown()) v.push_back(c.channel);
     return v;
 }

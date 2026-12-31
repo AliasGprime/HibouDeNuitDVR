@@ -12,10 +12,23 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.MessageDigest
 
-/** Channel number of the IP camera in the layouts (the DVR's cameras are 0 to 15). Same as on Windows and Linux. */
+/** Channel numbers of the IP cameras in the layouts: IP_CAMERA + slot (the DVR's cameras are 0 to 15). Same as on Windows and Linux. */
 const val IP_CAMERA = 16
+const val MAX_IP_CAMERAS = 16
+fun isIpCamera(channel: Int) = channel in IP_CAMERA until IP_CAMERA + MAX_IP_CAMERAS
+
+/** What the settings show as the kind of camera; it is told by the path. */
+enum class IpCamKind(val label: Int, val note: Int) {
+    TAPO(R.string.ip_kind_tapo, R.string.ip_note_tapo),
+    XIONGMAI(R.string.ip_kind_xiongmai, R.string.ip_note),
+    OTHER(R.string.ip_kind_other, R.string.ip_note_other),
+}
 
 data class IpCamConfig(
+    /** Number in the layouts. */
+    val channel: Int = IP_CAMERA,
+    /** Given by the user; empty = "Caméra IP". */
+    val name: String = "",
     val enabled: Boolean = false,
     val host: String = "",
     val port: Int = 554,
@@ -27,7 +40,12 @@ data class IpCamConfig(
     val path: String = "",
 ) {
     val usable get() = enabled && host.isNotBlank()
+    val kind get() = when (path) { "" -> IpCamKind.XIONGMAI; TAPO_PATH -> IpCamKind.TAPO; else -> IpCamKind.OTHER }
+    /** The same, without what the camera does not see. */
+    val login get() = copy(name = "", enabled = true, lowRes = false)
     override fun toString() = "IpCamConfig"   // never lets the password reach a log
+
+    companion object { const val TAPO_PATH = "/stream1" }        // "/stream2" is its smaller picture
 }
 
 /**
@@ -135,10 +153,10 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
 
     /** All called on the network thread. */
     interface Listener {
-        fun onIpState(state: Status, message: String?)
+        fun onIpState(channel: Int, state: Status, message: String?)
         /** Before the first picture of a connection; may wait until the decoder is ready. */
-        fun onIpFormat(h265: Boolean)
-        fun onIpFrame(data: ByteArray, keyFrame: Boolean)
+        fun onIpFormat(channel: Int, h265: Boolean)
+        fun onIpFrame(channel: Int, data: ByteArray, keyFrame: Boolean)
     }
 
     @Volatile private var session: Session? = null
@@ -146,7 +164,7 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
     fun start() {
         if (session != null) return
         // Cameras lock the account after a few wrong passwords: never try refused settings again.
-        if (config == refused) { listener.onIpState(Status.AUTH_FAILED, null); return }
+        if (config.login in refused) { listener.onIpState(config.channel, Status.AUTH_FAILED, null); return }
         val s = Session()
         session = s                    // before it runs: a session only lives while it is the current one
         s.start()
@@ -176,7 +194,7 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
         private var cseq = 0
 
         private val live get() = session === this
-        private fun report(state: Status, message: String? = null) { if (live) listener.onIpState(state, message) }
+        private fun report(state: Status, message: String? = null) { if (live) listener.onIpState(config.channel, state, message) }
 
         fun close() {
             interrupt()
@@ -194,7 +212,7 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
                 try {
                     play()
                 } catch (_: AuthError) {
-                    if (live) { refused = config; report(Status.AUTH_FAILED) }
+                    if (live) { refused += config.login; report(Status.AUTH_FAILED) }
                     closeSocket()
                     return
                 } catch (e: Exception) {
@@ -306,6 +324,7 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
         }
 
         private fun paths(): List<String> {
+            if (config.kind == IpCamKind.TAPO && config.lowRes) return listOf("/stream2")
             if (config.path.isNotBlank()) return listOf("/" + config.path.trim().removePrefix("/"))
             // XiongMai: the account is part of the path. Most firmwares take the hashed password, some the plain one.
             fun path(pw: String) =
@@ -353,8 +372,8 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
             val timeout = number(s, "timeout=") ?: 60
             val channel = number(r.header("transport"), "interleaved=") ?: 0
 
-            if (live) listener.onIpFormat(h265)
-            val rtp = RtpVideo(h265, sdp.params) { data, key -> if (live) listener.onIpFrame(data, key) }
+            if (live) listener.onIpFormat(config.channel, h265)
+            val rtp = RtpVideo(h265, sdp.params) { data, key -> if (live) listener.onIpFrame(config.channel, data, key) }
             // Video may arrive before the answer to PLAY, so both are handled by the loop below.
             send("PLAY", url, "Range: npt=0.000-\r\n")
             var playing = false
@@ -393,10 +412,10 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
         private const val TAG = "IpCamera"
 
         /** Settings the camera refused, for the life of the app. */
-        @Volatile private var refused: IpCamConfig? = null
+        @Volatile private var refused = emptySet<IpCamConfig>()
 
-        /** Called when the user saves the settings: allows one new try. */
-        fun forgetRefusal() { refused = null }
+        /** Called when the user saves the settings of this camera: allows one new try. */
+        fun forgetRefusal(channel: Int) { refused = refused.filter { it.channel != channel }.toSet() }
 
         private fun md5(s: String) = MessageDigest.getInstance("MD5").digest(s.toByteArray())
         private fun md5Hex(s: String) = md5(s).joinToString("") { "%02x".format(it) }

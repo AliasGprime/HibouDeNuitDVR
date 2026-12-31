@@ -13,7 +13,8 @@ const wchar_t* kSection = L"DVR";
 const wchar_t* kApp = L"Application";
 const wchar_t* kLayouts = L"Layouts";
 const wchar_t* kPerf = L"Performances";
-const wchar_t* kIpCam = L"CameraIP";
+const wchar_t* kIpCam = L"CameraIP";      // first camera; the others have their number behind (CameraIP2…)
+std::wstring IpSection(int slot) { return slot ? kIpCam + std::to_wstring(slot + 1) : kIpCam; }
 const wchar_t* kStreams = L"Streams";
 
 bool CanWriteIn(const std::wstring& dir) {
@@ -137,16 +138,25 @@ AppSettings LoadSettings() {
     s.perf.order = ParsePerfOrder(digits);
     s.perf.background = unsigned(ReadInt(p, kPerf, L"Background", 0)) & 0xFFFFFF;
     s.perf.bars = ReadInt(p, kPerf, L"Bars", 1) != 0;
-    s.ipCam.host = ToUtf8(ReadStr(p, kIpCam, L"Host", L""));
-    s.ipCam.enabled = ReadInt(p, kIpCam, L"Enabled", 0) != 0 && !s.ipCam.host.empty();
-    s.ipCam.port = ReadInt(p, kIpCam, L"Port", 554);
-    if (s.ipCam.port <= 0 || s.ipCam.port > 65535) s.ipCam.port = 554;
-    s.ipCam.user = ToUtf8(ReadStr(p, kIpCam, L"User", L"admin"));
-    s.ipCam.password = ToUtf8(Unprotect(ReadStr(p, kIpCam, L"Password", L"")));
-    s.ipCam.lowRes = ReadInt(p, kIpCam, L"LowRes", 0) != 0;
-    s.ipCam.path = ToUtf8(ReadStr(p, kIpCam, L"Path", L""));
+    for (int slot = 0; slot < kMaxIpCameras; slot++) {
+        const std::wstring section = IpSection(slot);
+        const wchar_t* sec = section.c_str();
+        IpCamConfig c;
+        c.channel = kIpCamera + slot;
+        c.host = ToUtf8(ReadStr(p, sec, L"Host", L""));
+        if (c.host.empty()) continue;
+        c.name = ToUtf8(ReadStr(p, sec, L"Name", L""));
+        c.enabled = ReadInt(p, sec, L"Enabled", 0) != 0;
+        c.port = ReadInt(p, sec, L"Port", 554);
+        if (c.port <= 0 || c.port > 65535) c.port = 554;
+        c.user = ToUtf8(ReadStr(p, sec, L"User", L"admin"));
+        c.password = ToUtf8(Unprotect(ReadStr(p, sec, L"Password", L"")));
+        c.lowRes = ReadInt(p, sec, L"LowRes", 0) != 0;
+        c.path = ToUtf8(ReadStr(p, sec, L"Path", L""));
+        c.lens = std::clamp(int(ReadInt(p, sec, L"Lens", 0)), 0, 2);
+        s.ipCams.push_back(c);
+    }
     s.ptzSpeed = std::clamp(int(ReadInt(p, kIpCam, L"Speed", 2)), 0, 2);
-    s.ipLens = std::clamp(int(ReadInt(p, kIpCam, L"Lens", 0)), 0, 2);
     // Streams: "slot|video id|title".
     const int streams = std::min(ReadInt(p, kStreams, L"Count", 0), kMaxStreams);
     for (int i = 0; i < streams; i++) {
@@ -215,15 +225,22 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kPerf, L"Order", std::wstring(order.begin(), order.end()));
     WriteStr(p, kPerf, L"Background", std::to_wstring(s.perf.background));
     WriteStr(p, kPerf, L"Bars", s.perf.bars ? L"1" : L"0");
-    WriteStr(p, kIpCam, L"Enabled", s.ipCam.enabled ? L"1" : L"0");
-    WriteStr(p, kIpCam, L"Host", FromUtf8(s.ipCam.host));
-    WriteStr(p, kIpCam, L"Port", std::to_wstring(s.ipCam.port));
-    WriteStr(p, kIpCam, L"User", FromUtf8(s.ipCam.user));
-    WriteStr(p, kIpCam, L"Password", Protect(FromUtf8(s.ipCam.password)));
-    WriteStr(p, kIpCam, L"LowRes", s.ipCam.lowRes ? L"1" : L"0");
-    WriteStr(p, kIpCam, L"Path", FromUtf8(s.ipCam.path));
+    for (int slot = 0; slot < kMaxIpCameras; slot++) {
+        const std::wstring section = IpSection(slot);
+        const wchar_t* sec = section.c_str();
+        const IpCamConfig* c = FindIpCam(s, kIpCamera + slot);
+        if (!c) { WritePrivateProfileStringW(sec, nullptr, nullptr, p.c_str()); continue; }
+        WriteStr(p, sec, L"Name", FromUtf8(c->name));
+        WriteStr(p, sec, L"Enabled", c->enabled ? L"1" : L"0");
+        WriteStr(p, sec, L"Host", FromUtf8(c->host));
+        WriteStr(p, sec, L"Port", std::to_wstring(c->port));
+        WriteStr(p, sec, L"User", FromUtf8(c->user));
+        WriteStr(p, sec, L"Password", Protect(FromUtf8(c->password)));
+        WriteStr(p, sec, L"LowRes", c->lowRes ? L"1" : L"0");
+        WriteStr(p, sec, L"Path", FromUtf8(c->path));
+        WriteStr(p, sec, L"Lens", std::to_wstring(c->lens));
+    }
     WriteStr(p, kIpCam, L"Speed", std::to_wstring(s.ptzSpeed));
-    WriteStr(p, kIpCam, L"Lens", std::to_wstring(s.ipLens));
     WritePrivateProfileStringW(kStreams, nullptr, nullptr, p.c_str());
     if (!s.streams.empty()) WriteStr(p, kStreams, L"Count", std::to_wstring(s.streams.size()));
     for (size_t i = 0; i < s.streams.size(); i++)
@@ -256,9 +273,16 @@ void PruneStreams(AppSettings& s) {
     s.streams.erase(std::remove_if(s.streams.begin(), s.streams.end(), [&](const StreamConfig& c) { return !placed(c); }), s.streams.end());
 }
 
+IpCamConfig* FindIpCam(AppSettings& s, int channel) {
+    for (auto& c : s.ipCams) if (c.channel == channel) return &c;
+    return nullptr;
+}
+
+const IpCamConfig* FindIpCam(const AppSettings& s, int channel) { return FindIpCam(const_cast<AppSettings&>(s), channel); }
+
 std::vector<int> EnabledChannels(const AppSettings& s) {
     std::vector<int> v;
     for (int ch = 0; ch < s.dvr.channels; ch++) if (!s.dvr.disabled.count(ch)) v.push_back(ch);
-    if (s.ipCam.enabled) v.push_back(kIpCamera);
+    for (const auto& c : s.ipCams) if (c.Shown()) v.push_back(c.channel);
     return v;
 }

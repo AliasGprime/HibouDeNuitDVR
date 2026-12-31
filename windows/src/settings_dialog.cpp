@@ -3,6 +3,7 @@
 
 #include <commctrl.h>
 #include <commdlg.h>
+#include <functional>
 #include <vector>
 
 namespace {
@@ -458,15 +459,42 @@ bool ShowPerfDialog(HWND owner, PerfConfig& config) {
 
 namespace {
 
-struct IpCamDialogState { bool done = false, ok = false; };
+enum { ID_IP_KIND = 507, ID_IP_REMOVE = 508 };
+
+struct IpCamDialogState {
+    bool done = false;
+    IpCamAnswer answer = IpCamAnswer::Cancel;
+    HWND host = nullptr;
+    std::function<void()> onKind;
+};
+
+const wchar_t* IpCamNote(IpCamKind kind) {
+    switch (kind) {
+    case IpCamKind::Tapo: return L"Tape le compte créé dans la caméra elle-même, pas celui de TP-Link.";
+    case IpCamKind::XiongMai: return L"Le mot de passe est celui de la caméra elle-même, pas forcément celui du compte de l'application du fabricant.";
+    default: return L"Le chemin RTSP est donné par le fabricant. Par exemple : /live/ch0";
+    }
+}
 
 LRESULT CALLBACK IpCamProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<IpCamDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
-    } else if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
-        st->ok = LOWORD(wp) == IDOK;
+    } else if (msg == WM_COMMAND && LOWORD(wp) == IDOK) {
+        if (Text(st->host).find_first_not_of(L" \t") == std::wstring::npos) {
+            MessageBoxW(hwnd, L"Il manque l'adresse de la caméra. Par exemple : 192.168.1.50", L"Caméra IP", MB_ICONWARNING);
+            SetFocus(st->host);
+            return 0;
+        }
+        st->answer = IpCamAnswer::Save;
         st->done = true;
+        return 0;
+    } else if (msg == WM_COMMAND && (LOWORD(wp) == IDCANCEL || LOWORD(wp) == ID_IP_REMOVE)) {
+        st->answer = LOWORD(wp) == IDCANCEL ? IpCamAnswer::Cancel : IpCamAnswer::Remove;
+        st->done = true;
+        return 0;
+    } else if (msg == WM_COMMAND && LOWORD(wp) == ID_IP_KIND && HIWORD(wp) == CBN_SELCHANGE) {
+        st->onKind();
         return 0;
     } else if (msg == WM_CLOSE) {
         st->done = true;
@@ -483,7 +511,7 @@ std::string Trimmed(std::wstring s) {
 
 }  // namespace
 
-bool ShowIpCamDialog(HWND owner, IpCamConfig& config) {
+IpCamAnswer ShowIpCamDialog(HWND owner, IpCamConfig& config, bool isNew) {
     static bool registered = false;
     HINSTANCE inst = GetModuleHandleW(nullptr);
     if (!registered) {
@@ -505,13 +533,13 @@ bool ShowIpCamDialog(HWND owner, IpCamConfig& config) {
     IpCamDialogState st;
     DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     const int width = S(380), margin = S(16), rowH = S(26), fieldH = S(50), noteH = S(50), bw = S(100), bh = S(28);
-    const int height = margin + rowH + S(6) + 5 * fieldH + rowH + S(6) + noteH + S(8) + bh + margin;
+    const int height = margin + 6 * fieldH + 2 * rowH + S(6) + noteH + S(8) + bh + margin;
     RECT r = {0, 0, width, height};
     AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_DLGMODALFRAME, dpi);
     RECT ro;
     if (owner) GetWindowRect(owner, &ro); else SystemParametersInfoW(SPI_GETWORKAREA, 0, &ro, 0);
     int w = r.right - r.left, h = r.bottom - r.top;
-    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HibouIpCam", L"Caméra IP", style,
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HibouIpCam", isNew ? L"Ajouter une caméra IP" : L"Caméra IP", style,
                                 ro.left + (ro.right - ro.left - w) / 2, ro.top + (ro.bottom - ro.top - h) / 2, w, h,
                                 owner, nullptr, inst, &st);
     int y = margin;
@@ -533,26 +561,50 @@ bool ShowIpCamDialog(HWND owner, IpCamConfig& config) {
         y += fieldH - S(18);
         return c;
     };
-    // First opening: ticked already, since filling the form is meant to show the camera.
-    HWND enabled = check(L"Afficher une caméra IP du réseau local", 500, config.enabled || config.host.empty());
-    y += S(6);
-    HWND host = field(L"Adresse IP ou nom", 501, FromUtf8(config.host), 0);
-    HWND port = field(L"Port RTSP", 502, std::to_wstring(config.port), ES_NUMBER);
+    HWND name = field(L"Nom", 509, FromUtf8(config.name), 0);
+    SendMessageW(name, EM_SETCUEBANNER, TRUE, (LPARAM)L"Par exemple : Salon");
+    SendMessageW(name, EM_SETLIMITTEXT, 40, 0);
+    make(L"STATIC", L"Marque", 0, 557, margin, width - 2 * margin, S(18));
+    y += S(18);
+    HWND kind = make(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, ID_IP_KIND, margin, width - 2 * margin, S(120));
+    for (const wchar_t* k : {L"Tapo (TP-Link)", L"iCSee, XMEye", L"Autre marque"}) SendMessageW(kind, CB_ADDSTRING, 0, (LPARAM)k);
+    SendMessageW(kind, CB_SETCURSEL, WPARAM(config.Kind()), 0);
+    y += fieldH - S(18);
+    // The address and the port on the same line.
+    const int portW = S(70), hostW = width - 2 * margin - portW - S(8);
+    make(L"STATIC", L"Adresse IP ou nom", 0, 551, margin, hostW, S(18));
+    make(L"STATIC", L"Port", 0, 552, margin + hostW + S(8), portW, S(18));
+    y += S(18);
+    HWND host = make(L"EDIT", FromUtf8(config.host).c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 501, margin, hostW, S(24), WS_EX_CLIENTEDGE);
+    HWND port = make(L"EDIT", std::to_wstring(config.port).c_str(), WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER, 502, margin + hostW + S(8), portW, S(24), WS_EX_CLIENTEDGE);
+    y += fieldH - S(18);
     HWND user = field(L"Identifiant", 503, FromUtf8(config.user), 0);
     HWND pass = field(L"Mot de passe", 504, FromUtf8(config.password), ES_PASSWORD);
-    HWND path = field(L"Chemin RTSP (autres marques ; sinon laisser vide)", 505, FromUtf8(config.path), 0);
+    HWND path = field(L"Chemin RTSP (autre marque)", 505, config.Kind() == IpCamKind::Other ? FromUtf8(config.path) : L"", 0);
     HWND low = check(L"Image réduite (moins de travail pour l'ordinateur)", 506, config.lowRes);
+    HWND enabled = check(L"Afficher cette caméra", 500, config.enabled);
     y += S(6);
-    make(L"STATIC", L"Le mot de passe est celui de la caméra elle-même, pas forcément celui du compte de l'application du fabricant.",
-         0, 560, margin, width - 2 * margin, noteH);
+    HWND note = make(L"STATIC", L"", 0, 560, margin, width - 2 * margin, noteH);
     y += noteH + S(8);
     make(L"BUTTON", L"Enregistrer", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, width - margin - 2 * bw - S(8), bw, bh);
     make(L"BUTTON", L"Annuler", WS_TABSTOP, IDCANCEL, width - margin - bw, bw, bh);
+    if (!isNew) make(L"BUTTON", L"Retirer…", WS_TABSTOP, ID_IP_REMOVE, margin, bw, bh);
+    auto chosen = [&] { return IpCamKind(SendMessageW(kind, CB_GETCURSEL, 0, 0)); };
+    st.host = host;
+    st.onKind = [&] {
+        const IpCamKind k = chosen();
+        EnableWindow(path, k == IpCamKind::Other);
+        SetWindowTextW(note, IpCamNote(k));
+        // The account every iCSee camera comes with.
+        if (k == IpCamKind::XiongMai && Text(user).empty()) SetWindowTextW(user, L"admin");
+        else if (k == IpCamKind::Tapo && Text(user) == L"admin") SetWindowTextW(user, L"");
+    };
+    st.onKind();
 
     if (owner) EnableWindow(owner, FALSE);
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
-    SetFocus(host);
+    SetFocus(isNew ? name : host);
     MSG m;
     while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
         if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) { st.done = true; continue; }
@@ -561,21 +613,23 @@ bool ShowIpCamDialog(HWND owner, IpCamConfig& config) {
             DispatchMessageW(&m);
         }
     }
-    if (st.ok) {
+    if (st.answer == IpCamAnswer::Save) {
+        config.name = Trimmed(Text(name));
         config.host = Trimmed(Text(host));
-        config.enabled = SendMessageW(enabled, BM_GETCHECK, 0, 0) == BST_CHECKED && !config.host.empty();
+        config.enabled = SendMessageW(enabled, BM_GETCHECK, 0, 0) == BST_CHECKED;
         int n = _wtoi(Text(port).c_str());
         config.port = n > 0 && n < 65536 ? n : 554;
         config.user = Trimmed(Text(user));
         config.password = ToUtf8(Text(pass));
-        config.path = Trimmed(Text(path));
+        config.path = chosen() == IpCamKind::Tapo ? IpCamConfig::kTapoPath : chosen() == IpCamKind::XiongMai ? "" : Trimmed(Text(path));
+        if (chosen() == IpCamKind::Other && config.path.empty()) config.path = "/";
         config.lowRes = SendMessageW(low, BM_GETCHECK, 0, 0) == BST_CHECKED;
     }
     if (owner) EnableWindow(owner, TRUE);
     DestroyWindow(hwnd);
     DeleteObject(font);
     if (owner) SetForegroundWindow(owner);
-    return st.ok;
+    return st.answer;
 }
 
 // ---------------------------------------------------------------- one-line text prompt

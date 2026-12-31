@@ -8,14 +8,16 @@
 
 // Cell occupied by the "Performances" widget instead of a camera (Windows and Linux only).
 constexpr int kPerfWidget = 100;
-// Channel number of the IP camera, after the 16 possible DVR channels (Windows and Linux only).
+// Channel numbers of the IP cameras: kIpCamera + slot, after the 16 possible DVR channels. Same on Android.
 constexpr int kIpCamera = 16;
-constexpr int kMaxChannels = 17;
+constexpr int kMaxIpCameras = 16;
+constexpr int kMaxChannels = kIpCamera + kMaxIpCameras;
+inline bool IsIpCamera(int channel) { return channel >= kIpCamera && channel < kMaxChannels; }
 
 enum class Orientation { None = 0, Landscape = 1, Portrait = 2 };
 
 struct CameraCell {
-    int channel;     // 0-based DVR channel, kIpCamera or kPerfWidget
+    int channel;     // 0-based DVR channel, an IP camera, a stream or kPerfWidget
     int col, row;    // top-left cell
     int w, h;        // size in cells
 };

@@ -15,22 +15,25 @@
 
 struct AppSettings {
     DvrConfig dvr;
-    IpCamConfig ipCam;             // camera outside the DVR ([CameraIP] section)
+    std::vector<IpCamConfig> ipCams;   // cameras outside the DVR, by channel ([CameraIP], [CameraIP2]… sections)
     std::vector<StreamConfig> streams;   // videos from the Internet ([Streams] section)
     bool configured = false;
     bool checkUpdates = true;
     QString skippedVersion;        // "ignore this version" from the update prompt
     QByteArray geometry;           // QWidget::saveGeometry()
     bool focusDoubleClick = false; // show a camera alone on double-click instead of a single click
-    int ptzSpeed = 2;              // PtzSpeed: how the arrows turn the IP camera
-    int ipLens = 0;                // lens of the IP camera when last seen: 1 wide, 2 near, 0 not known
+    int ptzSpeed = 2;              // PtzSpeed: how the arrows turn an IP camera
     bool hideText = false;         // no camera names nor frame rates on the pictures
     PictureFormats formats = {};   // display format of each camera (4:3, 16:9, stretched…)
     LayoutSet layouts;             // camera layouts ([Layouts] section)
     PerfConfig perf;               // "Performances" widget ([Performances] section)
 };
 
-// Enabled cameras (0-based, kIpCamera last), in order.
+// The IP camera with this channel, nullptr if there is none.
+IpCamConfig* FindIpCam(AppSettings& s, int channel);
+const IpCamConfig* FindIpCam(const AppSettings& s, int channel);
+
+// Enabled cameras (0-based, the IP cameras last), in order.
 std::vector<int> EnabledChannels(const AppSettings& s);
 
 // What a layout can hold: the enabled cameras, then the streams.

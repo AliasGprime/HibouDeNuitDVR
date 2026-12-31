@@ -17,6 +17,7 @@ import kotlin.math.roundToInt
 class CameraTile(
     context: Context,
     channel: Int,
+    override val title: String,
     private val callbacks: Callbacks,
 ) : Tile(context, channel) {
 
@@ -28,9 +29,9 @@ class CameraTile(
     @Volatile var decoder: VideoDecoder? = null
         private set
 
-    var videoWidth = if (channel == IP_CAMERA) 1920 else 352
+    var videoWidth = if (isIpCamera(channel)) 1920 else 352
         private set
-    var videoHeight = if (channel == IP_CAMERA) 1080 else 240
+    var videoHeight = if (isIpCamera(channel)) 1080 else 240
         private set
     /** Size of the decoded pictures. */
     private var pictureWidth = videoWidth
@@ -45,8 +46,8 @@ class CameraTile(
     private var lastCount = 0L
     private var lastReceived = 0L
     private var decoderFailed = false
-    /** The IP camera is widescreen, and its video format is only known once connected. */
-    private val ip = channel == IP_CAMERA
+    /** The IP cameras are widescreen, and their video format is only known once connected. */
+    private val ip = isIpCamera(channel)
     private var forceSoftware = false
     /** True while the tile is on screen and able to show pictures. */
     var surfaceReady = false
@@ -70,8 +71,6 @@ class CameraTile(
     }
 
     private var widthScale = 1f
-
-    override val title get() = cameraName(context, channel)
 
     override fun showZoom() {
         surfaceView.scaleX = widthScale * zoom; surfaceView.scaleY = zoom
@@ -166,8 +165,5 @@ class CameraTile(
 
     companion object {
         const val DISPLAY_ASPECT = 4f / 3f
-
-        fun cameraName(context: Context, channel: Int): String =
-            if (channel == IP_CAMERA) context.getString(R.string.ip_camera) else context.getString(R.string.camera_label, channel + 1)
     }
 }

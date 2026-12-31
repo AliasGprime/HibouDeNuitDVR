@@ -38,8 +38,9 @@ namespace {
 
 enum MenuId {
     ID_SETTINGS = 1, ID_FULLSCREEN, ID_CHECK_UPDATES, ID_ABOUT, ID_QUIT, ID_EDIT_LAYOUT,
-    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_IPCAM_SETTINGS, ID_ADD_STREAM, ID_REFRESH_STREAM,
+    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_ADD_IPCAM, ID_ADD_STREAM, ID_REFRESH_STREAM,
     ID_LAYOUT_BASE = 1000,   // + layout index
+    ID_IPCAM_BASE = 4000,    // + channel: settings of that IP camera
     ID_FORMAT_BASE = 3000,   // + (channel + 1) * kPictureFormats + format; channel -1 = all
     ID_ADD_CAMERA = 2000,    // + channel (or kPerfWidget)
 };
@@ -62,8 +63,16 @@ struct Tile {
 };
 
 std::wstring TileName(int channel) {
-    if (channel == kIpCamera) return L"Caméra IP";
     return channel == kPerfWidget ? L"Performances" : L"Caméra " + std::to_wstring(channel + 1);
+}
+
+// A name typed by the user, for a menu: "&" underlines a letter there and a tab starts the shortcut column.
+std::wstring MenuText(std::wstring s) {
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == L'\t') s[i] = L' ';
+        else if (s[i] == L'&') s.insert(i++, 1, L'&');
+    }
+    return s;
 }
 
 D2D1_RECT_F ToF(const RECT& r) { return {float(r.left), float(r.top), float(r.right), float(r.bottom)}; }
@@ -95,19 +104,22 @@ private:
     void ApplyLayout();
     void OpenSettings();
     void OpenPerfSettings();
-    void OpenIpCamSettings();
+    void OpenIpCam(int channel);                  // its settings
+    void AddIpCam(int col = -1, int row = -1);    // -1: first free cell
+    bool AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew);
+    void ApplySettings(const AppSettings& edited);
     void ToggleFocus(int channel);
     PictureSize FitTile(int channel, double w, double h) const;
     bool CanZoomView() const;
     void ZoomView(double factor, POINT at);
     void ZoomViewStep(double factor);  // around the middle
     void DragView(POINT pt);
-    bool PtzShown() const { return ptz_ && focused_ == kIpCamera && !editing_; }
+    bool PtzShown() const { return Ptz() && !editing_; }
     PtzMove PtzAt(POINT pt);           // on-screen button under the mouse
     void NextPtzSpeed();
     void SetLens(PtzMove lens);
     void SaveLens();
-    void PtzHold(PtzMove move);        // turns the IP camera until PtzHold(None)
+    void PtzHold(PtzMove move);        // turns the camera shown alone until PtzHold(None)
 
     // layouts
     CameraLayout& Layout() { return settings_.layouts.Current(); }
@@ -167,8 +179,16 @@ private:
     AppSettings settings_;
     std::unique_ptr<DvrClient> client_;
     std::array<std::unique_ptr<VideoChannel>, kMaxChannels> channels_;
-    std::unique_ptr<RtspClient> ipCam_;  // feeds channels_[kIpCamera]; declared after it: stopped first
-    std::unique_ptr<PtzClient> ptz_;     // turns and zooms the IP camera (XiongMai only)
+    struct IpCam {
+        std::unique_ptr<RtspClient> client;   // feeds its channel
+        std::unique_ptr<PtzClient> ptz;       // turns it and changes its lens (XiongMai only)
+        std::wstring status;                  // shown in its cell, empty = playing
+        std::wstring error;                   // of the last move
+    };
+    std::array<IpCam, kMaxIpCameras> ipCams_;   // by slot; declared after channels_: stopped first
+    IpCam& Ip(int channel) { return ipCams_[size_t(channel - kIpCamera)]; }
+    PtzClient* Ptz() const { return IsIpCamera(focused_) ? ipCams_[size_t(focused_ - kIpCamera)].ptz.get() : nullptr; }   // of the camera shown alone
+    PtzClient* turning_ = nullptr;     // camera that PtzHold is turning
     PtzMove ptzHeld_ = PtzMove::None;
     ULONGLONG ptzHeldAt_ = 0;
     WPARAM ptzKey_ = 0;                // key holding the move, 0 = mouse
@@ -197,8 +217,6 @@ private:
 
     std::mutex stateLock_;
     std::wstring stateMsg_;
-    std::wstring ptzError_;
-    std::wstring ipStatus_;    // shown in the IP camera's cell, empty = playing
     std::wstring status_;      // connection status overlay, empty = hidden
 
     bool fullscreen_ = false;
@@ -226,31 +244,33 @@ void App::StartStreaming() {
     status_.clear();
     streaming_.clear();
     client_ = std::make_unique<DvrClient>(settings_.dvr, this);
-    if (settings_.ipCam.enabled) {
-        ipCam_ = std::make_unique<RtspClient>(
-            settings_.ipCam,
-            [this](RtspClient::State state, const std::string& message) {
+    for (const IpCamConfig& config : settings_.ipCams) {
+        if (!config.Shown()) continue;
+        IpCam& cam = Ip(config.channel);
+        cam.client = std::make_unique<RtspClient>(
+            config,
+            [this, &cam](RtspClient::State state, const std::string& message) {
                 {
                     std::lock_guard<std::mutex> g(stateLock_);
-                    ipStatus_ = state == RtspClient::State::Connected ? L"" : state == RtspClient::State::Connecting && !ipStatus_.empty() ? ipStatus_
-                              : state == RtspClient::State::Connecting ? L"Connexion…" : FromUtf8(message);
+                    if (state == RtspClient::State::Connected) cam.status.clear();
+                    else if (state != RtspClient::State::Connecting) cam.status = FromUtf8(message);
+                    else if (cam.status.empty()) cam.status = L"Connexion…";
                 }
                 PostMessageW(hwnd_, WM_APP_REDRAW, 0, 0);
             },
-            [this](std::vector<uint8_t>&& data, bool keyFrame, bool h265) {
-                channels_[kIpCamera]->Submit(std::move(data), keyFrame, h265);
+            [this, ch = config.channel](std::vector<uint8_t>&& data, bool keyFrame, bool h265) {
+                channels_[ch]->Submit(std::move(data), keyFrame, h265);
             });
-    }
-    if (settings_.ipCam.enabled && settings_.ipCam.path.empty()) {
-        ptz_ = std::make_unique<PtzClient>(settings_.ipCam, [this](const std::string& error) {
+        if (config.Kind() != IpCamKind::XiongMai) continue;
+        cam.ptz = std::make_unique<PtzClient>(config, [this, &cam](const std::string& error) {
             {
                 std::lock_guard<std::mutex> g(stateLock_);
-                ptzError_ = FromUtf8(error);
+                cam.error = FromUtf8(error);
             }
             PostMessageW(hwnd_, WM_APP_REDRAW, 0, 0);
         });
-        ptz_->SetSpeed(settings_.ptzSpeed);
-        ptz_->Known(settings_.ipLens == 1 ? PtzMove::Wide : settings_.ipLens == 2 ? PtzMove::Near : PtzMove::None);
+        cam.ptz->SetSpeed(settings_.ptzSpeed);
+        cam.ptz->Known(config.lens == 1 ? PtzMove::Wide : config.lens == 2 ? PtzMove::Near : PtzMove::None);
     }
     ApplyLayout();
     client_->Start();
@@ -261,10 +281,12 @@ void App::StopStreaming() {
     client_.reset();
     PtzHold(PtzMove::None);
     SaveLens();
-    ptz_.reset();
-    ptzError_.clear();
-    ipCam_.reset();
-    ipStatus_.clear();
+    for (auto& c : ipCams_) {
+        c.ptz.reset();
+        c.client.reset();
+        c.status.clear();
+        c.error.clear();
+    }
     for (auto& c : channels_) c.reset();
     for (auto& t : tiles_) { t.bitmap.Reset(); t.scratch.clear(); t.fps = t.rxFps = 0; }
     streaming_.clear();
@@ -287,13 +309,13 @@ void App::ApplyLayout() {
     if (client_) {
         for (int ch : streaming_) {
             if (want.count(ch)) continue;
-            if (ch == kIpCamera) ipCam_->Stop();
+            if (IsIpCamera(ch)) Ip(ch).client->Stop();
             else client_->StopChannel(ch);
         }
         for (int ch : want) {
             if (streaming_.count(ch)) continue;
             channels_[ch]->Reset();
-            if (ch == kIpCamera) ipCam_->Start();
+            if (IsIpCamera(ch)) Ip(ch).client->Start();
             else client_->StartChannel(ch);  // starts with a key frame right away
         }
         streaming_ = want;
@@ -305,10 +327,7 @@ void App::OpenSettings() {
     AppSettings edited = settings_;
     if (!ShowSettingsDialog(hwnd_, edited)) return;
     UpdateLayouts(settings_, edited);
-    StopStreaming();
-    settings_ = edited;
-    SaveSettings(settings_);
-    StartStreaming();
+    ApplySettings(edited);
 }
 
 void App::OpenPerfSettings() {
@@ -319,15 +338,66 @@ void App::OpenPerfSettings() {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void App::OpenIpCamSettings() {
-    AppSettings edited = settings_;
-    if (!ShowIpCamDialog(hwnd_, edited.ipCam)) return;
-    if (edited.ipCam.host != settings_.ipCam.host) edited.ipLens = settings_.ipLens = 0;
-    UpdateLayouts(settings_, edited);
+void App::ApplySettings(const AppSettings& edited) {
     StopStreaming();
     settings_ = edited;
     SaveSettings(settings_);
     StartStreaming();
+}
+
+// Window with the settings of an IP camera; true if `edited` now holds them.
+bool App::AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew) {
+    const int channel = config.channel;
+    const std::string host = config.host;
+    const IpCamAnswer answer = ShowIpCamDialog(hwnd_, config, isNew);
+    if (answer == IpCamAnswer::Cancel) return false;
+    IpCamConfig* old = FindIpCam(edited, channel);
+    if (answer == IpCamAnswer::Remove) {
+        const std::wstring q = L"Retirer « " + NameOf(channel) + L" » de l'application ?";
+        if (MessageBoxW(hwnd_, q.c_str(), APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
+        edited.formats[channel] = 0;
+        if (old) edited.ipCams.erase(edited.ipCams.begin() + (old - edited.ipCams.data()));
+        return true;
+    }
+    if (config.host != host) config.lens = 0;
+    if (old) *old = config;
+    else edited.ipCams.push_back(config);
+    std::sort(edited.ipCams.begin(), edited.ipCams.end(), [](const IpCamConfig& a, const IpCamConfig& b) { return a.channel < b.channel; });
+    return true;
+}
+
+void App::OpenIpCam(int channel) {
+    const IpCamConfig* config = FindIpCam(settings_, channel);
+    AppSettings edited = settings_;
+    if (!config || !AskIpCam(edited, *config, false)) return;
+    // The lens may have been noted while the window was open.
+    if (IpCamConfig* now = FindIpCam(edited, channel); now && now->host == config->host) now->lens = config->lens;
+    UpdateLayouts(settings_, edited);
+    ApplySettings(edited);
+}
+
+void App::AddIpCam(int col, int row) {
+    IpCamConfig config;
+    config.channel = kIpCamera;
+    while (FindIpCam(settings_, config.channel)) config.channel++;
+    if (!IsIpCamera(config.channel)) {
+        MessageBoxW(hwnd_, L"Il n'y a plus de place pour une caméra IP de plus.", APP_NAME, MB_ICONWARNING);
+        return;
+    }
+    config.enabled = true;
+    config.path = IpCamConfig::kTapoPath;
+    config.user.clear();
+    AppSettings edited = settings_;
+    if (!AskIpCam(edited, config, true)) return;
+    const CameraCell cell = {config.channel, col, row, 1, 1};
+    CameraLayout& l = edited.layouts.Current();
+    const bool chosen = col >= 0 && FindIpCam(edited, config.channel)->Shown() && l.Fits(cell);
+    UpdateLayouts(settings_, edited);
+    if (chosen) {                      // in this layout, the cell that was clicked instead of the first free one
+        l = settings_.layouts.Current();
+        l.cells.push_back(cell);
+    }
+    ApplySettings(edited);
 }
 
 void App::ToggleFocus(int channel) {
@@ -346,8 +416,8 @@ PictureSize App::FitTile(int channel, double w, double h) const {
     if (IsStream(channel)) return FitPicture(0, 16.0 / 9, w, h);
     const Tile& t = tiles_[channel];
     // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
-    // The IP camera is 16:9, also when its small stream is squeezed into a 4:3 frame (704x480).
-    const double ratio = channel != kIpCamera ? 4.0 / 3 : t.picH > 0 && t.picW > 720 ? double(t.picW) / t.picH : 16.0 / 9;
+    // The IP cameras are 16:9, also when their small stream is squeezed into a 4:3 frame (704x480).
+    const double ratio = !IsIpCamera(channel) ? 4.0 / 3 : t.picH > 0 && t.picW > 720 ? double(t.picW) / t.picH : 16.0 / 9;
     return FitPicture(settings_.formats[channel], ratio, w, h);
 }
 
@@ -390,7 +460,7 @@ PtzMove App::PtzAt(POINT pt) {
 // Fast, slow, fine, then fast again.
 void App::NextPtzSpeed() {
     settings_.ptzSpeed = (settings_.ptzSpeed + kPtzSpeeds - 1) % kPtzSpeeds;
-    if (ptz_) ptz_->SetSpeed(settings_.ptzSpeed);
+    for (auto& c : ipCams_) if (c.ptz) c.ptz->SetSpeed(settings_.ptzSpeed);
     SaveSettings(settings_);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -408,23 +478,29 @@ void App::PtzHold(PtzMove move) {
     } else {
         KillTimer(hwnd_, 2);
     }
-    if (ptz_) ptz_->Move(zoom ? PtzMove::None : move);
+    // The camera that was turning is the one to stop: another tile may be on screen by now.
+    if (turning_) turning_->Move(PtzMove::None);
+    turning_ = zoom || move == PtzMove::None ? nullptr : Ptz();
+    if (turning_) turning_->Move(move);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 // Remembers the lens for the next time, once it is in place (not known while it changes).
 void App::SaveLens() {
-    if (!ptz_) return;
-    const PtzMove lens = ptz_->Changing() ? PtzMove::None : ptz_->Lens();
-    const int now = lens == PtzMove::Wide ? 1 : lens == PtzMove::Near ? 2 : 0;
-    if (now == settings_.ipLens) return;
-    settings_.ipLens = now;
-    SaveSettings(settings_);
+    bool changed = false;
+    for (auto& c : settings_.ipCams) {
+        const PtzClient* ptz = Ip(c.channel).ptz.get();
+        if (!ptz) continue;
+        const PtzMove lens = ptz->Changing() ? PtzMove::None : ptz->Lens();
+        const int now = lens == PtzMove::Wide ? 1 : lens == PtzMove::Near ? 2 : 0;
+        if (now != c.lens) { c.lens = now; changed = true; }
+    }
+    if (changed) SaveSettings(settings_);
 }
 
 void App::SetLens(PtzMove lens) {
-    if (!ptz_) return;
-    ptz_->Lens(lens);
+    if (!Ptz()) return;
+    Ptz()->Lens(lens);
     SaveLens();
     ptzMouseAt_ = GetTickCount64();
     view_ = {};                                  // another picture: start from the whole of it
@@ -551,11 +627,12 @@ void App::AddCameraMenu(int col, int row) {
     int n = 0;
     for (int ch : PlacedChannels(settings_)) {
         if (Layout().Find(ch)) continue;
-        AppendMenuW(m, MF_STRING, ID_ADD_CAMERA + ch, NameOf(ch).c_str());
+        AppendMenuW(m, MF_STRING, ID_ADD_CAMERA + ch, MenuText(NameOf(ch)).c_str());
         n++;
     }
     if (n == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Toutes les caméras sont déjà placées");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_ADD_IPCAM, L"Nouvelle caméra IP…");
     AppendMenuW(m, MF_STRING, ID_ADD_STREAM, L"Stream live (YouTube, Angelcam)…");
     if (!Layout().Find(kPerfWidget)) {
         AppendMenuW(m, MF_STRING, ID_ADD_CAMERA + kPerfWidget, L"Widget « Performances »");
@@ -566,6 +643,8 @@ void App::AddCameraMenu(int col, int row) {
     DestroyMenu(m);
     if (cmd == ID_ADD_STREAM) {
         AddStream(col, row);
+    } else if (cmd == ID_ADD_IPCAM) {
+        AddIpCam(col, row);
     } else if (cmd >= ID_ADD_CAMERA && cmd < ID_ADD_CAMERA + kStreamBase + kMaxStreams) {
         if (cmd == ID_ADD_CAMERA + kPerfWidget) settings_.perf.enabled = true;
         Layout().cells.push_back({cmd - ID_ADD_CAMERA, col, row, 1, 1});
@@ -635,6 +714,11 @@ void DrawShadowText(ID2D1RenderTarget* rt, const std::wstring& s, IDWriteTextFor
                     ID2D1Brush* fg, ID2D1Brush* shadow, float off);
 
 std::wstring App::NameOf(int channel) const {
+    if (IsIpCamera(channel)) {
+        const IpCamConfig* c = FindIpCam(settings_, channel);
+        if (c && !c->name.empty()) return FromUtf8(c->name);
+        return channel == kIpCamera ? L"Caméra IP" : L"Caméra IP " + std::to_wstring(channel - kIpCamera + 1);
+    }
     if (!IsStream(channel)) return TileName(channel);
     for (const auto& s : settings_.streams)
         if (s.channel == channel && !s.title.empty()) return s.title.size() > 60 ? s.title.substr(0, 59) + L"…" : s.title;
@@ -1044,9 +1128,9 @@ void App::DrawTile(int channel, const D2D1_RECT_F& r) {
         else if (client_) fps = std::to_wstring(t.fps) + L" i/s";
         DrawShadowText(rt_.Get(), fps, fpsFmt_.Get(), labelRect, fpsBrush, shadow_.Get(), Dp(1));
     }
-    if (channel == kIpCamera) {
+    if (IsIpCamera(channel)) {
         std::wstring s;
-        { std::lock_guard<std::mutex> g(stateLock_); s = ipStatus_; }
+        { std::lock_guard<std::mutex> g(stateLock_); s = Ip(channel).status; }
         if (!s.empty()) DrawShadowText(rt_.Get(), s, toolFmt_.Get(), r, white_.Get(), shadow_.Get(), Dp(1));
     }
     rt_->PopAxisAlignedClip();
@@ -1142,15 +1226,15 @@ void App::DrawEditOverlay() {
 void App::DrawPtz() {
     RECT rc = Client();
     std::wstring error;
-    { std::lock_guard<std::mutex> g(stateLock_); error = ptzError_; }
-    if (ptzHeld_ == PtzMove::None && error.empty() && !ptz_->Changing() && GetTickCount64() - ptzMouseAt_ > 4000) return;
+    { std::lock_guard<std::mutex> g(stateLock_); error = Ip(focused_).error; }
+    if (ptzHeld_ == PtzMove::None && error.empty() && !Ptz()->Changing() && GetTickCount64() - ptzMouseAt_ > 4000) return;
     float top = float(rc.bottom);
     for (const auto& b : PtzButtons(float(rc.right), float(rc.bottom), Dp(1))) {
         const wchar_t* glyph = b.move == PtzMove::Up ? L"\xE70E" : b.move == PtzMove::Down ? L"\xE70D"
                              : b.move == PtzMove::Left ? L"\xE76B" : b.move == PtzMove::Right ? L"\xE76C"
                              : b.move == PtzMove::ZoomIn ? L"\xE710" : L"\xE738";
         D2D1_RECT_F r = {b.x, b.y, b.x + b.size, b.y + b.size};
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(r, Dp(6), Dp(6)), b.move == ptzHeld_ || b.move == ptz_->Lens() ? accent_.Get() : panel_.Get());
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(r, Dp(6), Dp(6)), b.move == ptzHeld_ || b.move == Ptz()->Lens() ? accent_.Get() : panel_.Get());
         if (b.move == PtzMove::Speed) {
             const std::wstring name = settings_.ptzSpeed == kPtzFine ? L"Fin" : settings_.ptzSpeed == kPtzSlow ? L"Lent" : L"Rapide";
             rt_->DrawText(name.c_str(), UINT32(name.size()), hintFmt_.Get(), r, white_.Get());
@@ -1164,7 +1248,7 @@ void App::DrawPtz() {
     if (!error.empty())
         DrawShadowText(rt_.Get(), L"Déplacement impossible : " + error, labelFmt_.Get(),
                        {Dp(14), top - Dp(28), float(rc.right), top}, red_.Get(), shadow_.Get(), Dp(1));
-    else if (ptz_->Changing())
+    else if (Ptz()->Changing())
         DrawShadowText(rt_.Get(), L"Changement de lentille…", labelFmt_.Get(),
                        {Dp(14), top - Dp(28), float(rc.right), top}, white_.Get(), shadow_.Get(), Dp(1));
 }
@@ -1187,7 +1271,8 @@ void App::Render() {
         for (const auto& c : Layout().cells) DrawTile(c.channel, CellRect(c.col, c.row, c.w, c.h));
     }
     if (editing_) DrawEditOverlay();
-    if (ptz_) ptz_->Ready(PtzShown());   // logged in while the arrows are available
+    for (auto& c : ipCams_)
+        if (c.ptz) c.ptz->Ready(PtzShown() && c.ptz.get() == Ptz());   // logged in while the arrows are available
     if (PtzShown()) DrawPtz();
 
     std::wstring status = status_;
@@ -1259,7 +1344,8 @@ void App::ShowMenu(POINT pt, int channel) {
     };
     if (focused_ >= 0) channel = focused_;
     if (channel >= 0 && channel < kMaxChannels) {
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)formatMenu(channel), (L"Format de l'image : " + NameOf(channel)).c_str());
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)formatMenu(channel), (L"Format de l'image : " + MenuText(NameOf(channel))).c_str());
+        if (IsIpCamera(channel)) AppendMenuW(m, MF_STRING, ID_IPCAM_BASE + channel, (L"Réglages : " + MenuText(NameOf(channel)) + L"…").c_str());
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
     if (IsStream(channel) && streams_) {
@@ -1281,12 +1367,17 @@ void App::ShowMenu(POINT pt, int channel) {
         HMENU formats = CreatePopupMenu();
         AppendMenuW(formats, MF_POPUP, (UINT_PTR)formatMenu(-1), L"Toutes les caméras");
         AppendMenuW(formats, MF_SEPARATOR, 0, nullptr);
-        for (int ch : cameras) AppendMenuW(formats, MF_POPUP, (UINT_PTR)formatMenu(ch), NameOf(ch).c_str());
+        for (int ch : cameras) AppendMenuW(formats, MF_POPUP, (UINT_PTR)formatMenu(ch), MenuText(NameOf(ch)).c_str());
         AppendMenuW(m, MF_POPUP, (UINT_PTR)formats, L"Format des images");
     }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Réglages…");
-    AppendMenuW(m, MF_STRING, ID_IPCAM_SETTINGS, L"Caméra IP…");
+    HMENU ips = CreatePopupMenu();
+    for (const auto& c : settings_.ipCams)
+        AppendMenuW(ips, MF_STRING, ID_IPCAM_BASE + c.channel, (MenuText(NameOf(c.channel)) + (c.Shown() ? L"…" : L" (masquée)…")).c_str());
+    if (!settings_.ipCams.empty()) AppendMenuW(ips, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(ips, MF_STRING, ID_ADD_IPCAM, L"Ajouter une caméra IP…");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)ips, L"Caméras IP");
     AppendMenuW(m, MF_STRING, ID_ADD_STREAM, L"Ajouter un stream live…");
     if (settings_.perf.enabled) AppendMenuW(m, MF_STRING, ID_PERF_SETTINGS, L"Widget Performances…");
     AppendMenuW(m, MF_STRING | (fullscreen_ ? MF_CHECKED : 0), ID_FULLSCREEN, L"Plein écran\tF11");
@@ -1302,12 +1393,13 @@ void App::ShowMenu(POINT pt, int channel) {
         SetFormat(n / kPictureFormats - 1, n % kPictureFormats);
         return;
     }
+    if (cmd >= ID_IPCAM_BASE + kIpCamera && cmd < ID_IPCAM_BASE + kMaxChannels) { OpenIpCam(cmd - ID_IPCAM_BASE); return; }
     if (cmd >= ID_LAYOUT_BASE && cmd < ID_LAYOUT_BASE + int(ls.size())) { SelectLayout(cmd - ID_LAYOUT_BASE); return; }
     switch (cmd) {
     case ID_NEW_LAYOUT: NewLayout(); break;
     case ID_EDIT_LAYOUT: SetEditing(!editing_); break;
     case ID_SETTINGS: OpenSettings(); break;
-    case ID_IPCAM_SETTINGS: OpenIpCamSettings(); break;
+    case ID_ADD_IPCAM: AddIpCam(); break;
     case ID_ADD_STREAM: AddStream(); break;
     case ID_REFRESH_STREAM:
         if (streams_) { streams_->Refresh(channel); UpdateStreams(); InvalidateRect(hwnd_, nullptr, FALSE); }
@@ -1577,7 +1669,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
                       : wp == VK_RIGHT ? PtzMove::Right : wp == VK_ADD || wp == VK_OEM_PLUS ? PtzMove::ZoomIn
                       : wp == VK_SUBTRACT || wp == VK_OEM_MINUS ? PtzMove::ZoomOut : PtzMove::None;
             if (!PtzShown() && m != PtzMove::ZoomIn && m != PtzMove::ZoomOut) return 0;   // the others only have the zoom
-            if (wp == 'L') SetLens(ptz_->Lens() == PtzMove::Near ? PtzMove::Wide : PtzMove::Near);
+            if (wp == 'L') SetLens(Ptz()->Lens() == PtzMove::Near ? PtzMove::Wide : PtzMove::Near);
             if (wp == 'V') { ptzMouseAt_ = GetTickCount64(); NextPtzSpeed(); }   // the button shows the result
             if (m != PtzMove::None) { ptzKey_ = wp; PtzHold(m); }
         }
