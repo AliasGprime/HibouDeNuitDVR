@@ -2,6 +2,7 @@ package net.dvrlive
 
 import android.content.Context
 import android.graphics.Color
+import android.os.Build
 import android.view.Gravity
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -43,6 +44,15 @@ class CameraTile(
             decoder?.crop = value.crop
             surfaceView.requestLayout()
         }
+    var pictureTurn = PictureTurn.NONE
+        set(value) {
+            if (field == value) return
+            field = value
+            resetZoom()
+            surfaceView.requestLayout()
+            // Only taken by a new decoder.
+            if (surfaceReady) decoder?.let { openDecoder(surfaceView.holder, it.h265) }
+        }
     private var lastCount = 0L
     private var lastReceived = 0L
     private var decoderFailed = false
@@ -59,10 +69,19 @@ class CameraTile(
             val h = MeasureSpec.getSize(heightMeasureSpec)
             // Analog 4:3 cameras sent in a CIF frame: display at 4:3.
             val aspect = if (ip) 16f / 9f else DISPLAY_ASPECT
-            val (bw, bh) = pictureFormat.box(aspect, w.toFloat(), h.toFloat())
+            val sideways = pictureTurn.sideways
+            val (bw, bh) = if (sideways) pictureFormat.box(aspect, h.toFloat(), w.toFloat()).let { it.second to it.first }
+                           else pictureFormat.box(aspect, w.toFloat(), h.toFloat())
             // When the edges are cut, the system assumes square pixels, which these pictures do not
             // always have (352x240 shown at 4:3): measured as if they were, then scaled to the right width.
-            val k = if (pictureFormat.crop) aspect * pictureHeight / pictureWidth else 1f
+            val square = aspect * pictureHeight / pictureWidth
+            val k = when {
+                !pictureFormat.crop -> 1f
+                !sideways -> square
+                // Since Android 12 the edges are cut before the picture is turned, to the shape of the view as it is.
+                Build.VERSION.SDK_INT >= 31 -> bw / bh * (bw / bh) * square
+                else -> 1 / square
+            }
             widthScale = k
             boxWidth = bw; boxHeight = bh
             setMeasuredDimension((bw / k).roundToInt(), bh.roundToInt())
@@ -111,7 +130,7 @@ class CameraTile(
     private fun openDecoder(holder: SurfaceHolder, h265: Boolean = false, restart: Boolean = true) {
         decoder?.release()
         decoder = try {
-            VideoDecoder(holder.surface, videoWidth, videoHeight, forceSoftware, h265, pictureFormat.crop,
+            VideoDecoder(holder.surface, videoWidth, videoHeight, forceSoftware, h265, pictureFormat.crop, pictureTurn.degrees,
                 { w, h -> post { setPictureSize(w, h) } }) { failed ->
                 // Hardware decoder failed after starting (out of resources): retry in software.
                 post {

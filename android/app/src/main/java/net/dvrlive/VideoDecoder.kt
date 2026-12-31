@@ -22,6 +22,8 @@ class VideoDecoder(
     forceSoftware: Boolean = false,
     val h265: Boolean = false,
     crop: Boolean = false,
+    /** Turns the picture clockwise. */
+    degrees: Int = 0,
     /** Size of the decoded pictures (called on the decoder thread). */
     private val onSize: ((Int, Int) -> Unit)? = null,
     /** Called (on the decoder thread) if the codec fails after starting, e.g. hardware out of resources. */
@@ -71,6 +73,7 @@ class VideoDecoder(
         // An IP camera's key pictures (up to 4K) are far larger than the DVR's.
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, if (width > 1000) 4 * 1024 * 1024 else 1024 * 1024)
         format.setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time
+        if (degrees != 0) format.setInteger(MediaFormat.KEY_ROTATION, degrees)
         if (Build.VERSION.SDK_INT >= 30) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         val handler = Handler(thread.looper)
         // The phone's hardware decoder accepts a limited number of simultaneous instances

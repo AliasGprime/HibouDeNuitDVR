@@ -125,10 +125,13 @@ AppSettings LoadSettings() {
     s.window.bottom = ReadInt(p, kApp, L"WindowBottom", 0);
     s.maximized = ReadInt(p, kApp, L"Maximized", 0) != 0;
     s.hideText = ReadInt(p, kApp, L"HideText", 0) != 0;
-    std::wstring formats = ReadStr(p, kApp, L"PictureFormats", L"");
-    std::string ascii;
-    for (wchar_t c : formats) ascii += c < 128 ? char(c) : ' ';
-    s.formats = ParsePictureFormats(ascii);
+    auto readAscii = [&](const wchar_t* key) {
+        std::string ascii;
+        for (wchar_t c : ReadStr(p, kApp, key, L"")) ascii += c < 128 ? char(c) : ' ';
+        return ascii;
+    };
+    s.formats = ParsePictureFormats(readAscii(L"PictureFormats"));
+    s.turns = ParsePictureFormats(readAscii(L"PictureTurns"), kPictureTurns);
     s.focusDoubleClick = ReadInt(p, kApp, L"FocusDoubleClick", 0) != 0;
     s.perf.enabled = ReadInt(p, kPerf, L"Enabled", 0) != 0;
     s.perf.items = unsigned(ReadInt(p, kPerf, L"Items", int(kPerfDefaultItems)));
@@ -216,8 +219,9 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kApp, L"WindowBottom", std::to_wstring(s.window.bottom));
     WriteStr(p, kApp, L"Maximized", s.maximized ? L"1" : L"0");
     WriteStr(p, kApp, L"HideText", s.hideText ? L"1" : L"0");
-    std::string formats = PictureFormatsText(s.formats);
+    const std::string formats = PictureFormatsText(s.formats), turns = PictureFormatsText(s.turns);
     WriteStr(p, kApp, L"PictureFormats", std::wstring(formats.begin(), formats.end()));
+    WriteStr(p, kApp, L"PictureTurns", std::wstring(turns.begin(), turns.end()));
     WriteStr(p, kApp, L"FocusDoubleClick", s.focusDoubleClick ? L"1" : L"0");
     WriteStr(p, kPerf, L"Enabled", s.perf.enabled ? L"1" : L"0");
     WriteStr(p, kPerf, L"Items", std::to_wstring(s.perf.items));

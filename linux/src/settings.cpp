@@ -61,6 +61,7 @@ AppSettings LoadSettings() {
     s.geometry = QByteArray::fromBase64(q.value("Geometry", "").toString().toLatin1());
     s.hideText = q.value("HideText", 0).toInt() != 0;
     s.formats = ParsePictureFormats(Std(q.value("PictureFormats", "").toString()));
+    s.turns = ParsePictureFormats(Std(q.value("PictureTurns", "").toString()), kPictureTurns);
     s.focusDoubleClick = q.value("FocusDoubleClick", 0).toInt() != 0;
     q.endGroup();
 
@@ -160,6 +161,7 @@ void SaveSettings(const AppSettings& s) {
         q.setValue("Geometry", QString::fromLatin1(s.geometry.toBase64()));
         q.setValue("HideText", s.hideText ? 1 : 0);
         q.setValue("PictureFormats", Str(PictureFormatsText(s.formats)));
+        q.setValue("PictureTurns", Str(PictureFormatsText(s.turns)));
         q.setValue("FocusDoubleClick", s.focusDoubleClick ? 1 : 0);
         q.endGroup();
 

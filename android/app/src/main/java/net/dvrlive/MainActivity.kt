@@ -108,6 +108,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         tiles = Array(enabledChannels.size) { i ->
             CameraTile(this, enabledChannels[i], nameOf(enabledChannels[i]), this).apply {
                 pictureFormat = PictureFormat.entries.getOrElse(prefs().getInt(KEY_FORMAT + channel, 0)) { PictureFormat.ORIGINAL }
+                pictureTurn = PictureTurn.entries.getOrElse(prefs().getInt(KEY_TURN + channel, 0)) { PictureTurn.NONE }
                 setOnClickListener { onTileTapped(this) }
             }
         }
@@ -303,7 +304,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
                 when (it) {
                     PtzMove.ZOOM_IN -> zoomHeld(1.03f)
                     PtzMove.ZOOM_OUT -> zoomHeld(1 / 1.03f)
-                    else -> { zoomHeld(0f); ptz?.move(it) }
+                    else -> { zoomHeld(0f); ptz?.move((focused as? CameraTile)?.pictureTurn?.move(it) ?: it) }
                 }
             },
             FrameLayout.LayoutParams(size, size).apply {
@@ -561,6 +562,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         if (focused is StreamTile) m.add(0, MENU_REFRESH, 0, R.string.stream_refresh)
         m.add(0, MENU_EDIT, 1, R.string.edit_layout)
         if (tiles.isNotEmpty()) m.add(0, MENU_FORMAT, 2, R.string.format_menu)
+        if (tiles.isNotEmpty()) m.add(0, MENU_TURN, 2, R.string.turn_menu)
         m.add(0, MENU_IP_CAMERA, 2, R.string.ip_camera_menu)
         m.add(0, MENU_STREAM, 2, R.string.stream_menu)
         m.add(0, MENU_SETTINGS, 3, R.string.settings_menu)
@@ -572,6 +574,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
                 MENU_STREAM -> askStream()
                 MENU_REFRESH -> (focused as? StreamTile)?.refresh()
                 MENU_FORMAT -> (focused as? CameraTile)?.let { chooseFormat(listOf(it)) } ?: chooseFormatCamera()
+                MENU_TURN -> (focused as? CameraTile)?.let { chooseTurn(it) } ?: chooseTurnCamera()
                 MENU_NEW_LAYOUT -> newLayout()
                 else -> if (item.itemId >= MENU_LAYOUT_BASE) selectLayout(item.itemId - MENU_LAYOUT_BASE)
             }
@@ -599,6 +602,26 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
                 val edit = prefs().edit()
                 chosen.forEach { it.pictureFormat = PictureFormat.entries[i]; edit.putInt(KEY_FORMAT + it.channel, i) }
                 edit.apply()
+                d.dismiss()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun chooseTurnCamera() {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.turn_menu)
+            .setItems(tiles.map { it.title }.toTypedArray()) { _, i -> chooseTurn(tiles[i]) }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun chooseTurn(tile: CameraTile) {
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.turn_title, tile.title))
+            .setSingleChoiceItems(PictureTurn.entries.map { getString(it.label) }.toTypedArray(), tile.pictureTurn.ordinal) { d, i ->
+                tile.pictureTurn = PictureTurn.entries[i]
+                prefs().edit().putInt(KEY_TURN + tile.channel, i).apply()
                 d.dismiss()
             }
             .setNegativeButton(R.string.cancel, null)
@@ -886,7 +909,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         val e = prefs().edit()
         if (c == null) {
             for (k in listOf("name", "enabled", "host", "port", "user", "password", "low_res", "path")) e.remove(ipKey(slot, k))
-            e.remove(KEY_FORMAT + channel)
+            e.remove(KEY_FORMAT + channel).remove(KEY_TURN + channel)
         } else {
             e.putString(ipKey(slot, "name"), c.name)
                 .putBoolean(ipKey(slot, "enabled"), c.enabled)
@@ -1117,11 +1140,13 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         private const val MENU_FORMAT = 7
         private const val MENU_STREAM = 8
         private const val MENU_REFRESH = 9
+        private const val MENU_TURN = 10
         private const val OUT_OF_SIGHT = 100000f
         private const val KEY_STREAMS = "streams"
         private const val KEY_PTZ_SPEED = "ptz_speed"
         private const val KEY_PTZ_LENS = "ptz_lens_"
         private const val KEY_FORMAT = "picture_format_"
+        private const val KEY_TURN = "picture_turn_"
         private const val MENU_LAYOUT_BASE = 100
     }
 }

@@ -52,6 +52,12 @@
     <string name="no_camera">Aucune caméra active : ouvre les réglages (engrenage)</string>
     <string name="layout_empty">La disposition « %1$s » est vide : engrenage → Modifier la disposition</string>
     <string name="format_menu">Format des images…</string>
+    <string name="turn_menu">Orientation des images…</string>
+    <string name="turn_title">Orientation : %1$s</string>
+    <string name="turn_none">Normale</string>
+    <string name="turn_right">Tourner à droite (90°)</string>
+    <string name="turn_half">À l\'envers (180°)</string>
+    <string name="turn_left">Tourner à gauche (90°)</string>
     <string name="format_title">Format : %1$s</string>
     <string name="format_all">Toutes les caméras</string>
     <string name="format_original">Format d\'origine</string>

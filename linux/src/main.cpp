@@ -191,6 +191,7 @@ private:
     void ToggleFullscreen();
     void ShowMenu(QPoint globalPos, int channel = -1);   // channel: camera under the mouse
     void SetFormat(int channel, int format);             // channel -1: all the cameras
+    void SetTurns(int channel, int turns);
     void StartUpdateCheck(bool manual);
     void OnUpdateResult(const UpdateInfo& info, bool manual);
     void ShowAbout();
@@ -468,7 +469,7 @@ bool Viewer::AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew) {
     if (answer == IpCamAnswer::Remove) {
         const QString q = "Retirer « " + NameOf(channel) + " » de l'application ?";
         if (QMessageBox::question(this, APP_NAME, q, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return false;
-        edited.formats[channel] = 0;
+        edited.formats[channel] = edited.turns[channel] = 0;
         if (old) edited.ipCams.erase(edited.ipCams.begin() + (old - edited.ipCams.data()));
         return true;
     }
@@ -543,7 +544,7 @@ PictureSize Viewer::FitTile(int channel, double w, double h) const {
     // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
     // The IP cameras are 16:9, also when their small stream is squeezed into a 4:3 frame (704x480).
     const double ratio = !IsIpCamera(channel) ? 4.0 / 3 : image.width() > 720 ? double(image.width()) / image.height() : 16.0 / 9;
-    return FitPicture(settings_.formats[channel], ratio, w, h);
+    return FitTurnedPicture(settings_.formats[channel], settings_.turns[channel], ratio, w, h);
 }
 
 bool Viewer::CanZoomView() const { return focused_ >= 0 && focused_ != kPerfWidget && !editing_; }
@@ -605,7 +606,7 @@ void Viewer::PtzHold(PtzMove move) {
     // The camera that was turning is the one to stop: another tile may be on screen by now.
     if (turning_) turning_->Move(PtzMove::None);
     turning_ = zoom || move == PtzMove::None ? nullptr : Ptz();
-    if (turning_) turning_->Move(move);
+    if (turning_) turning_->Move(TurnMove(move, settings_.turns[focused_]));
     update();
 }
 
@@ -1050,6 +1051,17 @@ std::vector<ToolItem> Viewer::Toolbar(float& height) const {
 
 // ---------------------------------------------------------------- rendering
 
+// `r`: where the picture ends up, once turned.
+static void DrawPicture(QPainter& p, const QRectF& r, const QImage& picture, int turns) {
+    if (!turns) { p.drawImage(r, picture); return; }
+    const double w = turns % 2 ? r.height() : r.width(), h = turns % 2 ? r.width() : r.height();
+    p.save();
+    p.translate(r.center());
+    p.rotate(90 * turns);
+    p.drawImage(QRectF(-w / 2, -h / 2, w, h), picture);
+    p.restore();
+}
+
 void DrawShadowText(QPainter& p, const QRectF& r, int flags, const QString& s, const QColor& fg) {
     p.setPen(kShadow);
     p.drawText(r.translated(1, 1), flags, s);
@@ -1115,7 +1127,7 @@ void Viewer::DrawTile(QPainter& p, int channel, const QRectF& r) {
         auto centered = [&](double w, double h) { return QRectF(r.center().x() - w / 2, r.center().y() - h / 2, w, h); };
         p.save();
         p.setClipRect(centered(z.ViewW(s, tw), z.ViewH(s, th)));
-        p.drawImage(centered(s.imageW * z.scale, s.imageH * z.scale).translated(z.x * s.boxW, z.y * s.boxH), t.image);
+        DrawPicture(p, centered(s.imageW * z.scale, s.imageH * z.scale).translated(z.x * s.boxW, z.y * s.boxH), t.image, settings_.turns[channel]);
         p.restore();
     }
 
@@ -1215,7 +1227,7 @@ void Viewer::DrawEditOverlay(QPainter& p) {
             QRectF g(dragNow_.x() - gw / 2, dragNow_.y() - gh / 2, gw, gh);
             if (src->channel < kMaxChannels && !tiles_[src->channel].image.isNull()) {
                 p.setOpacity(0.6);
-                p.drawImage(g, tiles_[src->channel].image);
+                DrawPicture(p, g, tiles_[src->channel].image, settings_.turns[src->channel]);
                 p.setOpacity(1);
             }
             p.fillRect(g, kGhost);
@@ -1501,6 +1513,14 @@ void Viewer::SetFormat(int channel, int format) {
     update();
 }
 
+void Viewer::SetTurns(int channel, int turns) {
+    PtzHold(PtzMove::None);
+    settings_.turns[channel] = turns;
+    if (channel == focused_) view_ = {};
+    SaveSettings(settings_);
+    update();
+}
+
 void Viewer::ShowMenu(QPoint pos, int channel) {
     QMenu m(this);
     const std::vector<int> cameras = EnabledChannels(settings_);
@@ -1515,9 +1535,18 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
             if (i % 2 == 0 && i + 1 < kPictureFormats) f->addSeparator();
         }
     };
+    auto fillTurns = [&](QMenu* t, int ch) {
+        for (int i = 0; i < kPictureTurns; i++) {
+            QAction* a = t->addAction(QString::fromWCharArray(PictureTurnName(i)));
+            a->setCheckable(true);
+            a->setChecked(settings_.turns[ch] == i);
+            a->setProperty("turns", ch * kPictureTurns + i);
+        }
+    };
     if (focused_ >= 0) channel = focused_;
     if (channel >= 0 && channel < kMaxChannels) {
         fillFormats(m.addMenu("Format de l'image : " + MenuText(NameOf(channel))), channel);
+        fillTurns(m.addMenu("Orientation : " + MenuText(NameOf(channel))), channel);
         if (IsIpCamera(channel)) m.addAction("Réglages : " + MenuText(NameOf(channel)) + "…")->setProperty("ipCam", channel);
         m.addSeparator();
     }
@@ -1546,6 +1575,8 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
         fillFormats(formats->addMenu("Toutes les caméras"), -1);
         formats->addSeparator();
         for (int ch : cameras) fillFormats(formats->addMenu(MenuText(NameOf(ch))), ch);
+        QMenu* turns = m.addMenu("Orientation des images");
+        for (int ch : cameras) fillTurns(turns->addMenu(MenuText(NameOf(ch))), ch);
     }
     m.addSeparator();
     QAction* sets = m.addAction("Réglages…");
@@ -1567,8 +1598,9 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
     QAction* quit = m.addAction("Quitter\tCtrl+Q");
     QAction* chosen = m.exec(pos);
     if (!chosen) return;
-    const QVariant format = chosen->property("format");
+    const QVariant format = chosen->property("format"), turned = chosen->property("turns");
     if (format.isValid()) SetFormat(format.toInt() / kPictureFormats - 1, format.toInt() % kPictureFormats);
+    else if (turned.isValid()) SetTurns(turned.toInt() / kPictureTurns, turned.toInt() % kPictureTurns);
     else if (chosen == add) NewLayout();
     else if (chosen == edit) SetEditing(!editing_);
     else if (chosen == sets) OpenSettings();

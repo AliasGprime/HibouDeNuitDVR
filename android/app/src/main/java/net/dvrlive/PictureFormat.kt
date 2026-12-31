@@ -26,3 +26,18 @@ enum class PictureFormat(val label: Int, private val ratio: Float?, val crop: Bo
         return w to w / r
     }
 }
+
+/** How a camera is turned on screen, for those fixed upside down or on their side. Same order as on Windows and Linux. */
+enum class PictureTurn(val label: Int) {
+    NONE(R.string.turn_none), RIGHT(R.string.turn_right), HALF(R.string.turn_half), LEFT(R.string.turn_left);
+
+    val degrees get() = ordinal * 90
+    val sideways get() = ordinal % 2 == 1
+
+    /** The arrow for the camera: they follow what is on screen. */
+    fun move(m: PtzMove?): PtzMove? {
+        val around = listOf(PtzMove.UP, PtzMove.RIGHT, PtzMove.DOWN, PtzMove.LEFT)
+        val i = around.indexOf(m)
+        return if (i < 0) m else around[(i + 4 - ordinal) % 4]
+    }
+}

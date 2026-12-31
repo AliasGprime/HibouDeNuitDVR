@@ -41,6 +41,7 @@ enum MenuId {
     ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_ADD_IPCAM, ID_ADD_STREAM, ID_REFRESH_STREAM,
     ID_LAYOUT_BASE = 1000,   // + layout index
     ID_IPCAM_BASE = 4000,    // + channel: settings of that IP camera
+    ID_TURNS_BASE = 3500,    // + channel * kPictureTurns + quarter turns
     ID_FORMAT_BASE = 3000,   // + (channel + 1) * kPictureFormats + format; channel -1 = all
     ID_ADD_CAMERA = 2000,    // + channel (or kPerfWidget)
 };
@@ -147,6 +148,8 @@ private:
     void ToggleFullscreen();
     void ShowMenu(POINT screenPt, int channel = -1);   // channel: camera under the mouse
     void SetFormat(int channel, int format);           // channel -1: all the cameras
+    void SetTurns(int channel, int turns);
+    void DrawPicture(ID2D1Bitmap* picture, const D2D1_RECT_F& r, int turns, float opacity = 1);
     void StartUpdateCheck(bool manual);
     void OnUpdateResult(UpdateInfo* info, bool manual);
     void SaveWindowPlacement();
@@ -355,7 +358,7 @@ bool App::AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew) {
     if (answer == IpCamAnswer::Remove) {
         const std::wstring q = L"Retirer « " + NameOf(channel) + L" » de l'application ?";
         if (MessageBoxW(hwnd_, q.c_str(), APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
-        edited.formats[channel] = 0;
+        edited.formats[channel] = edited.turns[channel] = 0;
         if (old) edited.ipCams.erase(edited.ipCams.begin() + (old - edited.ipCams.data()));
         return true;
     }
@@ -418,7 +421,7 @@ PictureSize App::FitTile(int channel, double w, double h) const {
     // Analog 4:3 cameras in a CIF frame: display at 4:3, centered.
     // The IP cameras are 16:9, also when their small stream is squeezed into a 4:3 frame (704x480).
     const double ratio = !IsIpCamera(channel) ? 4.0 / 3 : t.picH > 0 && t.picW > 720 ? double(t.picW) / t.picH : 16.0 / 9;
-    return FitPicture(settings_.formats[channel], ratio, w, h);
+    return FitTurnedPicture(settings_.formats[channel], settings_.turns[channel], ratio, w, h);
 }
 
 bool App::CanZoomView() const { return focused_ >= 0 && focused_ != kPerfWidget && !editing_; }
@@ -481,7 +484,7 @@ void App::PtzHold(PtzMove move) {
     // The camera that was turning is the one to stop: another tile may be on screen by now.
     if (turning_) turning_->Move(PtzMove::None);
     turning_ = zoom || move == PtzMove::None ? nullptr : Ptz();
-    if (turning_) turning_->Move(move);
+    if (turning_) turning_->Move(TurnMove(move, settings_.turns[focused_]));
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -1092,6 +1095,16 @@ void App::DrawPerf(const D2D1_RECT_F& r) {
     rt_->PopAxisAlignedClip();
 }
 
+// `r`: where the picture ends up, once turned.
+void App::DrawPicture(ID2D1Bitmap* picture, const D2D1_RECT_F& r, int turns, float opacity) {
+    const float x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+    float hw = (r.right - r.left) / 2, hh = (r.bottom - r.top) / 2;
+    if (turns % 2) std::swap(hw, hh);
+    if (turns) rt_->SetTransform(D2D1::Matrix3x2F::Rotation(90.f * turns, {x, y}));
+    rt_->DrawBitmap(picture, D2D1_RECT_F{x - hw, y - hh, x + hw, y + hh}, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    if (turns) rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
 void App::DrawTile(int channel, const D2D1_RECT_F& r) {
     if (channel == kPerfWidget) { DrawPerf(r); return; }
     if (channel >= kMaxChannels) { DrawStream(channel, r); return; }
@@ -1107,7 +1120,7 @@ void App::DrawTile(int channel, const D2D1_RECT_F& r) {
     };
     if (t.bitmap) {
         rt_->PushAxisAlignedClip(centered(z.ViewW(s, tw), z.ViewH(s, th)), D2D1_ANTIALIAS_MODE_ALIASED);
-        rt_->DrawBitmap(t.bitmap.Get(), centered(s.imageW * z.scale, s.imageH * z.scale, z.x * s.boxW, z.y * s.boxH), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        DrawPicture(t.bitmap.Get(), centered(s.imageW * z.scale, s.imageH * z.scale, z.x * s.boxW, z.y * s.boxH), settings_.turns[channel]);
         rt_->PopAxisAlignedClip();
     }
 
@@ -1198,7 +1211,7 @@ void App::DrawEditOverlay() {
             D2D1_RECT_F sr = CellRect(src->col, src->row, src->w, src->h);
             float gw = std::min(sr.right - sr.left, Dp(220)), gh = gw * 3 / 4;
             D2D1_RECT_F g = {dragNow_.x - gw / 2, dragNow_.y - gh / 2, dragNow_.x + gw / 2, dragNow_.y + gh / 2};
-            if (src->channel < kMaxChannels && tiles_[src->channel].bitmap) rt_->DrawBitmap(tiles_[src->channel].bitmap.Get(), g, 0.6f);
+            if (src->channel < kMaxChannels && tiles_[src->channel].bitmap) DrawPicture(tiles_[src->channel].bitmap.Get(), g, settings_.turns[src->channel], 0.6f);
             rt_->FillRectangle(g, ghost_.Get());
             std::wstring name = NameOf(src->channel);
             rt_->DrawText(name.c_str(), UINT32(name.size()), toolFmt_.Get(), g, white_.Get());
@@ -1328,6 +1341,14 @@ void App::SetFormat(int channel, int format) {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+void App::SetTurns(int channel, int turns) {
+    PtzHold(PtzMove::None);
+    settings_.turns[channel] = turns;
+    if (channel == focused_) view_ = {};
+    SaveSettings(settings_);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 void App::ShowMenu(POINT pt, int channel) {
     HMENU m = CreatePopupMenu();
     const std::vector<int> cameras = EnabledChannels(settings_);
@@ -1342,9 +1363,16 @@ void App::ShowMenu(POINT pt, int channel) {
         }
         return f;
     };
+    auto turnsMenu = [&](int ch) {
+        HMENU t = CreatePopupMenu();
+        for (int i = 0; i < kPictureTurns; i++)
+            AppendMenuW(t, MF_STRING | (settings_.turns[ch] == i ? MF_CHECKED : 0), ID_TURNS_BASE + ch * kPictureTurns + i, PictureTurnName(i));
+        return t;
+    };
     if (focused_ >= 0) channel = focused_;
     if (channel >= 0 && channel < kMaxChannels) {
         AppendMenuW(m, MF_POPUP, (UINT_PTR)formatMenu(channel), (L"Format de l'image : " + MenuText(NameOf(channel))).c_str());
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)turnsMenu(channel), (L"Orientation : " + MenuText(NameOf(channel))).c_str());
         if (IsIpCamera(channel)) AppendMenuW(m, MF_STRING, ID_IPCAM_BASE + channel, (L"Réglages : " + MenuText(NameOf(channel)) + L"…").c_str());
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
@@ -1369,6 +1397,9 @@ void App::ShowMenu(POINT pt, int channel) {
         AppendMenuW(formats, MF_SEPARATOR, 0, nullptr);
         for (int ch : cameras) AppendMenuW(formats, MF_POPUP, (UINT_PTR)formatMenu(ch), MenuText(NameOf(ch)).c_str());
         AppendMenuW(m, MF_POPUP, (UINT_PTR)formats, L"Format des images");
+        HMENU turns = CreatePopupMenu();
+        for (int ch : cameras) AppendMenuW(turns, MF_POPUP, (UINT_PTR)turnsMenu(ch), MenuText(NameOf(ch)).c_str());
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)turns, L"Orientation des images");
     }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Réglages…");
@@ -1391,6 +1422,10 @@ void App::ShowMenu(POINT pt, int channel) {
     if (cmd >= ID_FORMAT_BASE && cmd < ID_FORMAT_BASE + (kMaxChannels + 1) * kPictureFormats) {
         int n = cmd - ID_FORMAT_BASE;
         SetFormat(n / kPictureFormats - 1, n % kPictureFormats);
+        return;
+    }
+    if (cmd >= ID_TURNS_BASE && cmd < ID_TURNS_BASE + kMaxChannels * kPictureTurns) {
+        SetTurns((cmd - ID_TURNS_BASE) / kPictureTurns, (cmd - ID_TURNS_BASE) % kPictureTurns);
         return;
     }
     if (cmd >= ID_IPCAM_BASE + kIpCamera && cmd < ID_IPCAM_BASE + kMaxChannels) { OpenIpCam(cmd - ID_IPCAM_BASE); return; }

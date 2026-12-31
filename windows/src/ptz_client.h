@@ -16,6 +16,14 @@
 // Wide, Near: the two lenses, see Lens(). ZoomIn, ZoomOut, Speed: only buttons (the app enlarges the picture itself).
 enum class PtzMove { None, Up, Down, Left, Right, ZoomIn, ZoomOut, Wide, Near, Speed };
 
+// The arrow for the camera when its picture is shown turned (quarter turns clockwise): they follow what is on screen.
+inline PtzMove TurnMove(PtzMove m, int turns) {
+    static const PtzMove around[] = {PtzMove::Up, PtzMove::Right, PtzMove::Down, PtzMove::Left};
+    for (int i = 0; i < 4; i++)
+        if (around[i] == m) return around[(i + 4 - turns) % 4];
+    return m;
+}
+
 // How the arrows turn the camera. Fine: short separate steps, to aim when zoomed in.
 enum PtzSpeed { kPtzFine, kPtzSlow, kPtzFast, kPtzSpeeds };
 

@@ -23,6 +23,7 @@ struct AppSettings {
     int ptzSpeed = 2;              // PtzSpeed: how the arrows turn an IP camera
     bool hideText = false;         // no camera names nor frame rates on the pictures
     PictureFormats formats = {};   // display format of each camera (4:3, 16:9, stretched…)
+    PictureFormats turns = {};     // quarter turns of each camera on screen
     LayoutSet layouts;             // camera layouts ([Layouts] section)
     PerfConfig perf;               // "Performances" widget ([Performances] section)
 };
