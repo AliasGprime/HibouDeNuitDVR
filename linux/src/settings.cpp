@@ -63,6 +63,7 @@ AppSettings LoadSettings() {
     s.formats = ParsePictureFormats(Std(q.value("PictureFormats", "").toString()));
     s.turns = ParsePictureFormats(Std(q.value("PictureTurns", "").toString()), kPictureTurns);
     s.lights = ParsePictureFormats(Std(q.value("PictureLight", "").toString()), 102);
+    s.zooms = ParseViewZooms(Std(q.value("PictureZooms", "").toString()));
     s.focusDoubleClick = q.value("FocusDoubleClick", 0).toInt() != 0;
     q.endGroup();
 
@@ -164,6 +165,7 @@ void SaveSettings(const AppSettings& s) {
         q.setValue("PictureFormats", Str(PictureFormatsText(s.formats)));
         q.setValue("PictureTurns", Str(PictureFormatsText(s.turns)));
         q.setValue("PictureLight", Str(PictureFormatsText(s.lights)));
+        q.setValue("PictureZooms", Str(ViewZoomsText(s.zooms)));
         q.setValue("FocusDoubleClick", s.focusDoubleClick ? 1 : 0);
         q.endGroup();
 

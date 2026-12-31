@@ -7,6 +7,7 @@
 #include "perf.h"
 #include "picture_format.h"
 #include "view_zoom.h"
+#include "view_zoom.h"
 #include "rtsp_client.h"
 #include "streams.h"
 
@@ -27,6 +28,7 @@ struct AppSettings {
     PictureFormats formats = {};   // display format of each camera (4:3, 16:9, stretched…)
     PictureFormats turns = {};     // quarter turns of each camera on screen
     PictureFormats lights = {};    // brightness added by the app: 1 + 0 to 100, 0 = none (50)
+    ViewZooms zooms;               // part of the picture shown, by camera or stream
     int Light(int channel) const { return lights[channel] ? lights[channel] - 1 : 50; }
     LayoutSet layouts;             // camera layouts ([Layouts] section)
     PerfConfig perf;               // "Performances" widget ([Performances] section)

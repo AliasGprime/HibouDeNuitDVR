@@ -109,6 +109,7 @@
     <string name="ptz_lens">Lentille : %1$s</string>
     <string name="ptz_speed">Vitesse des flèches : %1$s</string>
     <string name="ptz_error">Déplacement impossible : %1$s</string>
+    <string name="zoom_off">Image entière (enlever le zoom)</string>
     <string name="fps_kbits">%1$d kbit/s   %2$s</string>
     <string name="tapo_title">Réglages de la caméra</string>
     <string name="tapo_close">Fermer les réglages</string>

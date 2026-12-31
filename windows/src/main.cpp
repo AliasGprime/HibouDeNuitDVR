@@ -39,7 +39,7 @@ namespace {
 
 enum MenuId {
     ID_SETTINGS = 1, ID_FULLSCREEN, ID_CHECK_UPDATES, ID_ABOUT, ID_QUIT, ID_EDIT_LAYOUT,
-    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_ADD_IPCAM, ID_ADD_STREAM, ID_REFRESH_STREAM,
+    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_ADD_IPCAM, ID_ADD_STREAM, ID_REFRESH_STREAM, ID_WHOLE_PICTURE,
     ID_LAYOUT_BASE = 1000,   // + layout index
     ID_IPCAM_BASE = 4000,    // + channel: settings of that IP camera
     ID_TURNS_BASE = 3500,    // + channel * kPictureTurns + quarter turns
@@ -231,7 +231,7 @@ private:
     PerfMonitor perf_;                 // "Performances" widget
     std::set<int> streaming_;          // channels currently requested from the DVR
     int focused_ = -1;                 // channel shown alone, -1 = layout
-    ViewZoom view_;                    // digital zoom on it
+    ViewZoom Zoom(int channel) const { return ZoomOf(settings_.zooms, channel); }   // digital zoom
     bool viewDown_ = false, viewDrag_ = false;   // button held on the enlarged picture, and moving it
     POINT viewAt_ = {};
     int landscape_ = -1;               // last known window orientation (1 = landscape)
@@ -331,7 +331,6 @@ void App::StopStreaming() {
 
 // Requests from the DVR exactly the cameras that are visible (the layout's, or the focused one).
 void App::ApplyLayout() {
-    view_ = {};
     viewDown_ = viewDrag_ = false;
     if (!PtzShown()) PtzHold(PtzMove::None);
     if (!Tapo()) tapoOpen_ = false;
@@ -395,6 +394,7 @@ bool App::AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew) {
         const std::wstring q = L"Retirer « " + NameOf(channel) + L" » de l'application ?";
         if (MessageBoxW(hwnd_, q.c_str(), APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
         edited.formats[channel] = edited.turns[channel] = edited.lights[channel] = 0;
+        edited.zooms.erase(channel);
         if (old) edited.ipCams.erase(edited.ipCams.begin() + (old - edited.ipCams.data()));
         return true;
     }
@@ -441,12 +441,8 @@ void App::AddIpCam(int col, int row) {
 
 void App::ToggleFocus(int channel) {
     if (!client_ || channel < 0) return;
-    if (focused_ >= 0 && view_.On()) {           // one step at a time: first the whole picture, then the grid
-        view_ = {};
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return;
-    }
     focused_ = focused_ < 0 ? channel : -1;
+    if (focused_ < 0) SaveSettings(settings_);   // what is enlarged stays so
     ApplyLayout();
 }
 
@@ -467,7 +463,7 @@ void App::ZoomView(double factor, POINT at) {
     const RECT rc = View();
     const double w = rc.right, h = rc.bottom;
     if (w < 4 || h < 4) return;
-    view_.Zoom(factor, at.x - w / 2, at.y - h / 2, FitTile(focused_, w, h), w, h);
+    settings_.zooms[focused_].Zoom(factor, at.x - w / 2, at.y - h / 2, FitTile(focused_, w, h), w, h);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -484,7 +480,7 @@ void App::DragView(POINT pt) {
     viewAt_ = pt;
     const RECT rc = View();
     if (rc.right < 4 || rc.bottom < 4) return;
-    view_.Move(dx, dy, FitTile(focused_, rc.right, rc.bottom), rc.right, rc.bottom);
+    settings_.zooms[focused_].Move(dx, dy, FitTile(focused_, rc.right, rc.bottom), rc.right, rc.bottom);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -542,7 +538,7 @@ void App::SetLens(PtzMove lens) {
     Ptz()->Lens(lens);
     SaveLens();
     ptzMouseAt_ = GetTickCount64();
-    view_ = {};                                  // another picture: start from the whole of it
+    settings_.zooms.erase(focused_);             // another picture: start from the whole of it
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -903,6 +899,7 @@ void App::AddStream(int col, int row) {
         return;
     }
     settings_.streams.push_back({channel, video, L""});
+    settings_.zooms.erase(channel);              // that of a former one
     if (!editing_) focused_ = -1;
     SaveSettings(settings_);
     ApplyLayout();
@@ -924,13 +921,14 @@ std::vector<StreamViews::Place> App::StreamPlaces() {
         const bool room = r.right - r.left >= 16 && r.bottom - r.top >= 16;
         v.push_back({c.channel, s->video, {LONG(r.left), LONG(r.top), LONG(r.right), LONG(r.bottom)},
                      !minimized && room, drag_ != Drag::None || (focused_ >= 0 && !alone)});
-        if (!alone || !room) continue;
+        if (!room) continue;
         const double w = r.right - r.left, h = r.bottom - r.top;
         const PictureSize size = FitTile(c.channel, w, h);
-        view_.Clamp(size, w, h);
-        v.back().scale = view_.scale;
-        v.back().x = view_.x * size.boxW / w;
-        v.back().y = view_.y * size.boxH / h;
+        ViewZoom z = Zoom(c.channel);
+        z.Clamp(size, w, h);
+        v.back().scale = z.scale;
+        v.back().x = z.x * size.boxW / w;
+        v.back().y = z.y * size.boxH / h;
     }
     return v;
 }
@@ -1266,8 +1264,8 @@ void App::DrawTile(int channel, const D2D1_RECT_F& r) {
     float tw = r.right - r.left, th = r.bottom - r.top;
     if (tw < 4 || th < 4) return;
     const PictureSize s = FitTile(channel, tw, th);
-    ViewZoom z;
-    if (channel == focused_) { view_.Clamp(s, tw, th); z = view_; }   // the window may have changed
+    ViewZoom z = Zoom(channel);
+    z.Clamp(s, tw, th);                          // seen in another size than the one it was made in
     auto centered = [&](double w, double h, double dx = 0, double dy = 0) {
         float x = (r.left + r.right) / 2 + float(dx), y = (r.top + r.bottom) / 2 + float(dy), hw = float(w / 2), hh = float(h / 2);
         return D2D1_RECT_F{x - hw, y - hh, x + hw, y + hh};
@@ -1501,7 +1499,7 @@ void App::SetFormat(int channel, int format) {
 void App::SetTurns(int channel, int turns) {
     PtzHold(PtzMove::None);
     settings_.turns[channel] = turns;
-    if (channel == focused_) view_ = {};
+    settings_.zooms.erase(channel);
     SaveSettings(settings_);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -1527,6 +1525,7 @@ void App::ShowMenu(POINT pt, int channel) {
         return t;
     };
     if (focused_ >= 0) channel = focused_;
+    if (Zoom(channel).On()) AppendMenuW(m, MF_STRING, ID_WHOLE_PICTURE, L"Image entière (enlever le zoom)");
     if (channel >= 0 && channel < kMaxChannels) {
         AppendMenuW(m, MF_POPUP, (UINT_PTR)formatMenu(channel), (L"Format de l'image : " + MenuText(NameOf(channel))).c_str());
         AppendMenuW(m, MF_POPUP, (UINT_PTR)turnsMenu(channel), (L"Orientation : " + MenuText(NameOf(channel))).c_str());
@@ -1593,6 +1592,11 @@ void App::ShowMenu(POINT pt, int channel) {
     case ID_SETTINGS: OpenSettings(); break;
     case ID_ADD_IPCAM: AddIpCam(); break;
     case ID_ADD_STREAM: AddStream(); break;
+    case ID_WHOLE_PICTURE:
+        settings_.zooms.erase(channel);
+        SaveSettings(settings_);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
     case ID_REFRESH_STREAM:
         if (streams_) { streams_->Refresh(channel); UpdateStreams(); InvalidateRect(hwnd_, nullptr, FALSE); }
         break;
@@ -1785,7 +1789,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (m == PtzMove::Speed) NextPtzSpeed();
             else if (m == PtzMove::Near || m == PtzMove::Wide) SetLens(m);
             else { ptzKey_ = 0; PtzHold(m); }
-        } else if (POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; CanZoomView() && view_.On() && !In(GearRect(), pt)) {
+        } else if (POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; CanZoomView() && Zoom(focused_).On() && !In(GearRect(), pt)) {
             viewDown_ = true;
             viewDrag_ = false;
             viewAt_ = pt;

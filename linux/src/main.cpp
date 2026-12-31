@@ -264,7 +264,7 @@ private:
     PerfMonitor perf_;                 // "Performances" widget
     std::set<int> streaming_;          // channels currently requested from the DVR
     int focused_ = -1;                 // channel shown alone, -1 = layout
-    ViewZoom view_;                    // digital zoom on it
+    ViewZoom Zoom(int channel) const { return ZoomOf(settings_.zooms, channel); }   // digital zoom
     bool viewDown_ = false, viewDrag_ = false;   // button held on the enlarged picture, and moving it
     QPointF viewAt_;
     int landscape_ = -1;               // last known window orientation (1 = landscape)
@@ -443,7 +443,6 @@ void Viewer::UpdateFps() {
 
 // Requests from the DVR exactly the cameras that are visible (the layout's, or the focused one).
 void Viewer::ApplyLayout() {
-    view_ = {};
     viewDown_ = viewDrag_ = false;
     if (!PtzShown()) PtzHold(PtzMove::None);
     if (!Tapo()) tapoOpen_ = false;
@@ -510,6 +509,7 @@ bool Viewer::AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew) {
         const QString q = "Retirer « " + NameOf(channel) + " » de l'application ?";
         if (QMessageBox::question(this, APP_NAME, q, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return false;
         edited.formats[channel] = edited.turns[channel] = edited.lights[channel] = 0;
+        edited.zooms.erase(channel);
         if (old) edited.ipCams.erase(edited.ipCams.begin() + (old - edited.ipCams.data()));
         return true;
     }
@@ -557,13 +557,8 @@ void Viewer::AddIpCam(int col, int row) {
 void Viewer::ToggleFocus(int channel) {
     if (!client_ || channel < 0) return;
     if (IsStream(channel) && focused_ < 0 && streams_.CanInstall()) { OfferPlayer(); return; }
-    if (focused_ >= 0 && view_.On()) {           // one step at a time: first the whole picture, then the grid
-        view_ = {};
-        UpdateStreams();
-        update();
-        return;
-    }
     focused_ = focused_ < 0 ? channel : -1;
+    if (focused_ < 0) SaveSettings(settings_);   // what is enlarged stays so
     ApplyLayout();
 }
 
@@ -597,7 +592,7 @@ void Viewer::DragView(QPointF pt) {
     viewAt_ = pt;
     const QRectF v = View();
     if (v.width() < 4 || v.height() < 4) return;
-    view_.Move(d.x(), d.y(), FitTile(focused_, v.width(), v.height()), v.width(), v.height());
+    settings_.zooms[focused_].Move(d.x(), d.y(), FitTile(focused_, v.width(), v.height()), v.width(), v.height());
     UpdateStreams();
     update();
 }
@@ -614,7 +609,7 @@ void Viewer::wheelEvent(QWheelEvent* e) {
     const QRectF v = View();
     if (!CanZoomView() || v.width() < 4 || v.height() < 4) return;
     const QPointF at = e->position() - v.center();
-    view_.Zoom(std::pow(1.25, e->angleDelta().y() / 120.0), at.x(), at.y(), FitTile(focused_, v.width(), v.height()), v.width(), v.height());
+    settings_.zooms[focused_].Zoom(std::pow(1.25, e->angleDelta().y() / 120.0), at.x(), at.y(), FitTile(focused_, v.width(), v.height()), v.width(), v.height());
     UpdateStreams();
     update();
 }
@@ -622,7 +617,7 @@ void Viewer::wheelEvent(QWheelEvent* e) {
 void Viewer::ZoomViewStep(double factor) {
     const QRectF v = View();
     if (!CanZoomView() || v.width() < 4 || v.height() < 4) return;
-    view_.Zoom(factor, 0, 0, FitTile(focused_, v.width(), v.height()), v.width(), v.height());
+    settings_.zooms[focused_].Zoom(factor, 0, 0, FitTile(focused_, v.width(), v.height()), v.width(), v.height());
     UpdateStreams();
     update();
 }
@@ -679,7 +674,7 @@ void Viewer::SetLens(PtzMove lens) {
     Ptz()->Lens(lens);
     SaveLens();
     ptzMouse_.restart();
-    view_ = {};                                  // another picture: start from the whole of it
+    settings_.zooms.erase(focused_);             // another picture: start from the whole of it
     update();
 }
 
@@ -1065,6 +1060,7 @@ void Viewer::AddStream(int col, int row) {
         return;
     }
     settings_.streams.push_back({channel, video, L""});
+    settings_.zooms.erase(channel);              // that of a former one
     if (!editing_) focused_ = -1;
     SaveSettings(settings_);
     ApplyLayout();
@@ -1112,12 +1108,13 @@ void Viewer::UpdateStreams() {
         if (editing_) r.adjust(3, 36, -3, -28);   // room for the name and the buttons
         const bool room = r.width() >= 16 && r.height() >= 16;
         StreamViews::Place p{c.channel, s->video, r.toRect(), !isMinimized() && room, focused_ >= 0 && !alone};
-        if (alone && room) {
+        if (room) {
             const PictureSize size = FitTile(c.channel, r.width(), r.height());
-            view_.Clamp(size, r.width(), r.height());
-            p.scale = view_.scale;
-            p.x = view_.x * size.boxW / r.width();
-            p.y = view_.y * size.boxH / r.height();
+            ViewZoom z = Zoom(c.channel);
+            z.Clamp(size, r.width(), r.height());
+            p.scale = z.scale;
+            p.x = z.x * size.boxW / r.width();
+            p.y = z.y * size.boxH / r.height();
         }
         v.push_back(p);
     }
@@ -1305,8 +1302,8 @@ void Viewer::DrawTile(QPainter& p, int channel, const QRectF& r) {
     double tw = r.width(), th = r.height();
     if (tw < 4 || th < 4) return;
     const PictureSize s = FitTile(channel, tw, th);
-    ViewZoom z;
-    if (channel == focused_) { view_.Clamp(s, tw, th); z = view_; }   // the window may have changed
+    ViewZoom z = Zoom(channel);
+    z.Clamp(s, tw, th);                          // seen in another size than the one it was made in
     if (!t.image.isNull()) {
         auto centered = [&](double w, double h) { return QRectF(r.center().x() - w / 2, r.center().y() - h / 2, w, h); };
         p.save();
@@ -1575,7 +1572,7 @@ void Viewer::mousePressEvent(QMouseEvent* e) {
     if (TapoPress(e->position())) { swallowUp_ = true; return; }
     PtzMove m = PtzAt(e->position());
     if (m == PtzMove::None) {
-        if (CanZoomView() && view_.On() && !GearRect().contains(e->position())) {
+        if (CanZoomView() && Zoom(focused_).On() && !GearRect().contains(e->position())) {
             viewDown_ = true;
             viewDrag_ = false;
             viewAt_ = e->position();
@@ -1716,7 +1713,7 @@ void Viewer::SetFormat(int channel, int format) {
 void Viewer::SetTurns(int channel, int turns) {
     PtzHold(PtzMove::None);
     settings_.turns[channel] = turns;
-    if (channel == focused_) view_ = {};
+    settings_.zooms.erase(channel);
     SaveSettings(settings_);
     update();
 }
@@ -1744,6 +1741,7 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
         }
     };
     if (focused_ >= 0) channel = focused_;
+    QAction* whole = Zoom(channel).On() ? m.addAction("Image entière (enlever le zoom)") : nullptr;
     if (channel >= 0 && channel < kMaxChannels) {
         fillFormats(m.addMenu("Format de l'image : " + MenuText(NameOf(channel))), channel);
         fillTurns(m.addMenu("Orientation : " + MenuText(NameOf(channel))), channel);
@@ -1807,6 +1805,7 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
     else if (chosen->property("ipCam").isValid()) OpenIpCam(chosen->property("ipCam").toInt());
     else if (chosen == addIp) AddIpCam();
     else if (chosen == stream) AddStream();
+    else if (chosen == whole) { settings_.zooms.erase(channel); SaveSettings(settings_); UpdateStreams(); update(); }
     else if (chosen == refresh) { streams_.Refresh(channel); UpdateStreams(); update(); }
     else if (chosen == perf) OpenPerfSettings();
     else if (chosen == full) ToggleFullscreen();

@@ -115,6 +115,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             CameraTile(this, enabledChannels[i], nameOf(enabledChannels[i]), this).apply {
                 pictureFormat = PictureFormat.entries.getOrElse(prefs().getInt(KEY_FORMAT + channel, 0)) { PictureFormat.ORIGINAL }
                 pictureTurn = PictureTurn.entries.getOrElse(prefs().getInt(KEY_TURN + channel, 0)) { PictureTurn.NONE }
+                restoreZoom(prefs().getString(KEY_ZOOM + channel, null))
                 setOnClickListener { onTileTapped(this) }
             }
         }
@@ -235,6 +236,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
     override fun onStop() {
         ui.removeCallbacks(fpsTicker)
+        saveZooms()
         started = false
         showStreams()
         client?.stop()
@@ -278,7 +280,6 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
     private fun toggleFocus(tile: Tile) {
         if (editing) return
-        if (focused?.resetZoom() == true) return               // first the whole picture, then the grid
         if (focused == null) {
             focused = tile
             registerBack()
@@ -292,7 +293,6 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     private fun unfocus() {
         if (editing) { setEditing(false); return }
         if (tapoPanel.visibility == View.VISIBLE) { showTapo(false); return }
-        if (focused?.resetZoom() == true) return
         focused = null
         unregisterBack()
         applyLayout()
@@ -314,7 +314,9 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             t.visibility = if (show || behind) View.VISIBLE else View.GONE
             t.translationX = if (behind) OUT_OF_SIGHT else 0f
             t.zoomable = t === focused
+            if (t !== focused) (t as? CameraTile)?.settle()
         }
+        saveZooms()
         showStreams()
         val pad = !editing && ipConfigs.any { it.channel == focused?.channel && it.kind == IpCamKind.XIONGMAI }
         ptzs.forEach { (ch, p) ->
@@ -326,6 +328,13 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         ptzPad.visibility = if (pad) View.VISIBLE else View.GONE
         if (!tapoFocused) showTapo(false) else if (tapoPanel.visibility != View.VISIBLE) tapoButton.visibility = View.VISIBLE
         updateStatus()
+    }
+
+    /** What is enlarged stays so, also the next time. */
+    private fun saveZooms() {
+        val edit = prefs().edit()
+        allTiles.forEach { t -> t.savedZoom()?.let { edit.putString(KEY_ZOOM + t.channel, it) } ?: edit.remove(KEY_ZOOM + t.channel) }
+        edit.apply()
     }
 
     // ---- Tapo camera: its settings ----
@@ -534,6 +543,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         t.setOnClickListener { onTileTapped(t) }
         t.setOnLongClickListener { showStreamMenu(t); true }
         t.setEditing(editing)
+        t.restoreZoom(prefs().getString(KEY_ZOOM + s.channel, null))
         streamTiles.add(t)
         grid.addView(t)
     }
@@ -557,7 +567,9 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     private fun pruneStreams() {
         val gone = streamTiles.filter { t -> layouts.layouts.none { it.find(t.channel) != null } }
         if (gone.isEmpty()) return
-        gone.forEach { it.close(); grid.removeView(it) }
+        val edit = prefs().edit()
+        gone.forEach { it.close(); grid.removeView(it); edit.remove(KEY_ZOOM + it.channel) }
+        edit.apply()
         streamTiles.removeAll(gone.toSet())
         streams = streams.filter { s -> gone.none { it.channel == s.channel } }
         saveStreams()
@@ -615,6 +627,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         }
         sub.setGroupCheckable(1, true, true)
         sub.add(0, MENU_NEW_LAYOUT, 100, R.string.new_layout)
+        if (focused?.zoomed == true) m.add(0, MENU_WHOLE, 0, R.string.zoom_off)
         if (focused is StreamTile) m.add(0, MENU_REFRESH, 0, R.string.stream_refresh)
         m.add(0, MENU_EDIT, 1, R.string.edit_layout)
         if (tiles.isNotEmpty()) m.add(0, MENU_FORMAT, 2, R.string.format_menu)
@@ -628,6 +641,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
                 MENU_SETTINGS -> showSettings()
                 MENU_IP_CAMERA -> chooseIpCamera()
                 MENU_STREAM -> askStream()
+                MENU_WHOLE -> { focused?.resetZoom(); saveZooms() }
                 MENU_REFRESH -> (focused as? StreamTile)?.refresh()
                 MENU_FORMAT -> (focused as? CameraTile)?.let { chooseFormat(listOf(it)) } ?: chooseFormatCamera()
                 MENU_TURN -> (focused as? CameraTile)?.let { chooseTurn(it) } ?: chooseTurnCamera()
@@ -964,8 +978,9 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         saveLayouts()
         val e = prefs().edit()
         if (c == null) {
+            tileByChannel.getOrNull(channel)?.resetZoom()
             for (k in listOf("name", "enabled", "host", "port", "user", "password", "low_res", "path")) e.remove(ipKey(slot, k))
-            e.remove(KEY_FORMAT + channel).remove(KEY_TURN + channel)
+            e.remove(KEY_FORMAT + channel).remove(KEY_TURN + channel).remove(KEY_ZOOM + channel)
         } else {
             e.putString(ipKey(slot, "name"), c.name)
                 .putBoolean(ipKey(slot, "enabled"), c.enabled)
@@ -1197,12 +1212,14 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         private const val MENU_STREAM = 8
         private const val MENU_REFRESH = 9
         private const val MENU_TURN = 10
+        private const val MENU_WHOLE = 11
         private const val OUT_OF_SIGHT = 100000f
         private const val KEY_STREAMS = "streams"
         private const val KEY_PTZ_SPEED = "ptz_speed"
         private const val KEY_PTZ_LENS = "ptz_lens_"
         private const val KEY_FORMAT = "picture_format_"
         private const val KEY_TURN = "picture_turn_"
+        private const val KEY_ZOOM = "picture_zoom_"
         private const val MENU_LAYOUT_BASE = 100
     }
 }
