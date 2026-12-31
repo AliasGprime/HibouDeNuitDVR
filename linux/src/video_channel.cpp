@@ -1,4 +1,5 @@
 #include "video_channel.h"
+#include "picture_light.h"
 #include "util.h"
 
 extern "C" {
@@ -16,10 +17,10 @@ constexpr size_t kMaxBacklog = 10;  // ~330 ms at 30 fps
 inline uint8_t Clamp(int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); }
 
 // Planar YUV 4:2:0 (BT.601) -> BGRA. `full` = full-range (yuvj420p) instead of limited range.
-void Yuv420ToBgra(const AVFrame* f, bool full, uint8_t* out) {
+void Yuv420ToBgra(const AVFrame* f, const uint8_t* luma, int lumaPitch, bool full, uint8_t* out) {
     const int w = f->width, h = f->height;
     for (int j = 0; j < h; j++) {
-        const uint8_t* yr = f->data[0] + size_t(j) * f->linesize[0];
+        const uint8_t* yr = luma + ptrdiff_t(j) * lumaPitch;
         const uint8_t* ur = f->data[1] + size_t(j / 2) * f->linesize[1];
         const uint8_t* vr = f->data[2] + size_t(j / 2) * f->linesize[2];
         uint8_t* o = out + size_t(j) * w * 4;
@@ -116,6 +117,7 @@ VideoChannel::~VideoChannel() {
 
 void VideoChannel::Submit(std::vector<uint8_t>&& data, bool keyFrame, bool h265) {
     receivedFrames++;
+    receivedBytes += data.size();
     {
         std::lock_guard<std::mutex> g(qlock_);
         if (!h265 && gapDetector_.Check(data.data(), data.size()) == H264GapDetector::Result::Gap && !waitingForKey_) {
@@ -159,10 +161,14 @@ void VideoChannel::Run() {
     std::unique_ptr<Decoder> decoder;   // made for the first frame, whose format it depends on
     bool h265 = false;
     std::vector<uint8_t> bgra;
+    PictureLight lighting;
     auto onFrame = [&](const AVFrame* f) {
         if (f->width <= 0 || f->height <= 0) return;
         bgra.resize(size_t(f->width) * f->height * 4);
-        Yuv420ToBgra(f, f->format == AV_PIX_FMT_YUVJ420P || f->color_range == AVCOL_RANGE_JPEG, bgra.data());
+        const bool full = f->format == AV_PIX_FMT_YUVJ420P || f->color_range == AVCOL_RANGE_JPEG;
+        int pitch = f->linesize[0];
+        const uint8_t* luma = lighting.Apply(f->data[0], pitch, f->width, f->height, full, light);
+        Yuv420ToBgra(f, luma, pitch, full, bgra.data());
         {
             std::lock_guard<std::mutex> g(plock_);
             picture_.swap(bgra);

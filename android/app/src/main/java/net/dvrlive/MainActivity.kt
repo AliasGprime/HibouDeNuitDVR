@@ -73,6 +73,12 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     /** That of the camera shown alone. */
     private val ptz: PtzClient? get() = focused?.let { ptzs[it.channel] }
     private lateinit var ptzPad: LinearLayout
+    /** Settings of the Tapo cameras, by channel; empty when stopped. */
+    private var tapos = emptyMap<Int, TapoClient>()
+    private val tapo: TapoClient? get() = focused?.let { tapos[it.channel] }
+    private lateinit var tapoButton: TextView
+    private lateinit var tapoPanel: TapoPanel
+    private lateinit var content: LinearLayout
     /** Lens of an IP camera when last seen, null = not known. */
     private fun savedLens(c: IpCamConfig) = PtzLens.entries.getOrNull(prefs().getInt(KEY_PTZ_LENS + c.host, -1))
     private var ptzSpeed: PtzSpeed
@@ -125,7 +131,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             setPadding(16, 10, 16, 10)
             setBackgroundColor(Color.rgb(20, 22, 26))
         }
-        val content = LinearLayout(this).apply {
+        content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(toolbar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(grid, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -152,6 +158,23 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
         ptzPad = buildPtzPad()
         root.addView(ptzPad, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START))
+
+        val d = resources.displayMetrics.density
+        tapoButton = TextView(this).apply {
+            setText(R.string.tapo_title)
+            setTextColor(Color.WHITE); textSize = 14f
+            setPadding((14 * d).toInt(), (10 * d).toInt(), (14 * d).toInt(), (10 * d).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply { setColor(Color.argb(130, 0, 0, 0)); cornerRadius = 8 * d }
+            setOnClickListener { showTapo(true) }
+            visibility = View.GONE
+        }
+        root.addView(tapoButton, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START)
+            .apply { leftMargin = (20 * d).toInt(); bottomMargin = leftMargin })
+        tapoPanel = TapoPanel(this, { tapo }) { showTapo(false) }.apply { visibility = View.GONE }
+        val size = resources.displayMetrics
+        root.addView(tapoPanel, if (size.widthPixels > size.heightPixels)
+            FrameLayout.LayoutParams(minOf((380 * d).toInt(), size.widthPixels / 2), FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END)
+            else FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, size.heightPixels * 55 / 100, Gravity.BOTTOM))
 
         setContentView(root)
         hideSystemBars()
@@ -193,6 +216,15 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         ptzs = ipConfigs.filter { it.usable && it.kind == IpCamKind.XIONGMAI }.associate { cam ->
             cam.channel to PtzClient(cam, savedLens(cam)) { e -> ui.post { if (focused?.channel == cam.channel) showPtzError(e); showLens() } }
         }
+        tapos = ipConfigs.filter { it.usable && it.kind == IpCamKind.TAPO }.associate { cam ->
+            cam.channel to TapoClient(cam) { reopen ->
+                ui.post {
+                    if (reopen && client != null && tileByChannel[cam.channel]?.visibility == View.VISIBLE) ipClients[cam.channel]?.restart()
+                    if (focused?.channel == cam.channel) tapoPanel.refresh()
+                }
+            }
+        }
+        if (tapoPanel.visibility == View.VISIBLE) tapo?.open()
         ptzs.values.forEach { it.speed = ptzSpeed }
         ptz?.ready(ptzPad.visibility == View.VISIBLE)
         showLens()
@@ -210,6 +242,8 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         ipClients.values.forEach { it.stop() }
         ptzs.values.forEach { it.close() }          // stops a camera that is turning
         ptzs = emptyMap()
+        tapos.values.forEach { it.close() }
+        tapos = emptyMap()
         super.onStop()
     }
 
@@ -257,6 +291,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
     private fun unfocus() {
         if (editing) { setEditing(false); return }
+        if (tapoPanel.visibility == View.VISIBLE) { showTapo(false); return }
         if (focused?.resetZoom() == true) return
         focused = null
         unregisterBack()
@@ -289,7 +324,28 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         }
         if (pad) showLens() else { zoomHeld(0f); showPtzError(null) }
         ptzPad.visibility = if (pad) View.VISIBLE else View.GONE
+        if (!tapoFocused) showTapo(false) else if (tapoPanel.visibility != View.VISIBLE) tapoButton.visibility = View.VISIBLE
         updateStatus()
+    }
+
+    // ---- Tapo camera: its settings ----
+
+    private val tapoFocused get() = !editing && ipConfigs.any { it.usable && it.channel == focused?.channel && it.kind == IpCamKind.TAPO }
+
+    /** The picture keeps the rest of the screen, to see the effect. */
+    private fun showTapo(on: Boolean) {
+        tapoPanel.visibility = if (on) View.VISIBLE else View.GONE
+        tapoButton.visibility = if (!on && tapoFocused) View.VISIBLE else View.GONE
+        gear.visibility = if (on || editing) View.GONE else View.VISIBLE
+        val p = tapoPanel.layoutParams as FrameLayout.LayoutParams
+        val c = content.layoutParams as FrameLayout.LayoutParams
+        val right = if (on && p.width > 0) p.width else 0
+        val bottom = if (on && p.width <= 0) p.height else 0
+        if (c.rightMargin != right || c.bottomMargin != bottom) {
+            c.setMargins(0, 0, right, bottom)
+            content.layoutParams = c
+        }
+        if (on) { tapo?.open(); tapoPanel.refresh() }
     }
 
     // ---- IP camera: turn and zoom ----

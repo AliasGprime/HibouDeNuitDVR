@@ -28,7 +28,8 @@ public:
     bool TakePicture(std::vector<uint8_t>& bgra, int& width, int& height);
 
     std::atomic<uint64_t> decodedFrames{0};
-    std::atomic<uint64_t> receivedFrames{0};
+    std::atomic<uint64_t> receivedFrames{0}, receivedBytes{0};
+    std::atomic<int> light{50};     // see PictureLight
     std::atomic<bool> decoderFailed{false};
     std::atomic<uint64_t> gaps{0};  // missing-frame resynchronisations
 

@@ -37,6 +37,7 @@ On peut désactiver la vérification dans les réglages, ou ignorer une version 
 - Caméras désactivables dans les réglages : une caméra décochée n'est jamais demandée au DVR et n'utilise aucune bande passante.
 - Caméras IP du réseau local (jusqu'à 16) : chacune dans sa case à côté des caméras du DVR, en RTSP, sans passer par le service en ligne du fabricant.
 - Zoom dans l'image d'une caméra ou d'un stream affiché seul, à la molette ou avec deux doigts, sans bouger la caméra.
+- Réglages d'image d'une caméra Tapo depuis l'application, et débit reçu affiché quand une caméra est seule à l'écran.
 - Format d'image au choix pour chaque caméra : d'origine, 4:3, 16:9 ou toute la case, en étirant l'image ou en coupant ses bords.
 - Widget « Performances » (Windows et Linux) : une case de la disposition peut afficher l'état de l'ordinateur à la place d'une caméra.
 - Reconnexion automatique.
@@ -113,6 +114,8 @@ Tout est enregistré dès qu'on touche « Terminé ».
 - « Proche » et « Large », ou la touche L, changent de lentille. La caméra n'a pas de commande directe pour ça : l'application passe par les crans de son zoom, ce qui prend quelques secondes, et une dizaine la toute première fois. Plusieurs appareils peuvent s'en servir. Si la lentille affichée n'est pas celle du bouton bleu, parce qu'un autre appareil l'a changée, appuyer sur la lentille voulue ; si une autre application que HibouDeNuitDVR a zoomé, appuyer une deuxième fois.
 
 Les commandes passent par le port 34567 de la caméra, sur le réseau local ; ne pas ouvrir ce port sur Internet.
+
+**Régler une caméra Tapo** — afficher la caméra seule, puis « Réglages de la caméra » (ou la touche R sous Windows et Linux) : images par seconde, débit, taille, type de débit, qualité, contraste, netteté, couleur, WDR, balance des blancs, jour ou nuit, caméra fixée à l'envers. Chaque changement est envoyé tout de suite à la caméra, et un réglage qu'elle n'a pas gardé passe en rouge. La luminosité (Windows et Linux) est faite par l'application, donc propre à chaque appareil. L'application parle directement à la caméra (port 443 du réseau local, à ne pas ouvrir sur Internet), sans compte TP-Link. Vérifié sur une Tapo C110 ; d'autres modèles peuvent en offrir moins.
 
 L'application ne se connecte qu'à l'adresse indiquée, mais elle n'empêche pas la caméra de joindre les serveurs de son fabricant : pour cela, bloquer l'accès Internet de la caméra dans le routeur. Le mot de passe RTSP circule sans chiffrement sur le réseau local.
 

@@ -1,4 +1,5 @@
 #include "video_channel.h"
+#include "picture_light.h"
 #include "util.h"
 
 #include <mfapi.h>
@@ -282,6 +283,7 @@ VideoChannel::~VideoChannel() {
 
 void VideoChannel::Submit(std::vector<uint8_t>&& data, bool keyFrame, bool h265) {
     receivedFrames++;
+    receivedBytes += data.size();
     {
         std::lock_guard<std::mutex> g(qlock_);
 #ifdef HIBOU_TEST_NO_GAP_CHECK  // test builds only: shows what happens without the protection
@@ -331,6 +333,7 @@ void VideoChannel::Run() {
         bool h265 = false;
         std::vector<uint8_t> bgra;
         double avgLuma = -1;
+        PictureLight lighting;
         auto onPicture = [&](const Yuv& p) {
             const int w = p.w, h = p.h;
             if (DebugEnabled()) {
@@ -342,7 +345,9 @@ void VideoChannel::Run() {
                 avgLuma = avgLuma < 0 ? luma : avgLuma * 0.95 + luma * 0.05;
             }
             bgra.resize(size_t(w) * h * 4);
-            YuvToBgra(p, bgra.data());
+            Yuv lit = p;
+            lit.y = lighting.Apply(p.y, lit.yPitch, w, h, p.full, light);
+            YuvToBgra(lit, bgra.data());
             {
                 std::lock_guard<std::mutex> g(plock_);
                 picture_.swap(bgra);

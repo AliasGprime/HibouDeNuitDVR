@@ -10,6 +10,7 @@
 #include "settings.h"
 #include "settings_dialog.h"
 #include "stream_view.h"
+#include "tapo_panel.h"
 #include "updater.h"
 #include "util.h"
 #include "video_channel.h"
@@ -62,6 +63,15 @@ struct Tile {
     QImage image;
     uint64_t lastDecoded = 0, lastReceived = 0;
     int fps = 0, rxFps = 0;
+    uint64_t lastBytes = 0;
+    std::array<uint64_t, 5> bytes = {};   // received in each of the last seconds
+    int seconds = 0;
+    // Over a few seconds: the whole pictures sent now and then weigh much more than the others.
+    int Kbits() const {
+        uint64_t sum = 0;
+        for (uint64_t b : bytes) sum += b;
+        return int(sum * 8 / 1000 / uint64_t(std::clamp(seconds, 1, int(bytes.size()))));
+    }
 };
 
 constexpr float kHintHeight = 28;
@@ -160,6 +170,16 @@ private:
     void SaveLens();
     void ZoomViewStep(double factor);  // around the middle
     void PtzHold(PtzMove move);        // turns the IP camera until PtzHold(None)
+    bool TapoShown() const { return tapoOpen_ && Tapo() && !editing_; }
+    void ShowTapo(bool on);
+    TapoState TapoNow() const;
+    void SetTapo(const std::string& key, const std::string& value);
+    TapoPanel TapoLayout();
+    QRectF TapoButton() const;         // opens the panel
+    bool TapoPress(QPointF pt);        // false: not on the panel nor on its button
+    void TapoDrag(QPointF pt);
+    void DrawTapo(QPainter& p);
+    void Reopen(int channel);
     void OnStateChanged(DvrClient::State state, const QString& message);
     void OnPicture(int channel);
     void UpdateFps();
@@ -197,6 +217,7 @@ private:
     void ShowAbout();
 
     // geometry
+    QRectF View() const;               // room of the camera shown alone: beside the panel if the window is wide enough
     QRectF GridArea() const;
     QRectF CellRect(int col, int row, int w, int h) const;
     bool CellAt(QPointF pt, int& col, int& row) const;
@@ -220,12 +241,17 @@ private:
     struct IpCam {
         std::unique_ptr<RtspClient> client;   // feeds its channel
         std::unique_ptr<PtzClient> ptz;       // turns it and changes its lens (XiongMai only)
+        std::unique_ptr<TapoClient> tapo;     // its picture settings (Tapo only)
         QString status;                  // shown in its cell, empty = playing
         QString error;                   // of the last move
     };
     std::array<IpCam, kMaxIpCameras> ipCams_;   // by slot; declared after channels_: stopped first
     IpCam& Ip(int channel) { return ipCams_[size_t(channel - kIpCamera)]; }
     PtzClient* Ptz() const { return IsIpCamera(focused_) ? ipCams_[size_t(focused_ - kIpCamera)].ptz.get() : nullptr; }   // of the camera shown alone
+    TapoClient* Tapo() const { return IsIpCamera(focused_) ? ipCams_[size_t(focused_ - kIpCamera)].tapo.get() : nullptr; }
+    bool tapoOpen_ = false, tapoReboot_ = false;
+    float tapoScroll_ = 0;
+    std::string tapoTrack_;            // setting whose slider is held
     PtzClient* turning_ = nullptr;     // camera that PtzHold is turning
     PtzMove ptzHeld_ = PtzMove::None;
     QTimer zoomTimer_;                 // + or - held
@@ -257,7 +283,7 @@ private:
     QNetworkAccessManager net_;
     QTimer fpsTimer_;
 
-    QFont labelFont_, fpsFont_, statusFont_, toolFont_, hintFont_, bigFont_;
+    QFont labelFont_, fpsFont_, statusFont_, toolFont_, hintFont_, bigFont_, headFont_;
 };
 
 Viewer::Viewer() {
@@ -281,6 +307,7 @@ Viewer::Viewer() {
     fpsFont_ = make(13);
     statusFont_ = make(16);
     toolFont_ = make(14);
+    headFont_ = make(15, QFont::DemiBold);
     hintFont_ = make(12.5f);
     bigFont_ = make(30, QFont::Light);
 
@@ -321,12 +348,14 @@ void Viewer::Start() {
 
 void Viewer::StartStreaming() {
     focused_ = -1;
-    for (int ch : EnabledChannels(settings_))
+    for (int ch : EnabledChannels(settings_)) {
         channels_[ch] = std::make_unique<VideoChannel>([this, ch] {
             // Decoder thread: one queued repaint per camera at a time.
             if (!picturePending_[ch].exchange(true))
                 QMetaObject::invokeMethod(this, [this, ch] { OnPicture(ch); }, Qt::QueuedConnection);
         });
+        channels_[ch]->light = settings_.Light(ch);
+    }
     status_.clear();
     streaming_.clear();
     client_ = std::make_unique<DvrClient>(settings_.dvr, this);
@@ -347,6 +376,10 @@ void Viewer::StartStreaming() {
             [this, ch = config.channel](std::vector<uint8_t>&& data, bool keyFrame, bool h265) {
                 channels_[ch]->Submit(std::move(data), keyFrame, h265);
             });
+        if (config.Kind() == IpCamKind::Tapo)
+            cam.tapo = std::make_unique<TapoClient>(config, [this, ch = config.channel](bool restart) {
+                QMetaObject::invokeMethod(this, [this, ch, restart] { if (restart) Reopen(ch); update(); }, Qt::QueuedConnection);
+            });
         if (config.Kind() != IpCamKind::XiongMai) continue;
         cam.ptz = std::make_unique<PtzClient>(config, [this, &cam](const std::string& error) {
             QMetaObject::invokeMethod(this, [this, &cam, e = QString::fromStdString(error)] { cam.error = e; update(); }, Qt::QueuedConnection);
@@ -365,12 +398,13 @@ void Viewer::StopStreaming() {
     SaveLens();
     for (auto& c : ipCams_) {
         c.ptz.reset();
+        c.tapo.reset();
         c.client.reset();
         c.status.clear();
         c.error.clear();
     }
     for (auto& c : channels_) c.reset();
-    for (auto& t : tiles_) { t.image = QImage(); t.buf.clear(); t.fps = t.rxFps = 0; t.lastDecoded = t.lastReceived = 0; }
+    for (auto& t : tiles_) { t.image = QImage(); t.buf.clear(); t.fps = t.rxFps = 0; t.lastDecoded = t.lastReceived = t.lastBytes = 0; t.bytes = {}; t.seconds = 0; }
     for (auto& p : picturePending_) p = false;
     streaming_.clear();
 }
@@ -384,7 +418,7 @@ void Viewer::OnPicture(int ch) {
     t.image = QImage(t.buf.data(), w, h, w * 4, QImage::Format_RGB32);
     if (editing_ && drag_ != Drag::None) { update(); return; }
     QRectF r = TileRect(ch);
-    if (!r.isEmpty()) update(r.toAlignedRect());
+    if (!r.isEmpty()) update((ch == focused_ ? View() : r).toAlignedRect());
 }
 
 void Viewer::UpdateFps() {
@@ -398,6 +432,10 @@ void Viewer::UpdateFps() {
         t.rxFps = int(r - t.lastReceived);
         t.lastDecoded = d;
         t.lastReceived = r;
+        const uint64_t bytes = vc->receivedBytes;
+        if (streaming_.count(ch)) t.bytes[size_t(t.seconds++) % t.bytes.size()] = bytes - t.lastBytes;
+        else { t.bytes = {}; t.seconds = 0; }
+        t.lastBytes = bytes;
     }
     UpdateStreams();
     update();
@@ -408,6 +446,8 @@ void Viewer::ApplyLayout() {
     view_ = {};
     viewDown_ = viewDrag_ = false;
     if (!PtzShown()) PtzHold(PtzMove::None);
+    if (!Tapo()) tapoOpen_ = false;
+    else ptzMouse_.restart();                    // shows where the settings are
     std::set<int> want;
     if (focused_ >= 0) want.insert(focused_);
     else for (const auto& c : Layout().cells) want.insert(c.channel);
@@ -430,7 +470,7 @@ void Viewer::ApplyLayout() {
         }
         streaming_ = want;
     }
-    setMouseTracking(editing_ || PtzShown());
+    setMouseTracking(editing_ || PtzShown() || Tapo());
     if (!editing_) unsetCursor();
     UpdateStreams();
     update();
@@ -469,7 +509,7 @@ bool Viewer::AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew) {
     if (answer == IpCamAnswer::Remove) {
         const QString q = "Retirer « " + NameOf(channel) + " » de l'application ?";
         if (QMessageBox::question(this, APP_NAME, q, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return false;
-        edited.formats[channel] = edited.turns[channel] = 0;
+        edited.formats[channel] = edited.turns[channel] = edited.lights[channel] = 0;
         if (old) edited.ipCams.erase(edited.ipCams.begin() + (old - edited.ipCams.data()));
         return true;
     }
@@ -555,23 +595,34 @@ void Viewer::DragView(QPointF pt) {
     if (!viewDrag_ && std::abs(d.x()) < 4 && std::abs(d.y()) < 4) return;   // still a click
     viewDrag_ = true;
     viewAt_ = pt;
-    if (width() < 4 || height() < 4) return;
-    view_.Move(d.x(), d.y(), FitTile(focused_, width(), height()), width(), height());
+    const QRectF v = View();
+    if (v.width() < 4 || v.height() < 4) return;
+    view_.Move(d.x(), d.y(), FitTile(focused_, v.width(), v.height()), v.width(), v.height());
     UpdateStreams();
     update();
 }
 
 void Viewer::wheelEvent(QWheelEvent* e) {
-    if (!CanZoomView() || width() < 4 || height() < 4) return;
-    const QPointF at = e->position() - QPointF(width() / 2.0, height() / 2.0);
-    view_.Zoom(std::pow(1.25, e->angleDelta().y() / 120.0), at.x(), at.y(), FitTile(focused_, width(), height()), width(), height());
+    if (TapoShown()) {
+        const TapoPanel p = TapoLayout();
+        if (e->position().x() >= p.x) {
+            tapoScroll_ = std::clamp(tapoScroll_ - float(e->angleDelta().y()) / 120 * 64, 0.f, p.overflow);
+            update();
+            return;
+        }
+    }
+    const QRectF v = View();
+    if (!CanZoomView() || v.width() < 4 || v.height() < 4) return;
+    const QPointF at = e->position() - v.center();
+    view_.Zoom(std::pow(1.25, e->angleDelta().y() / 120.0), at.x(), at.y(), FitTile(focused_, v.width(), v.height()), v.width(), v.height());
     UpdateStreams();
     update();
 }
 
 void Viewer::ZoomViewStep(double factor) {
-    if (!CanZoomView() || width() < 4 || height() < 4) return;
-    view_.Zoom(factor, 0, 0, FitTile(focused_, width(), height()), width(), height());
+    const QRectF v = View();
+    if (!CanZoomView() || v.width() < 4 || v.height() < 4) return;
+    view_.Zoom(factor, 0, 0, FitTile(focused_, v.width(), v.height()), v.width(), v.height());
     UpdateStreams();
     update();
 }
@@ -630,6 +681,139 @@ void Viewer::SetLens(PtzMove lens) {
     ptzMouse_.restart();
     view_ = {};                                  // another picture: start from the whole of it
     update();
+}
+
+// ---------------------------------------------------------------- settings of a Tapo camera
+
+QRectF Viewer::View() const {
+    const double panel = TapoPanelWidth(float(width()), 1);
+    return QRectF(0, 0, TapoShown() && width() > panel * 2 ? width() - panel : width(), height());
+}
+
+void Viewer::ShowTapo(bool on) {
+    if (on && !Tapo()) return;
+    tapoOpen_ = on;
+    tapoTrack_.clear();
+    ptzMouse_.restart();
+    if (on) Tapo()->Open();
+    update();
+}
+
+// Another size: the video starts again.
+void Viewer::Reopen(int ch) {
+    if (!streaming_.count(ch) || !Ip(ch).client) return;
+    Ip(ch).client->Stop();
+    channels_[ch]->Reset();
+    Ip(ch).client->Start();
+}
+
+// What the camera says, and what the app does by itself.
+TapoState Viewer::TapoNow() const {
+    TapoState state = Tapo()->State();
+    if (state.ready) state.values[kTapoLight].value = std::to_string(settings_.Light(focused_));
+    return state;
+}
+
+void Viewer::SetTapo(const std::string& key, const std::string& value) {
+    if (key != kTapoLight) { Tapo()->Set(key, value); return; }
+    const int light = std::clamp(std::atoi(value.c_str()), 0, 100);
+    settings_.lights[focused_] = light == 50 ? 0 : light + 1;
+    if (channels_[focused_]) channels_[focused_]->light = light;
+}
+
+TapoPanel Viewer::TapoLayout() {
+    const TapoState state = TapoNow();
+    TapoPanel p = LayoutTapoPanel(state, float(width()), float(height()), 1, tapoScroll_);
+    if (tapoScroll_ <= p.overflow || !state.ready) return p;
+    tapoScroll_ = p.overflow;                    // the window has grown
+    return LayoutTapoPanel(state, float(width()), float(height()), 1, tapoScroll_);
+}
+
+QRectF Viewer::TapoButton() const {
+    const QRectF gear = GearRect();
+    return QRectF(gear.left() - 188, gear.top(), 180, gear.height());
+}
+
+bool Viewer::TapoPress(QPointF pt) {
+    if (!Tapo() || editing_) return false;
+    if (!TapoShown()) {
+        if (!TapoButton().contains(pt)) return false;
+        ShowTapo(true);
+        return true;
+    }
+    const TapoPanel p = TapoLayout();
+    if (pt.x() < p.x) return false;
+    if (const TapoItem* i = p.At(float(pt.x()), float(pt.y()))) {
+        if (i->kind == TapoItem::Close) ShowTapo(false);
+        else if (i->kind == TapoItem::Restore) { Tapo()->Restore(); SetTapo(kTapoLight, "50"); }
+        else if (i->kind == TapoItem::Reboot) tapoReboot_ = true;      // asked once the button is released
+        else if (i->kind == TapoItem::Button) SetTapo(i->key, i->value);
+        else { tapoTrack_ = i->key; TapoDrag(pt); }
+    }
+    update();
+    return true;
+}
+
+void Viewer::TapoDrag(QPointF pt) {
+    if (!TapoShown()) return;
+    for (const TapoItem& i : TapoLayout().items)
+        if (i.kind == TapoItem::Track && i.key == tapoTrack_) {
+            const std::string v = TapoTrackValue(TapoNow(), i, float(pt.x()));
+            if (!v.empty()) SetTapo(i.key, v);
+        }
+    update();
+}
+
+void Viewer::DrawTapo(QPainter& p) {
+    p.save();
+    p.setPen(Qt::NoPen);
+    if (!TapoShown()) {
+        if (ptzMouse_.elapsed() <= 4000) {
+            p.setBrush(kPanel);
+            p.drawRoundedRect(TapoButton(), 6, 6);
+            p.setFont(toolFont_);
+            p.setPen(kWhite);
+            p.drawText(TapoButton(), Qt::AlignCenter, "Réglages de la caméra");
+        }
+        p.restore();
+        return;
+    }
+    const TapoPanel panel = TapoLayout();
+    p.fillRect(QRectF(panel.x, 0, panel.w, panel.h), kShadow);
+    for (size_t n = 0; n < panel.items.size(); n++) {
+        const TapoItem& i = panel.items[n];
+        if (n == panel.fixed) p.setClipRect(QRectF(panel.x, panel.listTop, panel.w, panel.h - panel.listTop));
+        const QRectF r(i.x, i.y, i.w, i.h);
+        int align = Qt::AlignCenter;
+        QColor color = kWhite;
+        p.setFont(hintFont_);
+        p.setPen(Qt::NoPen);
+        if (i.kind == TapoItem::Button || i.kind >= TapoItem::Close) {
+            p.setBrush(i.on ? kAccent : kButton);
+            p.drawRoundedRect(r, 5, 5);
+        } else if (i.kind == TapoItem::Track) {
+            const QPointF at(r.left() + double(i.fill) * r.width(), r.center().y());
+            p.setPen(QPen(kDim, 3));
+            p.drawLine(at, QPointF(r.right(), at.y()));
+            p.setPen(QPen(kAccent, 3));
+            p.drawLine(QPointF(r.left(), at.y()), at);
+            p.setPen(Qt::NoPen);
+            p.setBrush(kWhite);
+            p.drawEllipse(at, 7, 7);
+        } else if (i.kind != TapoItem::Value) {
+            align = Qt::AlignLeft | Qt::AlignVCenter;
+            if (i.kind == TapoItem::Title || i.kind == TapoItem::Group) p.setFont(headFont_);
+            if (i.kind == TapoItem::Group) color = kAccent;
+            if (i.on) color = kRed;
+        }
+        p.setPen(color);
+        p.drawText(r, align, QString::fromStdString(i.text));
+    }
+    if (panel.overflow > 0) {                    // where the list stands
+        const double room = panel.h - panel.listTop, size = room * room / (room + panel.overflow);
+        p.fillRect(QRectF(width() - 5, panel.listTop + (room - size) * tapoScroll_ / panel.overflow, 4, size), kDim);
+    }
+    p.restore();
 }
 
 // ---------------------------------------------------------------- layouts
@@ -1009,7 +1193,7 @@ QRectF Viewer::TileRect(int channel) const {
 
 QRectF Viewer::GearRect() const {
     float s = 40, m = 8;
-    return QRectF(width() - s - m, height() - s - m, s, s);
+    return QRectF(View().width() - s - m, height() - s - m, s, s);
 }
 
 QRectF Viewer::RemoveButton(const QRectF& r) {
@@ -1147,6 +1331,7 @@ void Viewer::DrawTile(QPainter& p, int channel, const QRectF& r) {
         else if (settings_.hideText) {}
         else if (t.rxFps - t.fps > 2) fps = QString::number(t.fps) + " i/s (reçu " + QString::number(t.rxFps) + ")";
         else if (client_) fps = QString::number(t.fps) + " i/s";
+        if (!fps.isEmpty() && color == kGreen && channel == focused_ && t.seconds) fps = QString::number(t.Kbits()) + " kbit/s   " + fps;
         p.setFont(fpsFont_);
         DrawShadowText(p, labelRect, Qt::AlignRight | Qt::AlignTop, fps, color);
     }
@@ -1336,13 +1521,14 @@ void Viewer::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing);
     p.fillRect(rect(), Qt::black);
     if (focused_ >= 0) {
-        DrawTile(p, focused_, rect());
+        DrawTile(p, focused_, View());
     } else {
         for (const auto& c : Layout().cells) DrawTile(p, c.channel, CellRect(c.col, c.row, c.w, c.h));
     }
     for (auto& c : ipCams_)
         if (c.ptz) c.ptz->Ready(PtzShown() && c.ptz.get() == Ptz());   // logged in while the arrows are available
     if (PtzShown()) DrawPtz(p);
+    if (Tapo() && !editing_) DrawTapo(p);
     if (overlay_->isHidden()) DrawAbove(p);
     else overlay_->update();
 }
@@ -1386,6 +1572,7 @@ void Viewer::changeEvent(QEvent* e) {
 void Viewer::mousePressEvent(QMouseEvent* e) {
     if (e->button() != Qt::LeftButton) return;
     if (editing_) { OnEditMouseDown(e->position()); return; }
+    if (TapoPress(e->position())) { swallowUp_ = true; return; }
     PtzMove m = PtzAt(e->position());
     if (m == PtzMove::None) {
         if (CanZoomView() && view_.On() && !GearRect().contains(e->position())) {
@@ -1402,7 +1589,8 @@ void Viewer::mousePressEvent(QMouseEvent* e) {
 }
 
 void Viewer::mouseMoveEvent(QMouseEvent* e) {
-    if (PtzShown()) { ptzMouse_.restart(); update(); }
+    if (PtzShown() || Tapo()) { ptzMouse_.restart(); update(); }
+    if (!tapoTrack_.empty()) TapoDrag(e->position());
     if (viewDown_) DragView(e->position());
     if (!editing_) return;
     if (drag_ != Drag::None) {
@@ -1417,6 +1605,15 @@ void Viewer::mouseReleaseEvent(QMouseEvent* e) {
     QPointF pt = e->position();
     if (swallowUp_) {
         swallowUp_ = false;
+        tapoTrack_.clear();
+        if (TapoShown()) SaveSettings(settings_);           // the brightness
+        if (std::exchange(tapoReboot_, false) && Tapo()) {
+            const int channel = focused_;
+            const QString q = "Redémarrer la caméra ? L'image coupe environ une minute, puis revient toute seule.";
+            if (QMessageBox::question(this, APP_NAME, q, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes && Ip(channel).tapo)
+                Ip(channel).tapo->Reboot();
+            return;
+        }
         if (!ptzKey_) PtzHold(PtzMove::None);
         return;
     }
@@ -1436,7 +1633,7 @@ void Viewer::mouseDoubleClickEvent(QMouseEvent* e) {
     if (editing_) { OnEditMouseDown(e->position()); return; }
     QPointF pt = e->position();
     if (GearRect().contains(pt)) return;
-    if (PtzAt(pt) != PtzMove::None) { mousePressEvent(e); return; }   // second quick press
+    if (PtzAt(pt) != PtzMove::None || (Tapo() && (TapoButton().contains(pt) || (TapoShown() && pt.x() >= TapoLayout().x)))) { mousePressEvent(e); return; }   // second quick press
     // Double-click mode: a double-click on a camera shows it alone (or returns to the grid);
     // elsewhere (empty cell), it still toggles full screen.
     int ch = settings_.focusDoubleClick ? ChannelAt(pt) : -1;
@@ -1458,6 +1655,7 @@ void Viewer::keyPressEvent(QKeyEvent* e) {
     else if (ctrl && k == Qt::Key_Q) close();
     else if (k == Qt::Key_Escape) {
         if (editing_) SetEditing(false);
+        else if (TapoShown()) ShowTapo(false);
         else if (focused_ >= 0) ToggleFocus(focused_);
         else if (isFullScreen()) ToggleFullscreen();
     } else {
@@ -1470,6 +1668,8 @@ void Viewer::keyPressEvent(QKeyEvent* e) {
             if (!e->isAutoRepeat()) SetLens(Ptz()->Lens() == PtzMove::Near ? PtzMove::Wide : PtzMove::Near);
         } else if (PtzShown() && !ctrl && k == Qt::Key_V) {
             if (!e->isAutoRepeat()) { ptzMouse_.restart(); NextPtzSpeed(); }   // the button shows the result
+        } else if (Tapo() && !editing_ && !ctrl && k == Qt::Key_R) {
+            if (!e->isAutoRepeat()) ShowTapo(!tapoOpen_);
         } else if (m == PtzMove::None) QWidget::keyPressEvent(e);
         else if (!e->isAutoRepeat()) { PtzHold(m); ptzKey_ = int(e->nativeScanCode()); }
     }

@@ -55,6 +55,9 @@ class CameraTile(
         }
     private var lastCount = 0L
     private var lastReceived = 0L
+    private var lastBytes = 0L
+    /** Bytes received in each of the last seconds: the whole pictures sent now and then weigh much more than the others. */
+    private val bytes = ArrayDeque<Long>()
     private var decoderFailed = false
     /** The IP cameras are widescreen, and their video format is only known once connected. */
     private val ip = isIpCamera(channel)
@@ -144,7 +147,7 @@ class CameraTile(
             null
         }
         decoderFailed = decoder == null
-        lastCount = 0; lastReceived = 0
+        lastCount = 0; lastReceived = 0; lastBytes = 0; bytes.clear()
         // (Re)start the stream so the new decoder begins with a key frame.
         if (decoder != null && restart) callbacks.onTileSurfaceReady(this)
     }
@@ -173,6 +176,11 @@ class CameraTile(
         val got = (r - lastReceived).toInt()
         fps.text = if (got - shown > 2) context.getString(R.string.fps_label_rx, shown, got)
                    else context.getString(R.string.fps_label, shown)
+        val total = d.receivedBytes
+        bytes.addLast(total - lastBytes)
+        if (bytes.size > 5) bytes.removeFirst()
+        if (zoomable) fps.text = context.getString(R.string.fps_kbits, (bytes.average() * 8 / 1000).toInt(), fps.text)     // shown alone
+        lastBytes = total
         lastCount = n
         lastReceived = r
     }

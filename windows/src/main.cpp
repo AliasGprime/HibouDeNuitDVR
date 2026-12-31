@@ -9,6 +9,7 @@
 #include "settings.h"
 #include "settings_dialog.h"
 #include "stream_view.h"
+#include "tapo_panel.h"
 #include "updater.h"
 #include "util.h"
 #include "video_channel.h"
@@ -61,6 +62,15 @@ struct Tile {
     int picW = 0, picH = 0;
     uint64_t lastDecoded = 0, lastReceived = 0;
     int fps = 0, rxFps = 0;
+    uint64_t lastBytes = 0;
+    std::array<uint64_t, 5> bytes = {};   // received in each of the last seconds
+    int seconds = 0;
+    // Over a few seconds: the whole pictures sent now and then weigh much more than the others.
+    int Kbits() const {
+        uint64_t sum = 0;
+        for (uint64_t b : bytes) sum += b;
+        return int(sum * 8 / 1000 / uint64_t(std::clamp(seconds, 1, int(bytes.size()))));
+    }
 };
 
 std::wstring TileName(int channel) {
@@ -121,6 +131,15 @@ private:
     void SetLens(PtzMove lens);
     void SaveLens();
     void PtzHold(PtzMove move);        // turns the camera shown alone until PtzHold(None)
+    bool TapoShown() const { return tapoOpen_ && Tapo() && !editing_; }
+    void ShowTapo(bool on);
+    TapoState TapoNow() const;
+    void SetTapo(const std::string& key, const std::string& value);
+    TapoPanel TapoLayout();
+    D2D1_RECT_F TapoButton() const;    // opens the panel
+    bool TapoPress(POINT pt);          // false: not on the panel nor on its button
+    void TapoDrag(POINT pt);
+    void DrawTapo();
 
     // layouts
     CameraLayout& Layout() { return settings_.layouts.Current(); }
@@ -156,6 +175,7 @@ private:
 
     // geometry
     RECT Client() const { RECT rc; GetClientRect(hwnd_, &rc); return rc; }
+    RECT View() const;                 // room of the camera shown alone: beside the panel if the window is wide enough
     D2D1_RECT_F GridArea();
     D2D1_RECT_F CellRect(int col, int row, int w, int h);
     bool CellAt(POINT pt, int& col, int& row);
@@ -185,12 +205,18 @@ private:
     struct IpCam {
         std::unique_ptr<RtspClient> client;   // feeds its channel
         std::unique_ptr<PtzClient> ptz;       // turns it and changes its lens (XiongMai only)
+        std::unique_ptr<TapoClient> tapo;     // its picture settings (Tapo only)
         std::wstring status;                  // shown in its cell, empty = playing
         std::wstring error;                   // of the last move
     };
     std::array<IpCam, kMaxIpCameras> ipCams_;   // by slot; declared after channels_: stopped first
     IpCam& Ip(int channel) { return ipCams_[size_t(channel - kIpCamera)]; }
     PtzClient* Ptz() const { return IsIpCamera(focused_) ? ipCams_[size_t(focused_ - kIpCamera)].ptz.get() : nullptr; }   // of the camera shown alone
+    TapoClient* Tapo() const { return IsIpCamera(focused_) ? ipCams_[size_t(focused_ - kIpCamera)].tapo.get() : nullptr; }
+    bool tapoOpen_ = false;
+    float tapoScroll_ = 0;
+    bool tapoReboot_ = false;
+    std::string tapoTrack_;            // setting whose slider is held
     PtzClient* turning_ = nullptr;     // camera that PtzHold is turning
     PtzMove ptzHeld_ = PtzMove::None;
     ULONGLONG ptzHeldAt_ = 0;
@@ -231,7 +257,7 @@ private:
     ComPtr<ID2D1HwndRenderTarget> rt_;
     ComPtr<ID2D1SolidColorBrush> white_, green_, shadow_, panel_, red_, accent_, ghost_, okFill_, badFill_, button_, dim_, perfBrush_;
     ComPtr<ID2D1StrokeStyle> dash_;
-    ComPtr<IDWriteTextFormat> labelFmt_, fpsFmt_, statusFmt_, gearFmt_, toolFmt_, hintFmt_, bigFmt_;
+    ComPtr<IDWriteTextFormat> labelFmt_, sideFmt_, headFmt_, fpsFmt_, statusFmt_, gearFmt_, toolFmt_, hintFmt_, bigFmt_;
     int fmtDpi_ = 0;
     ComPtr<IDWriteTextFormat> perfLeft_, perfRight_;   // widget rows, at size perfFont_
     float perfFont_ = 0;
@@ -243,7 +269,10 @@ App* g_app = nullptr;
 
 void App::StartStreaming() {
     focused_ = -1;
-    for (int ch : EnabledChannels(settings_)) channels_[ch] = std::make_unique<VideoChannel>(hwnd_, &redrawPending_);
+    for (int ch : EnabledChannels(settings_)) {
+        channels_[ch] = std::make_unique<VideoChannel>(hwnd_, &redrawPending_);
+        channels_[ch]->light = settings_.Light(ch);
+    }
     status_.clear();
     streaming_.clear();
     client_ = std::make_unique<DvrClient>(settings_.dvr, this);
@@ -263,6 +292,10 @@ void App::StartStreaming() {
             },
             [this, ch = config.channel](std::vector<uint8_t>&& data, bool keyFrame, bool h265) {
                 channels_[ch]->Submit(std::move(data), keyFrame, h265);
+            });
+        if (config.Kind() == IpCamKind::Tapo)
+            cam.tapo = std::make_unique<TapoClient>(config, [this, ch = config.channel](bool restart) {
+                PostMessageW(hwnd_, restart ? WM_APP_REOPEN : WM_APP_REDRAW, WPARAM(ch), 0);
             });
         if (config.Kind() != IpCamKind::XiongMai) continue;
         cam.ptz = std::make_unique<PtzClient>(config, [this, &cam](const std::string& error) {
@@ -286,12 +319,13 @@ void App::StopStreaming() {
     SaveLens();
     for (auto& c : ipCams_) {
         c.ptz.reset();
+        c.tapo.reset();
         c.client.reset();
         c.status.clear();
         c.error.clear();
     }
     for (auto& c : channels_) c.reset();
-    for (auto& t : tiles_) { t.bitmap.Reset(); t.scratch.clear(); t.fps = t.rxFps = 0; }
+    for (auto& t : tiles_) { t.bitmap.Reset(); t.scratch.clear(); t.fps = t.rxFps = 0; t.lastBytes = 0; t.bytes = {}; t.seconds = 0; }
     streaming_.clear();
 }
 
@@ -300,6 +334,8 @@ void App::ApplyLayout() {
     view_ = {};
     viewDown_ = viewDrag_ = false;
     if (!PtzShown()) PtzHold(PtzMove::None);
+    if (!Tapo()) tapoOpen_ = false;
+    else ptzMouseAt_ = GetTickCount64();         // shows where the settings are
     std::set<int> want;
     if (focused_ >= 0) want.insert(focused_);
     else for (const auto& c : Layout().cells) want.insert(c.channel);
@@ -358,7 +394,7 @@ bool App::AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew) {
     if (answer == IpCamAnswer::Remove) {
         const std::wstring q = L"Retirer « " + NameOf(channel) + L" » de l'application ?";
         if (MessageBoxW(hwnd_, q.c_str(), APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
-        edited.formats[channel] = edited.turns[channel] = 0;
+        edited.formats[channel] = edited.turns[channel] = edited.lights[channel] = 0;
         if (old) edited.ipCams.erase(edited.ipCams.begin() + (old - edited.ipCams.data()));
         return true;
     }
@@ -428,7 +464,7 @@ bool App::CanZoomView() const { return focused_ >= 0 && focused_ != kPerfWidget 
 
 void App::ZoomView(double factor, POINT at) {
     if (!CanZoomView()) return;
-    const RECT rc = Client();
+    const RECT rc = View();
     const double w = rc.right, h = rc.bottom;
     if (w < 4 || h < 4) return;
     view_.Zoom(factor, at.x - w / 2, at.y - h / 2, FitTile(focused_, w, h), w, h);
@@ -436,7 +472,7 @@ void App::ZoomView(double factor, POINT at) {
 }
 
 void App::ZoomViewStep(double factor) {
-    const RECT rc = Client();
+    const RECT rc = View();
     ZoomView(factor, {rc.right / 2, rc.bottom / 2});
 }
 
@@ -446,7 +482,7 @@ void App::DragView(POINT pt) {
     if (!viewDrag_ && std::abs(dx) < Dp(4) && std::abs(dy) < Dp(4)) return;   // still a click
     viewDrag_ = true;
     viewAt_ = pt;
-    const RECT rc = Client();
+    const RECT rc = View();
     if (rc.right < 4 || rc.bottom < 4) return;
     view_.Move(dx, dy, FitTile(focused_, rc.right, rc.bottom), rc.right, rc.bottom);
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -508,6 +544,122 @@ void App::SetLens(PtzMove lens) {
     ptzMouseAt_ = GetTickCount64();
     view_ = {};                                  // another picture: start from the whole of it
     InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+// ---------------------------------------------------------------- settings of a Tapo camera
+
+RECT App::View() const {
+    RECT rc = Client();
+    const LONG panel = LONG(TapoPanelWidth(float(rc.right), Dp(1)));
+    if (TapoShown() && rc.right > panel * 2) rc.right -= panel;
+    return rc;
+}
+
+void App::ShowTapo(bool on) {
+    if (on && !Tapo()) return;
+    tapoOpen_ = on;
+    tapoTrack_.clear();
+    ptzMouseAt_ = GetTickCount64();
+    if (on) Tapo()->Open();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+// What the camera says, and what the app does by itself.
+TapoState App::TapoNow() const {
+    TapoState state = Tapo()->State();
+    if (state.ready) state.values[kTapoLight].value = std::to_string(settings_.Light(focused_));
+    return state;
+}
+
+void App::SetTapo(const std::string& key, const std::string& value) {
+    if (key != kTapoLight) { Tapo()->Set(key, value); return; }
+    const int light = std::clamp(std::atoi(value.c_str()), 0, 100);
+    settings_.lights[focused_] = light == 50 ? 0 : light + 1;
+    if (channels_[focused_]) channels_[focused_]->light = light;
+}
+
+TapoPanel App::TapoLayout() {
+    const RECT rc = Client();
+    const TapoState state = TapoNow();
+    TapoPanel p = LayoutTapoPanel(state, float(rc.right), float(rc.bottom), Dp(1), tapoScroll_);
+    if (tapoScroll_ <= p.overflow || !state.ready) return p;
+    tapoScroll_ = p.overflow;                    // the window has grown
+    return LayoutTapoPanel(state, float(rc.right), float(rc.bottom), Dp(1), tapoScroll_);
+}
+
+D2D1_RECT_F App::TapoButton() const {
+    const D2D1_RECT_F gear = GearRect();
+    return {gear.left - Dp(188), gear.top, gear.left - Dp(8), gear.bottom};
+}
+
+bool App::TapoPress(POINT pt) {
+    if (!Tapo() || editing_) return false;
+    if (!TapoShown()) {
+        if (!In(TapoButton(), pt)) return false;
+        ShowTapo(true);
+        return true;
+    }
+    const TapoPanel p = TapoLayout();
+    if (pt.x < p.x) return false;
+    if (const TapoItem* i = p.At(float(pt.x), float(pt.y))) {
+        if (i->kind == TapoItem::Close) ShowTapo(false);
+        else if (i->kind == TapoItem::Restore) { Tapo()->Restore(); SetTapo(kTapoLight, "50"); }
+        else if (i->kind == TapoItem::Reboot) tapoReboot_ = true;   // asked once the button is released
+        else if (i->kind == TapoItem::Button) SetTapo(i->key, i->value);
+        else { tapoTrack_ = i->key; TapoDrag(pt); }
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return true;
+}
+
+void App::TapoDrag(POINT pt) {
+    if (!TapoShown()) return;
+    for (const TapoItem& i : TapoLayout().items)
+        if (i.kind == TapoItem::Track && i.key == tapoTrack_) {
+            const std::string v = TapoTrackValue(TapoNow(), i, float(pt.x));
+            if (!v.empty()) SetTapo(i.key, v);
+        }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::DrawTapo() {
+    if (!TapoShown()) {
+        if (GetTickCount64() - ptzMouseAt_ > 4000) return;
+        const D2D1_RECT_F r = TapoButton();
+        const std::wstring text = L"Réglages de la caméra";
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(r, Dp(6), Dp(6)), panel_.Get());
+        rt_->DrawText(text.c_str(), UINT32(text.size()), toolFmt_.Get(), r, white_.Get());
+        return;
+    }
+    const TapoPanel p = TapoLayout();
+    const RECT rc = Client();
+    rt_->FillRectangle({p.x, 0, float(rc.right), p.h}, shadow_.Get());
+    for (size_t n = 0; n < p.items.size(); n++) {
+        const TapoItem& i = p.items[n];
+        if (n == p.fixed) rt_->PushAxisAlignedClip({p.x, p.listTop, float(rc.right), p.h}, D2D1_ANTIALIAS_MODE_ALIASED);
+        const D2D1_RECT_F r = {i.x, i.y, i.x + i.w, i.y + i.h};
+        const std::wstring text = FromUtf8(i.text);
+        IDWriteTextFormat* fmt = hintFmt_.Get();
+        ID2D1Brush* brush = white_.Get();
+        if (i.kind == TapoItem::Button || i.kind >= TapoItem::Close)
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(r, Dp(5), Dp(5)), i.on ? accent_.Get() : button_.Get());
+        else if (i.kind == TapoItem::Track) {
+            const float y = (r.top + r.bottom) / 2, x = r.left + i.fill * i.w;
+            rt_->DrawLine({r.left, y}, {r.right, y}, dim_.Get(), Dp(3));
+            rt_->DrawLine({r.left, y}, {x, y}, accent_.Get(), Dp(3));
+            rt_->FillEllipse(D2D1::Ellipse({x, y}, Dp(7), Dp(7)), white_.Get());
+        } else if (i.kind != TapoItem::Value) {
+            fmt = i.kind == TapoItem::Label || i.kind == TapoItem::Status ? sideFmt_.Get() : headFmt_.Get();
+            if (i.kind == TapoItem::Group) brush = accent_.Get();
+            if (i.on) brush = red_.Get();
+        }
+        rt_->DrawText(text.c_str(), UINT32(text.size()), fmt, r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    if (p.items.size() > p.fixed) rt_->PopAxisAlignedClip();
+    if (p.overflow > 0) {                        // where the list stands
+        const float room = p.h - p.listTop, size = room * room / (room + p.overflow), top = p.listTop + (room - size) * tapoScroll_ / p.overflow;
+        rt_->FillRectangle({float(rc.right) - Dp(5), top, float(rc.right) - Dp(1), top + size}, dim_.Get());
+    }
 }
 
 // ---------------------------------------------------------------- layouts
@@ -913,7 +1065,7 @@ int App::ChannelAt(POINT pt) {
 }
 
 D2D1_RECT_F App::GearRect() const {
-    RECT rc = Client();
+    RECT rc = View();
     float s = Dp(40), m = Dp(8);
     return {rc.right - s - m, rc.bottom - s - m, rc.right - m, rc.bottom - m};
 }
@@ -1007,6 +1159,8 @@ void App::EnsureFormats() {
         f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     };
     make(L"Segoe UI", 14, labelFmt_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    make(L"Segoe UI", 12.5f, sideFmt_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    make(L"Segoe UI", 15, headFmt_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     make(L"Segoe UI", 13, fpsFmt_, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     make(L"Segoe UI", 16, statusFmt_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     statusFmt_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
@@ -1139,6 +1293,8 @@ void App::DrawTile(int channel, const D2D1_RECT_F& r) {
         else if (settings_.hideText) {}
         else if (t.rxFps - t.fps > 2) fps = std::to_wstring(t.fps) + L" i/s (reçu " + std::to_wstring(t.rxFps) + L")";
         else if (client_) fps = std::to_wstring(t.fps) + L" i/s";
+        if (!fps.empty() && fpsBrush == green_.Get() && channel == focused_ && t.seconds)
+            fps = std::to_wstring(t.Kbits()) + L" kbit/s   " + fps;
         DrawShadowText(rt_.Get(), fps, fpsFmt_.Get(), labelRect, fpsBrush, shadow_.Get(), Dp(1));
     }
     if (IsIpCamera(channel)) {
@@ -1279,7 +1435,7 @@ void App::Render() {
     rt_->Clear(D2D1::ColorF(D2D1::ColorF::Black));
     RECT rc = Client();
     if (focused_ >= 0) {
-        DrawTile(focused_, ToF(rc));
+        DrawTile(focused_, ToF(View()));
     } else {
         for (const auto& c : Layout().cells) DrawTile(c.channel, CellRect(c.col, c.row, c.w, c.h));
     }
@@ -1287,6 +1443,7 @@ void App::Render() {
     for (auto& c : ipCams_)
         if (c.ptz) c.ptz->Ready(PtzShown() && c.ptz.get() == Ptz());   // logged in while the arrows are available
     if (PtzShown()) DrawPtz();
+    if (Tapo() && !editing_) DrawTapo();
 
     std::wstring status = status_;
     if (focused_ >= kIpCamera && status.rfind(L"Connexion", 0) == 0) status.clear();   // about the DVR, which is not on screen
@@ -1578,6 +1735,10 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             t.rxFps = int(r - t.lastReceived);
             t.lastDecoded = d;
             t.lastReceived = r;
+            const uint64_t bytes = vc->receivedBytes;
+            if (streaming_.count(ch)) t.bytes[size_t(t.seconds++) % t.bytes.size()] = bytes - t.lastBytes;
+            else { t.bytes = {}; t.seconds = 0; }
+            t.lastBytes = bytes;
         }
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
@@ -1593,6 +1754,19 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
+    case WM_APP_REOPEN:                // another size or compression: the video starts again
+        if (const int ch = int(wp); streaming_.count(ch) && Ip(ch).client) {
+            Ip(ch).client->Stop();
+            channels_[ch]->Reset();
+            Ip(ch).client->Start();
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+    case WM_APP_REBOOT:
+        if (MessageBoxW(hwnd_, L"Redémarrer la caméra ? L'image coupe environ une minute, puis revient toute seule.", APP_NAME,
+                        MB_YESNO | MB_ICONQUESTION) == IDYES && Ip(int(wp)).tapo)
+            Ip(int(wp)).tapo->Reboot();
+        return 0;
     case WM_APP_STREAMS:
         UpdateStreams();
         return 0;
@@ -1601,6 +1775,10 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_LBUTTONDOWN:
         if (editing_) OnEditMouseDown({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        else if (TapoPress({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) {
+            swallowUp_ = true;
+            SetCapture(hwnd_);
+        }
         else if (PtzMove m = PtzAt({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}); m != PtzMove::None) {
             swallowUp_ = true;
             SetCapture(hwnd_);
@@ -1617,12 +1795,21 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEWHEEL: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(hwnd_, &pt);
+        if (TapoShown()) {
+            const TapoPanel p = TapoLayout();
+            if (pt.x >= p.x) {
+                tapoScroll_ = std::clamp(tapoScroll_ - GET_WHEEL_DELTA_WPARAM(wp) / float(WHEEL_DELTA) * Dp(64), 0.f, p.overflow);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+        }
         ZoomView(std::pow(1.25, GET_WHEEL_DELTA_WPARAM(wp) / double(WHEEL_DELTA)), pt);
         return 0;
     }
     case WM_MOUSEMOVE:
         if (viewDown_) DragView({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
-        if (PtzShown()) ptzMouseAt_ = GetTickCount64();
+        if (PtzShown() || Tapo()) ptzMouseAt_ = GetTickCount64();
+        if (!tapoTrack_.empty()) TapoDrag({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         if (editing_ && drag_ != Drag::None) {
             dragNow_ = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1650,6 +1837,10 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (swallowUp_) {
             swallowUp_ = false;
+            tapoTrack_.clear();
+            if (tapoReboot_ && focused_ >= 0) PostMessageW(hwnd_, WM_APP_REBOOT, WPARAM(focused_), 0);
+            tapoReboot_ = false;
+            if (TapoShown()) SaveSettings(settings_);     // the brightness
             if (ptzHeld_ != PtzMove::None && !ptzKey_) PtzHold(PtzMove::None);
             if (GetCapture() == hwnd_) ReleaseCapture();
             return 0;
@@ -1674,7 +1865,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (editing_) return 0;
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (In(GearRect(), pt)) return 0;
-        if (PtzAt(pt) != PtzMove::None) return Handle(WM_LBUTTONDOWN, wp, lp);   // second quick press
+        if (PtzAt(pt) != PtzMove::None || (Tapo() && (In(TapoButton(), pt) || (TapoShown() && pt.x >= TapoLayout().x)))) return Handle(WM_LBUTTONDOWN, wp, lp);   // second quick press
         // Double-click mode: a double-click on a camera shows it alone (or returns to the grid);
         // elsewhere (empty cell), it still toggles full screen.
         int ch = settings_.focusDoubleClick ? ChannelAt(pt) : -1;
@@ -1697,12 +1888,14 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         else if (ctrl && wp >= '1' && wp <= '9') SelectLayout(int(wp - '1'));
         else if (wp == VK_ESCAPE) {
             if (editing_) SetEditing(false);
+            else if (TapoShown()) ShowTapo(false);
             else if (focused_ >= 0) ToggleFocus(focused_);
             else if (fullscreen_) ToggleFullscreen();
         } else if (CanZoomView() && !ctrl && !(lp & 1 << 30)) {      // first press only, not the repeats
             PtzMove m = wp == VK_UP ? PtzMove::Up : wp == VK_DOWN ? PtzMove::Down : wp == VK_LEFT ? PtzMove::Left
                       : wp == VK_RIGHT ? PtzMove::Right : wp == VK_ADD || wp == VK_OEM_PLUS ? PtzMove::ZoomIn
                       : wp == VK_SUBTRACT || wp == VK_OEM_MINUS ? PtzMove::ZoomOut : PtzMove::None;
+            if (wp == 'R' && Tapo()) ShowTapo(!tapoOpen_);
             if (!PtzShown() && m != PtzMove::ZoomIn && m != PtzMove::ZoomOut) return 0;   // the others only have the zoom
             if (wp == 'L') SetLens(Ptz()->Lens() == PtzMove::Near ? PtzMove::Wide : PtzMove::Near);
             if (wp == 'V') { ptzMouseAt_ = GetTickCount64(); NextPtzSpeed(); }   // the button shows the result
@@ -1718,7 +1911,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_CAPTURECHANGED:
         if (!ptzKey_ && HWND(lp) != hwnd_) PtzHold(PtzMove::None);
-        if (HWND(lp) != hwnd_) viewDown_ = viewDrag_ = false;
+        if (HWND(lp) != hwnd_) { viewDown_ = viewDrag_ = false; tapoTrack_.clear(); }
         if (drag_ != Drag::None && HWND(lp) != hwnd_) { drag_ = Drag::None; InvalidateRect(hwnd_, nullptr, FALSE); }
         return 0;
     case WM_CLOSE:

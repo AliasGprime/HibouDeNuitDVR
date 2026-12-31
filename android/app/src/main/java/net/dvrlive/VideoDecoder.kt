@@ -59,6 +59,8 @@ class VideoDecoder(
 
     @Volatile var renderedFrames = 0L
         private set
+    @Volatile var receivedBytes = 0L
+        private set
     @Volatile var receivedFrames = 0L
         private set
     @Volatile var droppedFrames = 0L
@@ -145,6 +147,7 @@ class VideoDecoder(
         synchronized(this) {
             if (released) return
             receivedFrames++
+            receivedBytes += data.size
             if (!h265 && gapDetector.check(data) == H264GapDetector.Result.GAP && !waitingForKey) {
                 gaps++
                 Log.w(TAG, "missing frame, waiting for next key frame")

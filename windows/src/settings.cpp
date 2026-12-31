@@ -132,6 +132,7 @@ AppSettings LoadSettings() {
     };
     s.formats = ParsePictureFormats(readAscii(L"PictureFormats"));
     s.turns = ParsePictureFormats(readAscii(L"PictureTurns"), kPictureTurns);
+    s.lights = ParsePictureFormats(readAscii(L"PictureLight"), 102);
     s.focusDoubleClick = ReadInt(p, kApp, L"FocusDoubleClick", 0) != 0;
     s.perf.enabled = ReadInt(p, kPerf, L"Enabled", 0) != 0;
     s.perf.items = unsigned(ReadInt(p, kPerf, L"Items", int(kPerfDefaultItems)));
@@ -219,9 +220,10 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kApp, L"WindowBottom", std::to_wstring(s.window.bottom));
     WriteStr(p, kApp, L"Maximized", s.maximized ? L"1" : L"0");
     WriteStr(p, kApp, L"HideText", s.hideText ? L"1" : L"0");
-    const std::string formats = PictureFormatsText(s.formats), turns = PictureFormatsText(s.turns);
+    const std::string formats = PictureFormatsText(s.formats), turns = PictureFormatsText(s.turns), lights = PictureFormatsText(s.lights);
     WriteStr(p, kApp, L"PictureFormats", std::wstring(formats.begin(), formats.end()));
     WriteStr(p, kApp, L"PictureTurns", std::wstring(turns.begin(), turns.end()));
+    WriteStr(p, kApp, L"PictureLight", std::wstring(lights.begin(), lights.end()));
     WriteStr(p, kApp, L"FocusDoubleClick", s.focusDoubleClick ? L"1" : L"0");
     WriteStr(p, kPerf, L"Enabled", s.perf.enabled ? L"1" : L"0");
     WriteStr(p, kPerf, L"Items", std::to_wstring(s.perf.items));

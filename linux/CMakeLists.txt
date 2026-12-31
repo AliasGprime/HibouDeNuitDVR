@@ -23,7 +23,7 @@ set(SHARED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../windows/src")
 add_executable(hiboudenuitdvr
   src/main.cpp src/dvr_client.cpp src/video_channel.cpp src/settings.cpp src/settings_dialog.cpp
   src/updater.cpp src/desktop.cpp src/perf_source.cpp src/stream_view.cpp ${SHARED_DIR}/layout.cpp ${SHARED_DIR}/perf.cpp ${SHARED_DIR}/rtsp_client.cpp
-  ${SHARED_DIR}/ptz_client.cpp)
+  ${SHARED_DIR}/ptz_client.cpp ${SHARED_DIR}/tapo_client.cpp ${SHARED_DIR}/tapo_panel.cpp src/tapo_sys_linux.cpp)
 qt_add_resources(hiboudenuitdvr "icon" PREFIX "/" BASE res FILES res/hiboudenuitdvr.png)
 
 # The player of the streams: the only part that needs Qt WebEngine, a large package that may be missing. It is a separate
