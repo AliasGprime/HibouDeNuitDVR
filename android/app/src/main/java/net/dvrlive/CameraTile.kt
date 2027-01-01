@@ -117,8 +117,15 @@ class CameraTile(
         surfaceGone()
         val old = picture
         picture = if (zoomed) ZoomedView() else PlainView()
+        picture.visibility = visibility
         removeView(old)
         addView(picture, 0, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
+    }
+
+    /** A SurfaceView keeps its surface, and so its stream, when only the view around it is hidden: it is hidden itself. */
+    override fun setVisibility(visibility: Int) {
+        super.setVisibility(visibility)
+        picture.visibility = visibility
     }
 
     private fun measurePicture(widthSpec: Int, heightSpec: Int, set: (Int, Int) -> Unit) {

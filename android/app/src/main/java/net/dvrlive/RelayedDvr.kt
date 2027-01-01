@@ -14,6 +14,8 @@ class RelayedDvr(private val config: DvrConfig, private val relay: RelayConfig, 
     private val direct = HashSet<Int>()
     private val states = HashMap<Int, IpCamClient.Status>()
     private var dvrStarted = false
+    /** Last state of the DVR itself, which only tells it when it changes. */
+    private var dvrState: Pair<DvrClient.State, String?>? = null
 
     fun start() { if (!relay.used) dvr.start() }
 
@@ -46,26 +48,26 @@ class RelayedDvr(private val config: DvrConfig, private val relay: RelayConfig, 
     // ---- from the relay: one state for all the cameras, what goes wrong is only told when none of them has a picture ----
 
     override fun onIpState(channel: Int, state: IpCamClient.Status, message: String?) {
-        val told: DvrClient.State
-        synchronized(lock) {
+        synchronized(lock) {                                           // also while telling, to keep the states in order
             if (channel !in wanted) return
             if (state == IpCamClient.Status.DIRECT) {
                 states.remove(channel)
                 direct.add(channel)
                 dvr.startChannel(channel)
                 if (!dvrStarted) { dvrStarted = true; dvr.start() }
+                // Already connected when its cameras come back on screen: replaces what the relay's side just told.
+                dvrState?.let { (state, message) -> listener.onState(state, message) }
                 return
             }
             if (direct.remove(channel)) dvr.stopChannel(channel)   // the relay is back
             states[channel] = state
             if (direct.isNotEmpty()) return                        // the DVR itself tells its state
-            told = when {
+            listener.onState(when {
                 IpCamClient.Status.CONNECTED in states.values -> DvrClient.State.CONNECTED
                 state == IpCamClient.Status.CONNECTING -> DvrClient.State.CONNECTING
                 else -> DvrClient.State.DISCONNECTED
-            }
+            }, message)
         }
-        listener.onState(told, message)
     }
 
     override fun onIpFormat(channel: Int, h265: Boolean) {}        // always H.264
@@ -74,8 +76,10 @@ class RelayedDvr(private val config: DvrConfig, private val relay: RelayConfig, 
     // ---- from the DVR itself ----
 
     override fun onState(state: DvrClient.State, message: String?) {
-        if (relay.used && synchronized(lock) { direct.isEmpty() }) return
-        listener.onState(state, message)
+        synchronized(lock) {
+            dvrState = state to message
+            if (!relay.used || direct.isNotEmpty()) listener.onState(state, message)
+        }
     }
     override fun onStreamInfo(channel: Int, width: Int, height: Int) = listener.onStreamInfo(channel, width, height)
     override fun onFrame(channel: Int, data: ByteArray, keyFrame: Boolean) = listener.onFrame(channel, data, keyFrame)
