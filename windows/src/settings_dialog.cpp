@@ -3,35 +3,9 @@
 
 #include <commctrl.h>
 #include <commdlg.h>
-#include <functional>
 #include <vector>
 
 namespace {
-
-enum { IDC_HOST = 100, IDC_PORT, IDC_USER, IDC_PASS, IDC_CHANNELS, IDC_UPDATES, IDC_DOUBLECLICK, IDC_PERF, IDC_HIDETEXT, IDC_CHECK0 = 200, IDC_LABEL0 = 300 };
-
-struct DialogState {
-    AppSettings* settings = nullptr;
-    AppSettings edited;
-    bool saved = false;
-    bool done = false;
-    HFONT font = nullptr;
-    int dpi = 96;
-    HWND hwnd = nullptr;
-    HWND host = nullptr, port = nullptr, user = nullptr, pass = nullptr, channels = nullptr, updates = nullptr, doubleClick = nullptr, perf = nullptr, hideText = nullptr;
-    HWND checksLabel = nullptr, save = nullptr, cancel = nullptr;
-    std::vector<HWND> checks;
-    bool enabled[16];
-};
-
-int S(const DialogState* st, int v) { return MulDiv(v, st->dpi, 96); }
-
-HWND Make(DialogState* st, const wchar_t* cls, const wchar_t* text, DWORD style, int id, DWORD exStyle = 0) {
-    HWND h = CreateWindowExW(exStyle, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 10, 10, st->hwnd,
-                             (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
-    SendMessageW(h, WM_SETFONT, (WPARAM)st->font, TRUE);
-    return h;
-}
 
 std::wstring Text(HWND h) {
     int n = GetWindowTextLengthW(h);
@@ -41,107 +15,17 @@ std::wstring Text(HWND h) {
     return s;
 }
 
-int ChannelCount(DialogState* st) {
-    int n = _wtoi(Text(st->channels).c_str());
-    return n < 0 ? 0 : n > 16 ? 16 : n;
-}
+struct OptionsState { bool done = false, save = false; };
 
-void Layout(DialogState* st);
-
-void RebuildChecks(DialogState* st) {
-    for (HWND h : st->checks) DestroyWindow(h);
-    st->checks.clear();
-    int n = ChannelCount(st);
-    for (int ch = 0; ch < n; ch++) {
-        HWND c = Make(st, L"BUTTON", std::to_wstring(ch + 1).c_str(), WS_TABSTOP | BS_AUTOCHECKBOX, IDC_CHECK0 + ch);
-        SendMessageW(c, BM_SETCHECK, st->enabled[ch] ? BST_CHECKED : BST_UNCHECKED, 0);
-        st->checks.push_back(c);
-    }
-    Layout(st);
-}
-
-// Places the controls and resizes the window to fit them.
-void Layout(DialogState* st) {
-    const int margin = S(st, 16), labelH = S(st, 18), editH = S(st, 24), gap = S(st, 8), width = S(st, 380);
-    int y = margin;
-    struct Field { HWND label; HWND edit; };
-    HWND labels[5];
-    for (int i = 0; i < 5; i++) labels[i] = GetDlgItem(st->hwnd, IDC_LABEL0 + i);
-    HWND edits[5] = {st->host, st->port, st->user, st->pass, st->channels};
-    for (int i = 0; i < 5; i++) {
-        MoveWindow(labels[i], margin, y, width - 2 * margin, labelH, TRUE);
-        y += labelH;
-        MoveWindow(edits[i], margin, y, width - 2 * margin, editH, TRUE);
-        y += editH + gap;
-    }
-    MoveWindow(st->checksLabel, margin, y, width - 2 * margin, labelH, TRUE);
-    y += labelH + S(st, 2);
-    int colW = (width - 2 * margin) / 4;
-    for (size_t i = 0; i < st->checks.size(); i++) {
-        MoveWindow(st->checks[i], margin + int(i % 4) * colW, y + int(i / 4) * S(st, 24), colW, S(st, 22), TRUE);
-    }
-    y += int((st->checks.size() + 3) / 4) * S(st, 24) + gap;
-    MoveWindow(st->perf, margin, y, width - 2 * margin, S(st, 22), TRUE);
-    y += S(st, 22) + S(st, 4);
-    MoveWindow(st->hideText, margin, y, width - 2 * margin, S(st, 22), TRUE);
-    y += S(st, 22) + S(st, 4);
-    MoveWindow(st->doubleClick, margin, y, width - 2 * margin, S(st, 22), TRUE);
-    y += S(st, 22) + S(st, 4);
-    MoveWindow(st->updates, margin, y, width - 2 * margin, S(st, 22), TRUE);
-    y += S(st, 22) + gap * 2;
-    int bw = S(st, 100), bh = S(st, 28);
-    MoveWindow(st->cancel, width - margin - bw, y, bw, bh, TRUE);
-    MoveWindow(st->save, width - margin - 2 * bw - gap, y, bw, bh, TRUE);
-    y += bh + margin;
-
-    RECT r = {0, 0, width, y};
-    AdjustWindowRectExForDpi(&r, GetWindowLongW(st->hwnd, GWL_STYLE), FALSE, GetWindowLongW(st->hwnd, GWL_EXSTYLE), st->dpi);
-    SetWindowPos(st->hwnd, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
-}
-
-void Save(DialogState* st) {
-    AppSettings& e = st->edited;
-    e.dvr.host = Text(st->host);
-    while (!e.dvr.host.empty() && iswspace(e.dvr.host.back())) e.dvr.host.pop_back();
-    while (!e.dvr.host.empty() && iswspace(e.dvr.host.front())) e.dvr.host.erase(0, 1);
-    int port = _wtoi(Text(st->port).c_str());
-    e.dvr.port = port > 0 && port < 65536 ? port : 9000;
-    e.dvr.user = Text(st->user);
-    e.dvr.password = Text(st->pass);
-    int n = ChannelCount(st);
-    e.dvr.channels = n < 1 ? 8 : n;
-    e.dvr.disabled.clear();
-    for (int ch = 0; ch < e.dvr.channels; ch++) if (!st->enabled[ch]) e.dvr.disabled.insert(ch);
-    e.checkUpdates = SendMessageW(st->updates, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    e.hideText = SendMessageW(st->hideText, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    e.focusDoubleClick = SendMessageW(st->doubleClick, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    e.perf.enabled = SendMessageW(st->perf, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    e.configured = true;
-    *st->settings = e;
-    st->saved = true;
-    st->done = true;
-}
-
-LRESULT CALLBACK DialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* st = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    switch (msg) {
-    case WM_NCCREATE: {
-        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
-        break;
-    }
-    case WM_COMMAND: {
-        int id = LOWORD(wp), code = HIWORD(wp);
-        if (id == IDOK) { Save(st); return 0; }
-        if (id == IDCANCEL) { st->done = true; return 0; }
-        if (id == IDC_CHANNELS && code == EN_CHANGE) { RebuildChecks(st); return 0; }
-        if (id >= IDC_CHECK0 && id < IDC_CHECK0 + 16 && code == BN_CLICKED) {
-            st->enabled[id - IDC_CHECK0] = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            return 0;
-        }
-        break;
-    }
-    case WM_CLOSE:
+LRESULT CALLBACK OptionsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<OptionsState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+    } else if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
+        st->save = LOWORD(wp) == IDOK;
+        st->done = true;
+        return 0;
+    } else if (msg == WM_CLOSE) {
         st->done = true;
         return 0;
     }
@@ -155,74 +39,73 @@ bool ShowSettingsDialog(HWND owner, AppSettings& settings) {
     HINSTANCE inst = GetModuleHandleW(nullptr);
     if (!registered) {
         WNDCLASSEXW wc = {sizeof(wc)};
-        wc.lpfnWndProc = DialogProc;
+        wc.lpfnWndProc = OptionsProc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
         wc.lpszClassName = L"HibouSettings";
         RegisterClassExW(&wc);
         registered = true;
     }
-    DialogState st;
-    st.settings = &settings;
-    st.edited = settings;
-    for (int i = 0; i < 16; i++) st.enabled[i] = settings.dvr.disabled.count(i) == 0;
-    st.dpi = owner ? int(GetDpiForWindow(owner)) : 96;
-
+    int dpi = owner ? int(GetDpiForWindow(owner)) : 96;
+    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
     NONCLIENTMETRICSW ncm = {sizeof(ncm)};
-    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, st.dpi);
-    st.font = CreateFontIndirectW(&ncm.lfMessageFont);
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi);
+    HFONT font = CreateFontIndirectW(&ncm.lfMessageFont);
 
-    st.hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HibouSettings", L"Réglages du DVR",
-                              WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 400, 600,
-                              owner, nullptr, inst, &st);
-    const wchar_t* labelText[5] = {L"Adresse IP ou nom", L"Port", L"Identifiant", L"Mot de passe", L"Nombre de caméras"};
-    for (int i = 0; i < 5; i++) Make(&st, L"STATIC", labelText[i], 0, IDC_LABEL0 + i);
-    st.host = Make(&st, L"EDIT", settings.dvr.host.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, IDC_HOST, WS_EX_CLIENTEDGE);
-    st.port = Make(&st, L"EDIT", std::to_wstring(settings.dvr.port).c_str(), WS_TABSTOP | ES_NUMBER, IDC_PORT, WS_EX_CLIENTEDGE);
-    st.user = Make(&st, L"EDIT", settings.dvr.user.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, IDC_USER, WS_EX_CLIENTEDGE);
-    st.pass = Make(&st, L"EDIT", settings.dvr.password.c_str(), WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, IDC_PASS, WS_EX_CLIENTEDGE);
-    st.channels = Make(&st, L"EDIT", std::to_wstring(settings.dvr.channels).c_str(), WS_TABSTOP | ES_NUMBER, IDC_CHANNELS, WS_EX_CLIENTEDGE);
-    st.checksLabel = Make(&st, L"STATIC", L"Caméras actives (décocher pour ne rien recevoir)", 0, IDC_LABEL0 + 5);
-    st.perf = Make(&st, L"BUTTON", L"Widget « Performances » (état de l'ordinateur)", WS_TABSTOP | BS_AUTOCHECKBOX, IDC_PERF);
-    SendMessageW(st.perf, BM_SETCHECK, settings.perf.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    st.hideText = Make(&st, L"BUTTON", L"Masquer les textes sur les images (nom, images/s)", WS_TABSTOP | BS_AUTOCHECKBOX, IDC_HIDETEXT);
-    SendMessageW(st.hideText, BM_SETCHECK, settings.hideText ? BST_CHECKED : BST_UNCHECKED, 0);
-    st.doubleClick = Make(&st, L"BUTTON", L"Double-clic pour afficher une caméra seule (sinon un seul clic)",
-                          WS_TABSTOP | BS_AUTOCHECKBOX, IDC_DOUBLECLICK);
-    SendMessageW(st.doubleClick, BM_SETCHECK, settings.focusDoubleClick ? BST_CHECKED : BST_UNCHECKED, 0);
-    st.updates = Make(&st, L"BUTTON", L"Vérifier les mises à jour au démarrage", WS_TABSTOP | BS_AUTOCHECKBOX, IDC_UPDATES);
-    SendMessageW(st.updates, BM_SETCHECK, settings.checkUpdates ? BST_CHECKED : BST_UNCHECKED, 0);
-    st.save = Make(&st, L"BUTTON", L"Enregistrer", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK);
-    st.cancel = Make(&st, L"BUTTON", L"Annuler", WS_TABSTOP, IDCANCEL);
-    RebuildChecks(&st);
-
-    // Center on the owner.
-    RECT ro, rd;
+    struct Option { const wchar_t* text; bool* value; HWND box; };
+    Option options[] = {
+        {L"Widget « Performances » (état de l'ordinateur)", &settings.perf.enabled, nullptr},
+        {L"Masquer les textes sur les images (nom, images/s)", &settings.hideText, nullptr},
+        {L"Double-clic pour afficher une caméra seule (sinon un seul clic)", &settings.focusDoubleClick, nullptr},
+        {L"Vérifier les mises à jour au démarrage", &settings.checkUpdates, nullptr},
+    };
+    OptionsState st;
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    const int width = S(400), margin = S(16), rowH = S(28), bw = S(100), bh = S(28);
+    RECT r = {0, 0, width, margin + int(std::size(options)) * rowH + S(12) + bh + margin};
+    AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_DLGMODALFRAME, dpi);
+    RECT ro;
     if (owner) GetWindowRect(owner, &ro); else SystemParametersInfoW(SPI_GETWORKAREA, 0, &ro, 0);
-    GetWindowRect(st.hwnd, &rd);
-    int w = rd.right - rd.left, h = rd.bottom - rd.top;
-    SetWindowPos(st.hwnd, nullptr, ro.left + (ro.right - ro.left - w) / 2, ro.top + (ro.bottom - ro.top - h) / 2,
-                 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    int w = r.right - r.left, h = r.bottom - r.top;
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HibouSettings", L"Réglages de l'application", style,
+                                ro.left + (ro.right - ro.left - w) / 2, ro.top + (ro.bottom - ro.top - h) / 2, w, h,
+                                owner, nullptr, inst, &st);
+    int y = margin;
+    auto make = [&](const wchar_t* t, DWORD s, int id, int x, int cw, int ch) {
+        HWND c = CreateWindowExW(0, L"BUTTON", t, WS_CHILD | WS_VISIBLE | WS_TABSTOP | s, x, y, cw, ch, hwnd, (HMENU)(INT_PTR)id, inst, nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+        return c;
+    };
+    int id = 100;
+    for (Option& o : options) {
+        o.box = make(o.text, BS_AUTOCHECKBOX, id++, margin, width - 2 * margin, S(22));
+        SendMessageW(o.box, BM_SETCHECK, *o.value ? BST_CHECKED : BST_UNCHECKED, 0);
+        y += rowH;
+    }
+    y += S(12);
+    make(L"Enregistrer", BS_DEFPUSHBUTTON, IDOK, width - margin - 2 * bw - S(8), bw, bh);
+    make(L"Annuler", 0, IDCANCEL, width - margin - bw, bw, bh);
 
     if (owner) EnableWindow(owner, FALSE);
-    ShowWindow(st.hwnd, SW_SHOW);
-    SetForegroundWindow(st.hwnd);
-    SetFocus(settings.configured ? st.host : st.pass);
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    SetFocus(options[0].box);
     MSG m;
     while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
         if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) { st.done = true; continue; }
-        if (!IsDialogMessageW(st.hwnd, &m)) {
+        if (!IsDialogMessageW(hwnd, &m)) {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
     }
+    if (st.save)
+        for (const Option& o : options) *o.value = SendMessageW(o.box, BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (owner) EnableWindow(owner, TRUE);
-    DestroyWindow(st.hwnd);
-    DeleteObject(st.font);
+    DestroyWindow(hwnd);
+    DeleteObject(font);
     if (owner) SetForegroundWindow(owner);
-    return st.saved;
+    return st.save;
 }
 
 // ---------------------------------------------------------------- "Performances" widget
@@ -453,303 +336,6 @@ bool ShowPerfDialog(HWND owner, PerfConfig& config) {
     DeleteObject(font);
     if (owner) SetForegroundWindow(owner);
     return st.ok;
-}
-
-// ---------------------------------------------------------------- IP camera
-
-namespace {
-
-enum { ID_IP_KIND = 507, ID_IP_REMOVE = 508 };
-
-struct IpCamDialogState {
-    bool done = false;
-    IpCamAnswer answer = IpCamAnswer::Cancel;
-    HWND host = nullptr;
-    std::function<void()> onKind;
-};
-
-const wchar_t* IpCamNote(IpCamKind kind) {
-    switch (kind) {
-    case IpCamKind::Tapo: return L"Tape le compte créé dans la caméra elle-même, pas celui de TP-Link.";
-    case IpCamKind::XiongMai: return L"Le mot de passe est celui de la caméra elle-même, pas forcément celui du compte de l'application du fabricant.";
-    default: return L"Le chemin RTSP est donné par le fabricant. Par exemple : /live/ch0";
-    }
-}
-
-LRESULT CALLBACK IpCamProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* st = reinterpret_cast<IpCamDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (msg == WM_NCCREATE) {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
-    } else if (msg == WM_COMMAND && LOWORD(wp) == IDOK) {
-        if (Text(st->host).find_first_not_of(L" \t") == std::wstring::npos) {
-            MessageBoxW(hwnd, L"Il manque l'adresse de la caméra. Par exemple : 192.168.1.50", L"Caméra IP", MB_ICONWARNING);
-            SetFocus(st->host);
-            return 0;
-        }
-        st->answer = IpCamAnswer::Save;
-        st->done = true;
-        return 0;
-    } else if (msg == WM_COMMAND && (LOWORD(wp) == IDCANCEL || LOWORD(wp) == ID_IP_REMOVE)) {
-        st->answer = LOWORD(wp) == IDCANCEL ? IpCamAnswer::Cancel : IpCamAnswer::Remove;
-        st->done = true;
-        return 0;
-    } else if (msg == WM_COMMAND && LOWORD(wp) == ID_IP_KIND && HIWORD(wp) == CBN_SELCHANGE) {
-        st->onKind();
-        return 0;
-    } else if (msg == WM_CLOSE) {
-        st->done = true;
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-std::string Trimmed(std::wstring s) {
-    while (!s.empty() && iswspace(s.back())) s.pop_back();
-    while (!s.empty() && iswspace(s.front())) s.erase(0, 1);
-    return ToUtf8(s);
-}
-
-}  // namespace
-
-IpCamAnswer ShowIpCamDialog(HWND owner, IpCamConfig& config, bool isNew) {
-    static bool registered = false;
-    HINSTANCE inst = GetModuleHandleW(nullptr);
-    if (!registered) {
-        WNDCLASSEXW wc = {sizeof(wc)};
-        wc.lpfnWndProc = IpCamProc;
-        wc.hInstance = inst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        wc.lpszClassName = L"HibouIpCam";
-        RegisterClassExW(&wc);
-        registered = true;
-    }
-    int dpi = owner ? int(GetDpiForWindow(owner)) : 96;
-    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
-    NONCLIENTMETRICSW ncm = {sizeof(ncm)};
-    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi);
-    HFONT font = CreateFontIndirectW(&ncm.lfMessageFont);
-
-    IpCamDialogState st;
-    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    const int width = S(380), margin = S(16), rowH = S(26), fieldH = S(50), noteH = S(50), bw = S(100), bh = S(28);
-    const int height = margin + 6 * fieldH + 2 * rowH + S(6) + noteH + S(8) + bh + margin;
-    RECT r = {0, 0, width, height};
-    AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_DLGMODALFRAME, dpi);
-    RECT ro;
-    if (owner) GetWindowRect(owner, &ro); else SystemParametersInfoW(SPI_GETWORKAREA, 0, &ro, 0);
-    int w = r.right - r.left, h = r.bottom - r.top;
-    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HibouIpCam", isNew ? L"Ajouter une caméra IP" : L"Caméra IP", style,
-                                ro.left + (ro.right - ro.left - w) / 2, ro.top + (ro.bottom - ro.top - h) / 2, w, h,
-                                owner, nullptr, inst, &st);
-    int y = margin;
-    auto make = [&](const wchar_t* cls, const wchar_t* t, DWORD s, int id, int x, int cw, int ch, DWORD ex = 0) {
-        HWND c = CreateWindowExW(ex, cls, t, WS_CHILD | WS_VISIBLE | s, x, y, cw, ch, hwnd, (HMENU)(INT_PTR)id, inst, nullptr);
-        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
-        return c;
-    };
-    auto check = [&](const wchar_t* t, int id, bool on) {
-        HWND c = make(L"BUTTON", t, WS_TABSTOP | BS_AUTOCHECKBOX, id, margin, width - 2 * margin, S(22));
-        SendMessageW(c, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
-        y += rowH;
-        return c;
-    };
-    auto field = [&](const wchar_t* t, int id, const std::wstring& v, DWORD s) {
-        make(L"STATIC", t, 0, id + 50, margin, width - 2 * margin, S(18));
-        y += S(18);
-        HWND c = make(L"EDIT", v.c_str(), WS_TABSTOP | ES_AUTOHSCROLL | s, id, margin, width - 2 * margin, S(24), WS_EX_CLIENTEDGE);
-        y += fieldH - S(18);
-        return c;
-    };
-    HWND name = field(L"Nom", 509, FromUtf8(config.name), 0);
-    SendMessageW(name, EM_SETCUEBANNER, TRUE, (LPARAM)L"Par exemple : Salon");
-    SendMessageW(name, EM_SETLIMITTEXT, 40, 0);
-    make(L"STATIC", L"Marque", 0, 557, margin, width - 2 * margin, S(18));
-    y += S(18);
-    HWND kind = make(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, ID_IP_KIND, margin, width - 2 * margin, S(120));
-    for (const wchar_t* k : {L"Tapo (TP-Link)", L"iCSee, XMEye", L"Autre marque"}) SendMessageW(kind, CB_ADDSTRING, 0, (LPARAM)k);
-    SendMessageW(kind, CB_SETCURSEL, WPARAM(config.Kind()), 0);
-    y += fieldH - S(18);
-    // The address and the port on the same line.
-    const int portW = S(70), hostW = width - 2 * margin - portW - S(8);
-    make(L"STATIC", L"Adresse IP ou nom", 0, 551, margin, hostW, S(18));
-    make(L"STATIC", L"Port", 0, 552, margin + hostW + S(8), portW, S(18));
-    y += S(18);
-    HWND host = make(L"EDIT", FromUtf8(config.host).c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 501, margin, hostW, S(24), WS_EX_CLIENTEDGE);
-    HWND port = make(L"EDIT", std::to_wstring(config.port).c_str(), WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER, 502, margin + hostW + S(8), portW, S(24), WS_EX_CLIENTEDGE);
-    y += fieldH - S(18);
-    HWND user = field(L"Identifiant", 503, FromUtf8(config.user), 0);
-    HWND pass = field(L"Mot de passe", 504, FromUtf8(config.password), ES_PASSWORD);
-    HWND path = field(L"Chemin RTSP (autre marque)", 505, config.Kind() == IpCamKind::Other ? FromUtf8(config.path) : L"", 0);
-    HWND low = check(L"Image réduite (moins de travail pour l'ordinateur)", 506, config.lowRes);
-    HWND enabled = check(L"Afficher cette caméra", 500, config.enabled);
-    y += S(6);
-    HWND note = make(L"STATIC", L"", 0, 560, margin, width - 2 * margin, noteH);
-    y += noteH + S(8);
-    make(L"BUTTON", L"Enregistrer", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, width - margin - 2 * bw - S(8), bw, bh);
-    make(L"BUTTON", L"Annuler", WS_TABSTOP, IDCANCEL, width - margin - bw, bw, bh);
-    if (!isNew) make(L"BUTTON", L"Retirer…", WS_TABSTOP, ID_IP_REMOVE, margin, bw, bh);
-    auto chosen = [&] { return IpCamKind(SendMessageW(kind, CB_GETCURSEL, 0, 0)); };
-    st.host = host;
-    st.onKind = [&] {
-        const IpCamKind k = chosen();
-        EnableWindow(path, k == IpCamKind::Other);
-        SetWindowTextW(note, IpCamNote(k));
-        // The account every iCSee camera comes with.
-        if (k == IpCamKind::XiongMai && Text(user).empty()) SetWindowTextW(user, L"admin");
-        else if (k == IpCamKind::Tapo && Text(user) == L"admin") SetWindowTextW(user, L"");
-    };
-    st.onKind();
-
-    if (owner) EnableWindow(owner, FALSE);
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
-    SetFocus(isNew ? name : host);
-    MSG m;
-    while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
-        if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) { st.done = true; continue; }
-        if (!IsDialogMessageW(hwnd, &m)) {
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
-    }
-    if (st.answer == IpCamAnswer::Save) {
-        config.name = Trimmed(Text(name));
-        config.host = Trimmed(Text(host));
-        config.enabled = SendMessageW(enabled, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        int n = _wtoi(Text(port).c_str());
-        config.port = n > 0 && n < 65536 ? n : 554;
-        config.user = Trimmed(Text(user));
-        config.password = ToUtf8(Text(pass));
-        config.path = chosen() == IpCamKind::Tapo ? IpCamConfig::kTapoPath : chosen() == IpCamKind::XiongMai ? "" : Trimmed(Text(path));
-        if (chosen() == IpCamKind::Other && config.path.empty()) config.path = "/";
-        config.lowRes = SendMessageW(low, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    }
-    if (owner) EnableWindow(owner, TRUE);
-    DestroyWindow(hwnd);
-    DeleteObject(font);
-    if (owner) SetForegroundWindow(owner);
-    return st.answer;
-}
-
-// ---------------------------------------------------------------- the user's own DVR
-
-namespace {
-
-struct RelayDialogState {
-    bool done = false, save = false;
-    HWND enabled = nullptr, host = nullptr;
-};
-
-LRESULT CALLBACK RelayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* st = reinterpret_cast<RelayDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (msg == WM_NCCREATE) {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
-    } else if (msg == WM_COMMAND && LOWORD(wp) == IDOK) {
-        if (SendMessageW(st->enabled, BM_GETCHECK, 0, 0) == BST_CHECKED && Trimmed(Text(st->host)).empty()) {
-            MessageBoxW(hwnd, L"Il manque l'adresse de ton DVR. Par exemple : 192.168.1.60", L"Mon DVR", MB_ICONWARNING);
-            SetFocus(st->host);
-            return 0;
-        }
-        st->save = st->done = true;
-        return 0;
-    } else if ((msg == WM_COMMAND && LOWORD(wp) == IDCANCEL) || msg == WM_CLOSE) {
-        st->done = true;
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-}  // namespace
-
-bool ShowRelayDialog(HWND owner, RelayConfig& config) {
-    static bool registered = false;
-    HINSTANCE inst = GetModuleHandleW(nullptr);
-    if (!registered) {
-        WNDCLASSEXW wc = {sizeof(wc)};
-        wc.lpfnWndProc = RelayProc;
-        wc.hInstance = inst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        wc.lpszClassName = L"HibouRelay";
-        RegisterClassExW(&wc);
-        registered = true;
-    }
-    int dpi = owner ? int(GetDpiForWindow(owner)) : 96;
-    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
-    NONCLIENTMETRICSW ncm = {sizeof(ncm)};
-    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi);
-    HFONT font = CreateFontIndirectW(&ncm.lfMessageFont);
-
-    RelayDialogState st;
-    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    const int width = S(380), margin = S(16), rowH = S(30), fieldH = S(50), noteH = S(68), bw = S(100), bh = S(28);
-    const int height = margin + rowH + 3 * fieldH + S(6) + noteH + S(8) + bh + margin;
-    RECT r = {0, 0, width, height};
-    AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_DLGMODALFRAME, dpi);
-    RECT ro;
-    if (owner) GetWindowRect(owner, &ro); else SystemParametersInfoW(SPI_GETWORKAREA, 0, &ro, 0);
-    int w = r.right - r.left, h = r.bottom - r.top;
-    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HibouRelay", L"Mon DVR", style,
-                                ro.left + (ro.right - ro.left - w) / 2, ro.top + (ro.bottom - ro.top - h) / 2, w, h,
-                                owner, nullptr, inst, &st);
-    int y = margin;
-    auto make = [&](const wchar_t* cls, const wchar_t* t, DWORD s, int id, int x, int cw, int ch, DWORD ex = 0) {
-        HWND c = CreateWindowExW(ex, cls, t, WS_CHILD | WS_VISIBLE | s, x, y, cw, ch, hwnd, (HMENU)(INT_PTR)id, inst, nullptr);
-        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
-        return c;
-    };
-    st.enabled = make(L"BUTTON", L"Passer par mon DVR", WS_TABSTOP | BS_AUTOCHECKBOX, 600, margin, width - 2 * margin, S(22));
-    SendMessageW(st.enabled, BM_SETCHECK, config.enabled || config.host.empty() ? BST_CHECKED : BST_UNCHECKED, 0);
-    y += rowH;
-    const int portW = S(70), hostW = width - 2 * margin - portW - S(8);
-    make(L"STATIC", L"Adresse du DVR", 0, 651, margin, hostW, S(18));
-    make(L"STATIC", L"Port", 0, 652, margin + hostW + S(8), portW, S(18));
-    y += S(18);
-    st.host = make(L"EDIT", FromUtf8(config.host).c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 601, margin, hostW, S(24), WS_EX_CLIENTEDGE);
-    HWND port = make(L"EDIT", std::to_wstring(config.port).c_str(), WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER, 602, margin + hostW + S(8), portW, S(24), WS_EX_CLIENTEDGE);
-    y += fieldH - S(18);
-    auto field = [&](const wchar_t* t, int id, const std::string& v, DWORD s) {
-        make(L"STATIC", t, 0, id + 50, margin, width - 2 * margin, S(18));
-        y += S(18);
-        HWND c = make(L"EDIT", FromUtf8(v).c_str(), WS_TABSTOP | ES_AUTOHSCROLL | s, id, margin, width - 2 * margin, S(24), WS_EX_CLIENTEDGE);
-        y += fieldH - S(18);
-        return c;
-    };
-    HWND user = field(L"Identifiant du DVR", 603, config.user, 0);
-    HWND pass = field(L"Mot de passe du DVR", 604, config.password, ES_PASSWORD);
-    y += S(6);
-    make(L"STATIC", L"L'identifiant et le mot de passe choisis sur le DVR, pas ceux d'une caméra. Si ton DVR ne répond pas, "
-                    L"l'application va directement aux caméras et au DVR Swann, puis revient à lui dès qu'il répond.", 0, 660, margin, width - 2 * margin, noteH);
-    y += noteH + S(8);
-    make(L"BUTTON", L"Enregistrer", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, width - margin - 2 * bw - S(8), bw, bh);
-    make(L"BUTTON", L"Annuler", WS_TABSTOP, IDCANCEL, width - margin - bw, bw, bh);
-
-    if (owner) EnableWindow(owner, FALSE);
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
-    SetFocus(st.host);
-    MSG m;
-    while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
-        if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) { st.done = true; continue; }
-        if (!IsDialogMessageW(hwnd, &m)) {
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
-    }
-    if (st.save) {
-        config.enabled = SendMessageW(st.enabled, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        config.host = Trimmed(Text(st.host));
-        const int n = _wtoi(Text(port).c_str());
-        config.port = n > 0 && n < 65536 ? n : 8554;
-        config.user = Trimmed(Text(user));
-        config.password = ToUtf8(Text(pass));
-    }
-    if (owner) EnableWindow(owner, TRUE);
-    DestroyWindow(hwnd);
-    DeleteObject(font);
-    if (owner) SetForegroundWindow(owner);
-    return st.save;
 }
 
 // ---------------------------------------------------------------- one-line text prompt

@@ -18,8 +18,15 @@ import kotlin.math.min
 const val STREAM_BASE = 200
 const val MAX_STREAMS = 32
 
-/** [video] is a YouTube video id (11 characters) or "angelcam:<camera id>"; [title] is empty until the site gives it. */
-data class StreamConfig(val channel: Int, val video: String, val title: String) {
+/**
+ * [video] is a YouTube video id (11 characters) or "angelcam:<camera id>"; [title] is empty until the site gives it; [name] is given by
+ * the user instead of it. A [hidden] one is in the list of the cameras, but in no layout.
+ */
+data class StreamConfig(val channel: Int, val video: String, val title: String, val name: String = "", val hidden: Boolean = false) {
+
+    val isAngelcam get() = video.startsWith("angelcam:")
+    /** A link that gives this video again. */
+    val link get() = if (isAngelcam) "https://v.angelcam.com/iframe?v=" + video.removePrefix("angelcam:") else "https://www.youtube.com/watch?v=$video"
 
     fun serialize() = "${channel - STREAM_BASE}|$video|$title"
 
@@ -64,7 +71,7 @@ class StreamTile(context: Context, private var config: StreamConfig, private val
     private var editing = false
     private var active = false                 // on screen, application in front
 
-    override val title get() = config.title.ifBlank { context.getString(R.string.stream_name) }
+    override val title get() = config.name.ifBlank { config.title }.ifBlank { context.getString(R.string.stream_name) }
 
     init {
         build(holder)
@@ -108,7 +115,7 @@ class StreamTile(context: Context, private var config: StreamConfig, private val
         ready = false
         setStatus(context.getString(R.string.stream_loading))
         showLabel()
-        val page = context.assets.open(if (config.video.startsWith("angelcam:")) "angelcam.html" else "youtube.html").use { it.readBytes().toString(Charsets.UTF_8) }
+        val page = context.assets.open(if (config.isAngelcam) "angelcam.html" else "youtube.html").use { it.readBytes().toString(Charsets.UTF_8) }
         web?.loadDataWithBaseURL(ORIGIN, page.replace("'%VIDEO%'", "'${config.video}'"), "text/html", "utf-8", null)
     }
 
@@ -177,6 +184,10 @@ class StreamTile(context: Context, private var config: StreamConfig, private val
             }
         }
     }
+
+    /** Another name for the same video. */
+    fun configure(c: StreamConfig) { config = c; showTitle() }
+    val video get() = config.video
 
     /** Starts the player again from scratch. */
     fun refresh() { close(); open() }

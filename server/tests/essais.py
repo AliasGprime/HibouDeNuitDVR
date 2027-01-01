@@ -3,7 +3,7 @@
 
 Chaque essai a ses propres ports et son dossier : ils tournent tous en même temps (environ une minute).
 """
-import concurrent.futures, hashlib, json, os, re, signal, socket, subprocess, sys, tempfile, time
+import concurrent.futures, hashlib, hmac, json, os, re, signal, socket, subprocess, sys, tempfile, time
 
 ICI = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.abspath(sys.argv[1])
@@ -289,6 +289,52 @@ def swann_cachee(b):
     return 'image et état de retour'
 
 
+def liste(b):
+    """Les caméras du relais données à un appareil : chiffrées, et seulement avec le bon mot de passe."""
+    b.camera(1)
+    b.regler([('127.0.0.1', 1), ('127.0.0.2', 2)], 3)
+    with open(b.dossier + '/conf', 'a') as f:
+        f.write('[camera]\nnom=Été = « 4 »\nmarque=autre\nadresse=127.0.0.9\nport=8000\nidentifiant=moi\nmot_de_passe= espace=et égal \nchemin=/live/ch0\nchemin_reduit=\n')
+    b.servir()
+    time.sleep(1)
+    def demander(port, mdp='secret-essai'):
+        r = subprocess.run([BIN + '/faux-client', 'liste', '127.0.0.1', str(port), 'hibou', mdp], capture_output=True, text=True, timeout=20).stdout.splitlines()
+        return r[0], r[1:]
+    code, l = demander(b.port)
+    attendu = [f'Cam 1|tapo|127.0.0.1|{b.base + 1}|essai|essai||0', f'Cam 2|tapo|127.0.0.2|{b.base + 2}|essai|essai||0',
+               f'Swann|swann|127.0.0.3|{b.base + 3}|essai|essai||8', 'Été = « 4 »|autre|127.0.0.9|8000|moi| espace=et égal |/live/ch0|0']
+    assert code == '0' and l == attendu, (code, l)
+    assert demander(b.port, 'mauvais') == ('2', []) and demander(b.base + 15) == ('1', [])
+    # The same by hand, with other code: nothing readable on the wire, and nothing at all without the login.
+    cle, nombre = md5('hibou:HibouDeNuitDVR:secret-essai'), 'ab' * 16
+    s = socket.create_connection(('127.0.0.1', b.port), timeout=5)
+    u = f'rtsp://127.0.0.1:{b.port}/'
+    def q(plus=''):
+        s.sendall(f'GET_PARAMETER {u} RTSP/1.0\r\nCSeq: 1\r\nX-Hibou-Cameras: {nombre}\r\n{plus}\r\n'.encode())
+        r = b''
+        while b'\r\n\r\n' not in r:
+            r += s.recv(65536)
+        t, c = r.split(b'\r\n\r\n', 1)
+        n = re.search(rb'Content-Length: (\d+)', t)
+        while n and len(c) < int(n.group(1)):
+            c += s.recv(65536)
+        return t.decode(), c
+    t, c = q()
+    nonce = re.search('nonce="(\\w+)"', t).group(1)
+    assert ' 401 ' in t and not c, t
+    t, c = q(f'Authorization: Digest username="hibou", realm="x", nonce="{nonce}", uri="{u}", response="{md5(cle + ":" + nonce + ":" + md5("GET_PARAMETER:" + u))}"\r\n')
+    h = lambda k, m: hmac.new(k, m.encode() if isinstance(m, str) else m, hashlib.sha256).digest()
+    brut = bytes.fromhex(c.decode())
+    assert ' 200 ' in t and b'essai' not in brut and b'127.0' not in brut
+    k = h(cle.encode(), f'hibou-cameras|{nonce}|{nombre}')
+    cache = brut[32:]
+    assert h(h(k, 'sceau'), cache) == brut[:32]
+    masque = b''.join(h(h(k, 'chiffre'), str(i)) for i in range(len(cache) // 32 + 1))
+    clair = bytes(x ^ y for x, y in zip(cache, masque)).decode()
+    assert clair.count('[camera]') == 4 and 'mot_de_passe= espace=et égal \n' in clair, clair
+    return f'4 caméras, {len(c)} caractères, rien de lisible en route'
+
+
 def longtemps(b, secondes):
     """Mémoire sur la durée, avec des appareils qui vont et viennent."""
     b.camera(1)
@@ -316,7 +362,7 @@ if __name__ == '__main__':
         finally:
             b.fin()
         sys.exit()
-    essais = [f for f in (plusieurs, lent, coupure, redemarrage, refus, muette, swann, swann_repli, swann_cachee) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
+    essais = [f for f in (plusieurs, lent, coupure, redemarrage, refus, muette, swann, swann_repli, swann_cachee, liste) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
     def lancer(i):
         b = Banc(20000 + 20 * i)
         try:

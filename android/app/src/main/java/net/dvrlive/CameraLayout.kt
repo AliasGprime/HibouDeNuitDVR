@@ -177,6 +177,12 @@ class LayoutSet(
     /** After the camera settings changed: removes disabled cameras, adds newly enabled ones. */
     fun updateChannels(before: List<Int>, after: List<Int>) {
         for (l in layouts) {
+            if (before.isEmpty() && l.cells.isEmpty()) {       // the first cameras: a grid of the right size, in order
+                val fresh = CameraLayout.auto(l.name, l.orientation, after)
+                l.cols = fresh.cols; l.rows = fresh.rows
+                l.cells.addAll(fresh.cells)
+                continue
+            }
             l.prune(after)
             after.filter { it !in before }.forEach { l.add(it) }
         }

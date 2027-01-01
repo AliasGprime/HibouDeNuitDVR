@@ -12,6 +12,15 @@
 #include <thread>
 
 int main(int argc, char** argv) {
+    if (argc == 6 && !std::strcmp(argv[1], "liste")) {      // the cameras of the relay: "liste relay port user password"
+        RelayConfig r;
+        r.enabled = true;
+        r.host = argv[2]; r.port = std::atoi(argv[3]); r.user = argv[4]; r.password = argv[5];
+        const RelayAnswer a = AskRelay(r);
+        std::printf("%d\n", int(a.result));
+        for (const auto& c : a.cameras) std::printf("%s|%s|%s|%d|%s|%s|%s|%d\n", c.name.c_str(), c.brand.c_str(), c.host.c_str(), c.port, c.user.c_str(), c.password.c_str(), c.path.c_str(), c.channels);
+        return 0;
+    }
     if (argc < 9) { std::puts("faux-client relay port user password camera cameraPort low(0/1, or c1 to c16: camera of a Swann DVR) seconds [second when a Swann camera is hidden, for 2 s]"); return 2; }
     RelayConfig relay;
     relay.enabled = std::strcmp(argv[1], "-") != 0;

@@ -3,12 +3,14 @@
 // several named layouts chosen automatically for horizontal/vertical windows, on-screen layout
 // editor, click (or double-click) a camera for full view, only displayed cameras are requested
 // from the DVR, automatic reconnection, update check on GitHub.
+#include "camera_dialog.h"
 #include "desktop.h"
 #include "dvr_client.h"
 #include "layout.h"
 #include "ptz_client.h"
 #include "relayed_dvr.h"
 #include "settings.h"
+#include "relay_merge.h"
 #include "settings_dialog.h"
 #include "stream_view.h"
 #include "tapo_panel.h"
@@ -90,7 +92,7 @@ const QColor kWhite(255, 255, 255), kGreen(160, 255, 160), kShadow(0, 0, 0, 204)
     kRed(255, 115, 115), kAccent(92, 168, 255), kGhost(255, 255, 255, 56), kOkFill(77, 217, 102, 89),
     kBadFill(255, 77, 77, 89), kButton(56, 61, 74), kDim(255, 255, 255, 115);
 
-// Drawn above the streams, which are widgets of their own: their messages, the layout editor, the gear button.
+// Drawn above the streams, which are widgets of their own: their messages, the layout editor.
 class Overlay : public QWidget {
 public:
     Overlay(QWidget* parent, std::function<void(QPainter&)> draw) : QWidget(parent), draw_(std::move(draw)) {
@@ -156,10 +158,20 @@ private:
     void ApplyLayout();
     void OpenSettings();
     void OpenPerfSettings();
-    void OpenIpCam(int channel);                  // its settings
-    void AddIpCam(int col = -1, int row = -1);    // -1: first free cell
-    bool AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew);
-    void OpenRelay();
+    void ManageCameras();              // the window where cameras are added, removed, renamed and set up
+    std::vector<CameraRow> CameraRows() const;
+    void AddSource(QWidget* over);     // IP camera, Swann DVR, relay or stream
+    void RemoveRows(QWidget* over, std::vector<int> ids);
+    void RenameCamera(QWidget* over, int channel);
+    void OpenIpCam(QWidget* over, int channel);   // its settings
+    void OpenSwann(QWidget* over);
+    static void SetDvr(AppSettings& edited, const DvrConfig& dvr);
+    void OpenRelay(QWidget* over);
+    void RefreshRelay();                          // what changed on the relay
+    void OnRelayCameras(const RelayAnswer& answer);
+    void ApplyStreams(const AppSettings& edited);
+    static StreamConfig* FindStream(AppSettings& s, int channel);
+    void OpenStream(QWidget* over, int channel);
     void ApplySettings(AppSettings edited);
     void ToggleFocus(int channel);
     PictureSize FitTile(int channel, double w, double h) const;
@@ -203,9 +215,9 @@ private:
 
     // streams (YouTube, Angelcam)
     QString NameOf(int channel) const;
-    void AddStream(int col = -1, int row = -1);   // -1: first free cell
+    bool AddStream(QWidget* over, AppSettings& edited, StreamConfig stream);
     void UpdateStreams();
-    void OfferPlayer();                // installs what the streams need
+    void OfferPlayer(QWidget* over);                // installs what the streams need
     void DrawStream(QPainter& p, int channel, const QRectF& r);
     void DrawAbove(QPainter& p);       // see Overlay
 
@@ -224,7 +236,6 @@ private:
     QRectF CellRect(int col, int row, int w, int h) const;
     bool CellAt(QPointF pt, int& col, int& row) const;
     int ChannelAt(QPointF pt) const;
-    QRectF GearRect() const;
     static QRectF RemoveButton(const QRectF& tile);
     static QRectF ResizeHandle(const QRectF& tile);
     std::vector<ToolItem> Toolbar(float& height) const;
@@ -234,7 +245,6 @@ private:
     void DrawTile(QPainter& p, int channel, const QRectF& r);
     void DrawEditOverlay(QPainter& p);
     void DrawPerf(QPainter& p, const QRectF& r);
-    void DrawGear(QPainter& p, const QRectF& r);
     void DrawPtz(QPainter& p);
 
     AppSettings settings_;
@@ -280,6 +290,11 @@ private:
     QPointF dragStart_, dragNow_;
     bool swallowUp_ = false;           // mouse-down already handled (button, menu): ignore its release
 
+    std::future<RelayAnswer> relayAnswer_;   // on its way from relayAsked_
+    RelayConfig relayAsked_;
+    QElapsedTimer clock_;
+    qint64 relayNext_ = 0;             // when to ask the relay for its cameras again
+
     QString status_;                   // connection status overlay, empty = hidden
     bool wasMaximized_ = false;        // window state before full screen
     bool updateCheckRunning_ = false;
@@ -294,6 +309,7 @@ Viewer::Viewer() {
     setAttribute(Qt::WA_OpaquePaintEvent);
     setFocusPolicy(Qt::StrongFocus);
     ptzMouse_.start();
+    clock_.start();
     setMinimumSize(320, 240);
     QPalette pal = palette();
     pal.setColor(QPalette::Window, Qt::black);
@@ -330,17 +346,6 @@ void Viewer::Start() {
     else resize(1280, 720);
     show();
 
-    if (!settings_.configured) {
-        status_ = "Configure l'accès au DVR";
-        update();
-        AppSettings edited = settings_;
-        if (ShowSettingsDialog(this, edited)) {
-            UpdateLayouts(settings_, edited);
-            settings_ = edited;
-            SaveSettings(settings_);
-        }
-        status_.clear();
-    }
     landscape_ = -1;
     CheckOrientation();
     StartStreaming();
@@ -392,7 +397,7 @@ void Viewer::StartStreaming() {
         cam.ptz->Known(config.lens == 1 ? PtzMove::Wide : config.lens == 2 ? PtzMove::Near : PtzMove::None);
     }
     ApplyLayout();
-    client_->Start();
+    if (settings_.dvr.channels > 0) client_->Start();
 }
 
 void Viewer::StopStreaming() {
@@ -427,6 +432,7 @@ void Viewer::OnPicture(int ch) {
 
 void Viewer::UpdateFps() {
     SaveLens();
+    RefreshRelay();
     for (int ch = 0; ch < kMaxChannels; ch++) {
         Tile& t = tiles_[ch];
         VideoChannel* vc = channels_[ch].get();
@@ -502,70 +508,256 @@ void Viewer::ApplySettings(AppSettings edited) {
     StartStreaming();
 }
 
-// Window with the settings of an IP camera; true if `edited` now holds them.
-bool Viewer::AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew) {
-    const int channel = config.channel;
-    const std::string host = config.host;
-    const IpCamAnswer answer = ShowIpCamDialog(this, config, isNew);
-    if (answer == IpCamAnswer::Cancel) return false;
-    IpCamConfig* old = FindIpCam(edited, channel);
-    if (answer == IpCamAnswer::Remove) {
-        const QString q = "Retirer « " + NameOf(channel) + " » de l'application ?";
-        if (QMessageBox::question(this, APP_NAME, q, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return false;
-        edited.formats[channel] = edited.turns[channel] = edited.lights[channel] = 0;
-        edited.zooms.erase(channel);
-        if (old) edited.ipCams.erase(edited.ipCams.begin() + (old - edited.ipCams.data()));
-        return true;
-    }
-    if (config.host != host) config.lens = 0;
-    if (old) *old = config;
-    else edited.ipCams.push_back(config);
-    std::sort(edited.ipCams.begin(), edited.ipCams.end(), [](const IpCamConfig& a, const IpCamConfig& b) { return a.channel < b.channel; });
-    return true;
+void Viewer::ManageCameras() {
+    CameraActions a;
+    a.rows = [this] { return CameraRows(); };
+    a.add = [this](QWidget* over) { AddSource(over); };
+    a.remove = [this](QWidget* over, const std::vector<int>& ids) { RemoveRows(over, ids); };
+    a.rename = [this](QWidget* over, int id) { RenameCamera(over, id); };
+    a.settings = [this](QWidget* over, int id) {
+        if (id == kRelayRow) OpenRelay(over);
+        else if (IsStream(id)) OpenStream(over, id);
+        else if (IsIpCamera(id)) OpenIpCam(over, id);
+        else OpenSwann(over);
+    };
+    a.hide = [this](const std::vector<int>& ids, bool hide) {
+        AppSettings edited = settings_, before = settings_;
+        bool cameras = false;
+        for (int ch : ids) {
+            if (StreamConfig* s = FindStream(edited, ch)) { s->hidden = hide; FindStream(before, ch)->hidden = false; }
+            else { HideCamera(edited, ch, hide); cameras = true; }
+        }
+        UpdateLayouts(before, edited);
+        if (!hide) for (int ch : ids) if (IsStream(ch)) edited.layouts.Current().Add(ch);   // a stream comes back in this layout only
+        if (cameras) ApplySettings(edited);
+        else ApplyStreams(edited);
+    };
+    ShowCameraManager(this, a);
 }
 
-void Viewer::OpenIpCam(int channel) {
-    const IpCamConfig* config = FindIpCam(settings_, channel);
+std::vector<CameraRow> Viewer::CameraRows() const {
+    std::vector<CameraRow> rows;
+    const QString via = settings_.relay.Used() ? "  ·  relais" : "";
+    for (int ch = 0; ch < settings_.dvr.channels; ch++)
+        if (!settings_.dvrRemoved.count(ch))
+            rows.push_back({ch, NameOf(ch), "DVR Swann, n° " + QString::number(ch + 1) + (settings_.dvrFromRelay ? via : ""), settings_.dvr.disabled.count(ch) > 0});
+    for (const auto& c : settings_.ipCams) {
+        const QString kind = c.Kind() == IpCamKind::Tapo ? "Tapo" : c.Kind() == IpCamKind::XiongMai ? "iCSee" : "Caméra IP";
+        rows.push_back({c.channel, NameOf(c.channel), kind + "  ·  " + QString::fromStdString(c.host) + (c.fromRelay ? via : ""), !c.Shown()});
+    }
+    for (const auto& c : settings_.streams)
+        rows.push_back({c.channel, NameOf(c.channel), IsAngelcam(c.video) ? "Stream live  ·  Angelcam" : "Stream live  ·  YouTube", c.hidden});
+    if (!settings_.relay.host.empty())
+        rows.push_back({kRelayRow, "[ Relais ]", QString::fromStdString(settings_.relay.host) + (settings_.relay.enabled ? "" : "  ·  non utilisé")});
+    return rows;
+}
+
+void Viewer::AddSource(QWidget* over) {
+    SourceForm form;
+    form.hasDvr = settings_.dvr.channels > 0;
+    form.hasRelay = !settings_.relay.host.empty();
+    form.dvrFromRelay = settings_.dvrFromRelay;
+    if (form.hasDvr) form.dvr = settings_.dvr;
+    else form.dvr.host.clear();
+    form.relay = settings_.relay;
+    form.cam.user.clear();
+    form.cam.enabled = true;
+    form.cam.channel = kIpCamera;
+    while (FindIpCam(settings_, form.cam.channel)) form.cam.channel++;
+    if (!ShowSourceDialog(over, form)) return;
+
     AppSettings edited = settings_;
-    if (!config || !AskIpCam(edited, *config, false)) return;
-    // The lens may have been noted while the window was open.
-    if (IpCamConfig* now = FindIpCam(edited, channel); now && now->host == config->host) now->lens = config->lens;
+    QString tell;
+    if (form.source == Source::IpCamera) {
+        if (!IsIpCamera(form.cam.channel)) {
+            QMessageBox::warning(over, APP_NAME, "Il n'y a plus de place pour une caméra IP de plus.");
+            return;
+        }
+        if (std::any_of(edited.ipCams.begin(), edited.ipCams.end(), [&](const IpCamConfig& c) { return c.host == form.cam.host && c.port == form.cam.port; }) &&
+            QMessageBox::question(over, APP_NAME, "Une caméra avec cette adresse est déjà dans la liste. L'ajouter quand même ?", QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+        edited.ipCams.push_back(form.cam);
+        std::sort(edited.ipCams.begin(), edited.ipCams.end(), [](const IpCamConfig& a, const IpCamConfig& b) { return a.channel < b.channel; });
+    } else if (form.source == Source::Stream) {
+        if (!AddStream(over, edited, form.stream)) return;
+        ApplyStreams(edited);
+        if (streams_.CanInstall()) OfferPlayer(over);
+        return;
+    } else if (form.source == Source::Swann) {
+        SetDvr(edited, form.dvr);
+    } else {
+        const int before = int(EnabledChannels(settings_).size());
+        edited.relay = form.relay;
+        edited.relayRemoved.clear();                       // all of them, also those removed before
+        for (const RelayCamera& c : form.cameras)
+            if (c.IsDvr() && edited.dvr.host == c.host) {
+                for (int ch : edited.dvrRemoved) edited.dvr.disabled.erase(ch);
+                edited.dvrRemoved.clear();
+            }
+        MergeRelayCameras(edited, form.cameras);
+        if (form.cameras.empty()) tell = "Le relais est ajouté, mais aucune caméra n'est réglée sur lui pour l'instant. Elles apparaîtront ici toutes seules.";
+        else if (int(EnabledChannels(edited).size()) <= before) tell = "Le relais est ajouté. Ses caméras étaient déjà dans la liste : elles passent maintenant par lui.";
+        for (const RelayCamera& c : form.cameras)
+            if (c.IsDvr() && edited.dvr.host != c.host)
+                tell += QString(tell.isEmpty() ? "" : "\n\n") + "Le relais a aussi un DVR Swann (" + QString::fromStdString(c.host) + "), mais l'application en a déjà un à une autre adresse (" +
+                        QString::fromStdString(edited.dvr.host) + ") et n'en accepte qu'un. Supprime les caméras de l'ancien, puis ajoute de nouveau le relais.";
+        relayNext_ = clock_.elapsed() + 300000;
+    }
+    UpdateLayouts(settings_, edited);
+    ApplySettings(edited);
+    if (!tell.isEmpty()) QMessageBox::information(over, APP_NAME, tell);
+}
+
+void Viewer::RemoveRows(QWidget* over, std::vector<int> ids) {
+    AppSettings edited = settings_;
+    const bool relay = !ids.empty() && ids.back() == kRelayRow;
+    if (relay) ids.pop_back();
+    if (!ids.empty()) {
+        QString q = ids.size() == 1 ? "Supprimer « " + NameOf(ids[0]) + " » de l'application ?" : "Supprimer les " + QString::number(ids.size()) + " éléments choisis de l'application ?";
+        if (!relay) {
+            const bool viaRelay = std::any_of(ids.begin(), ids.end(), [&](int ch) { const IpCamConfig* c = FindIpCam(settings_, ch); return c ? c->fromRelay : ch < kIpCamera && settings_.dvrFromRelay; });
+            if (viaRelay) q += "\n\nLe relais, lui, les garde. Pour les remettre ici : Ajouter → Un relais.";
+            else if (ids[0] < kIpCamera && int(ids.size()) < settings_.dvr.channels - int(settings_.dvrRemoved.size())) q += "\n\nPour remettre une caméra du DVR : Ajouter → Un DVR Swann.";
+        }
+        if (QMessageBox::question(over, APP_NAME, q, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+        for (int ch : ids) {
+            if (!IsStream(ch)) { RemoveCamera(edited, ch); continue; }
+            edited.streams.erase(edited.streams.begin() + (FindStream(edited, ch) - edited.streams.data()));
+            edited.zooms.erase(ch);
+        }
+    }
+    if (relay) {
+        const bool left = edited.dvrFromRelay || std::any_of(edited.ipCams.begin(), edited.ipCams.end(), [](const IpCamConfig& c) { return c.fromRelay; });
+        bool keep = true;
+        if (left) {
+            const auto a = QMessageBox::question(over, APP_NAME, "Le relais va être supprimé. Garder ses caméras dans l'application ?\n\n"
+                                                 "Oui : elles restent, et l'application se connecte directement à elles.\nNon : elles sont supprimées avec lui.",
+                                                 QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel, QMessageBox::Yes);
+            if (a != QMessageBox::Yes && a != QMessageBox::No) return;
+            keep = a == QMessageBox::Yes;
+        } else if (ids.empty() && QMessageBox::question(over, APP_NAME, "Supprimer le relais de l'application ?", QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+            return;
+        }
+        RemoveRelay(edited, keep);
+    }
+    UpdateLayouts(settings_, edited);
+    if (!relay && std::all_of(ids.begin(), ids.end(), IsStream)) ApplyStreams(edited);
+    else ApplySettings(edited);
+}
+
+void Viewer::RenameCamera(QWidget* over, int channel) {
+    QString name = NameOf(channel);
+    if (!PromptText(over, "Renommer la caméra", "Nom de la caméra :", name)) return;
+    name = name.left(40);
+    if (StreamConfig* s = FindStream(settings_, channel)) s->name = W(name);
+    else if (IpCamConfig* c = FindIpCam(settings_, channel)) c->name = name.toStdString();
+    else if (name == TileName(channel)) settings_.dvrNames.erase(channel);
+    else settings_.dvrNames[channel] = name.toStdString();
+    SaveSettings(settings_);
+    update();
+}
+
+StreamConfig* Viewer::FindStream(AppSettings& s, int channel) {
+    for (auto& c : s.streams) if (c.channel == channel) return &c;
+    return nullptr;
+}
+
+void Viewer::OpenStream(QWidget* over, int channel) {
+    const StreamConfig* stream = FindStream(settings_, channel);
+    if (!stream) return;
+    SourceForm form;
+    form.source = Source::Stream;
+    form.isNew = false;
+    form.stream = *stream;
+    if (!ShowSourceDialog(over, form)) return;
+    AppSettings edited = settings_;
+    if (StreamConfig* now = FindStream(edited, channel)) {
+        if (form.stream.video == now->video) form.stream.title = now->title;   // it may have come while the window was open
+        else edited.zooms.erase(channel);
+        *now = form.stream;
+    }
+    ApplyStreams(edited);
+}
+
+void Viewer::OpenIpCam(QWidget* over, int channel) {
+    const IpCamConfig* config = FindIpCam(settings_, channel);
+    if (!config) return;
+    const std::string host = config->host;
+    SourceForm form;
+    form.source = Source::IpCamera;
+    form.isNew = false;
+    form.cam = *config;
+    if (!ShowSourceDialog(over, form)) return;
+    AppSettings edited = settings_;
+    IpCamConfig* now = FindIpCam(edited, channel);
+    if (!now) return;
+    form.cam.lens = form.cam.host == host ? now->lens : 0;   // it may have been noted while the window was open
+    *now = form.cam;
     UpdateLayouts(settings_, edited);
     ApplySettings(edited);
 }
 
-void Viewer::OpenRelay() {
-    AppSettings edited = settings_;
-    if (ShowRelayDialog(this, edited.relay)) ApplySettings(edited);
+// The DVR as the user left it in its window.
+void Viewer::SetDvr(AppSettings& edited, const DvrConfig& dvr) {
+    edited.dvr = dvr;
+    for (int ch = dvr.channels; ch < 16; ch++) ForgetCamera(edited, ch);
+    for (auto it = edited.dvrRemoved.begin(); it != edited.dvrRemoved.end();)      // shown again, or beyond the last one
+        it = *it < dvr.channels && dvr.disabled.count(*it) ? std::next(it) : edited.dvrRemoved.erase(it);
 }
 
-void Viewer::AddIpCam(int col, int row) {
-    IpCamConfig config;
-    config.channel = kIpCamera;
-    while (FindIpCam(settings_, config.channel)) config.channel++;
-    if (!IsIpCamera(config.channel)) {
-        QMessageBox::warning(this, APP_NAME, "Il n'y a plus de place pour une caméra IP de plus.");
+void Viewer::OpenSwann(QWidget* over) {
+    SourceForm form;
+    form.source = Source::Swann;
+    form.isNew = false;
+    form.dvrFromRelay = settings_.dvrFromRelay;
+    form.dvr = settings_.dvr;
+    if (!ShowSourceDialog(over, form)) return;
+    AppSettings edited = settings_;
+    SetDvr(edited, form.dvr);
+    UpdateLayouts(settings_, edited);
+    ApplySettings(edited);
+}
+
+void Viewer::OpenRelay(QWidget* over) {
+    SourceForm form;
+    form.source = Source::Relay;
+    form.isNew = false;
+    form.relay = settings_.relay;
+    if (!ShowSourceDialog(over, form)) return;
+    AppSettings edited = settings_;
+    edited.relay = form.relay;
+    if (form.answered) MergeRelayCameras(edited, form.cameras);
+    relayNext_ = 0;
+    UpdateLayouts(settings_, edited);
+    ApplySettings(edited);
+}
+
+// Every second: takes the answer that came, or asks when it is time.
+void Viewer::RefreshRelay() {
+    if (relayAnswer_.valid()) {
+        // Not under an open window: it waits until that one is closed.
+        if (!IsReady(relayAnswer_) || editing_ || QApplication::activeModalWidget() || QApplication::activePopupWidget()) return;
+        OnRelayCameras(relayAnswer_.get());
         return;
     }
-    config.enabled = true;
-    config.path = IpCamConfig::kTapoPath;
-    config.user.clear();
+    if (!settings_.relay.Used() || clock_.elapsed() < relayNext_) return;
+    relayAsked_ = settings_.relay;
+    relayAnswer_ = AskRelayLater(relayAsked_);
+}
+
+void Viewer::OnRelayCameras(const RelayAnswer& answer) {
+    if (!(relayAsked_ == settings_.relay)) { relayNext_ = 0; return; }
+    // A relay too old to answer, or a wrong password: no use asking often.
+    const bool away = answer.result == RelayAnswer::Absent || answer.result == RelayAnswer::Failed;
+    relayNext_ = clock_.elapsed() + (away ? 30000 : answer.result == RelayAnswer::Ok ? 300000 : 3600000);
     AppSettings edited = settings_;
-    if (!AskIpCam(edited, config, true)) return;
-    const CameraCell cell = {config.channel, col, row, 1, 1};
-    CameraLayout& l = edited.layouts.Current();
-    const bool chosen = col >= 0 && FindIpCam(edited, config.channel)->Shown() && l.Fits(cell);
+    if (answer.result != RelayAnswer::Ok || !MergeRelayCameras(edited, answer.cameras)) return;
     UpdateLayouts(settings_, edited);
-    if (chosen) {                      // in this layout, the cell that was clicked instead of the first free one
-        l = settings_.layouts.Current();
-        l.cells.push_back(cell);
-    }
     ApplySettings(edited);
 }
 
 void Viewer::ToggleFocus(int channel) {
     if (!client_ || channel < 0) return;
-    if (IsStream(channel) && focused_ < 0 && streams_.CanInstall()) { OfferPlayer(); return; }
+    if (IsStream(channel) && focused_ < 0 && streams_.CanInstall()) { OfferPlayer(this); return; }
     focused_ = focused_ < 0 ? channel : -1;
     if (focused_ < 0) SaveSettings(settings_);   // what is enlarged stays so
     ApplyLayout();
@@ -574,9 +766,9 @@ void Viewer::ToggleFocus(int channel) {
 void Viewer::OnStateChanged(DvrClient::State state, const QString& m) {
     switch (state) {
     case DvrClient::State::Connected: status_.clear(); break;
-    case DvrClient::State::Connecting: status_ = "Connexion au DVR…"; break;
+    case DvrClient::State::Connecting: status_ = "Connexion au DVR Swann…"; break;
     case DvrClient::State::Disconnected: status_ = "Connexion perdue : " + m + " — nouvelle tentative…"; break;
-    case DvrClient::State::AuthFailed: status_ = "Connexion refusée : vérifie l'identifiant et le mot de passe"; break;
+    case DvrClient::State::AuthFailed: status_ = "DVR Swann : connexion refusée, vérifie l'identifiant et le mot de passe"; break;
     }
     update();
 }
@@ -735,8 +927,7 @@ TapoPanel Viewer::TapoLayout() {
 }
 
 QRectF Viewer::TapoButton() const {
-    const QRectF gear = GearRect();
-    return QRectF(gear.left() - 188, gear.top(), 180, gear.height());
+    return QRectF(View().width() - 188, height() - 48, 180, 40);
 }
 
 bool Viewer::TapoPress(QPointF pt) {
@@ -848,7 +1039,7 @@ void Viewer::SetEditing(bool on) {
     editing_ = on;
     drag_ = Drag::None;
     if (on) focused_ = -1;
-    else { PruneStreams(settings_); SaveSettings(settings_); }
+    else SaveSettings(settings_);
     ApplyLayout();
 }
 
@@ -900,7 +1091,6 @@ void Viewer::DeleteLayout() {
     if (QMessageBox::question(this, APP_NAME, q, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
     settings_.layouts.Erase(settings_.layouts.current);
-    if (!editing_) PruneStreams(settings_);
     SelectLayout(settings_.layouts.current);
 }
 
@@ -943,14 +1133,12 @@ void Viewer::AddCameraMenu(int col, int row, QPoint pos) {
     }
     if (m.actions().isEmpty()) m.addAction("Toutes les caméras sont déjà placées")->setEnabled(false);
     m.addSeparator();
-    QAction* ip = m.addAction("Nouvelle caméra IP…");
-    QAction* stream = m.addAction("Stream live (YouTube, Angelcam)…");
+    QAction* manage = m.addAction("Gestion des caméras…");
     if (!Layout().Find(kPerfWidget)) {
         m.addAction("Widget « Performances »")->setData(kPerfWidget);
     }
     QAction* a = m.exec(pos);
-    if (a == ip) { AddIpCam(col, row); return; }
-    if (a == stream) { AddStream(col, row); return; }
+    if (a == manage) { ManageCameras(); return; }
     if (!a || !a->data().isValid()) return;
     if (a->data().toInt() == kPerfWidget) settings_.perf.enabled = true;
     Layout().cells.push_back({a->data().toInt(), col, row, 1, 1});
@@ -1041,44 +1229,37 @@ QString Viewer::NameOf(int channel) const {
         if (c && !c->name.empty()) return QString::fromStdString(c->name);
         return channel == kIpCamera ? QString("Caméra IP") : "Caméra IP " + QString::number(channel - kIpCamera + 1);
     }
+    if (const auto named = settings_.dvrNames.find(channel); named != settings_.dvrNames.end()) return QString::fromStdString(named->second);
     if (!IsStream(channel)) return TileName(channel);
     for (const auto& s : settings_.streams)
-        if (s.channel == channel && !s.title.empty()) return W(s.title);
+        if (s.channel == channel && !(s.name.empty() && s.title.empty())) return W(s.name.empty() ? s.title : s.name);
     return "Stream";
 }
 
-void Viewer::AddStream(int col, int row) {
-    QString text;
-    std::wstring video;
-    for (;;) {
-        if (!PromptText(this, "Ajouter un stream live", "Lien YouTube ou Angelcam :", text)) return;
-        video = StreamId(W(text));
-        if (!video.empty()) break;
-        QMessageBox::warning(this, APP_NAME, "Ce lien n'est ni une vidéo YouTube, ni une caméra Angelcam.\n\nPour YouTube, ouvre la vidéo ou le direct, puis copie son adresse. Par exemple :\n"
-                             "https://www.youtube.com/watch?v=…\nhttps://v.angelcam.com/iframe?v=…");
+// In the current layout only: each one has its own.
+bool Viewer::AddStream(QWidget* over, AppSettings& edited, StreamConfig stream) {
+    stream.channel = kStreamBase;
+    while (FindStream(edited, stream.channel)) stream.channel++;
+    if (IsStream(stream.channel)) edited.layouts.Current().Add(stream.channel);
+    if (!edited.layouts.Current().Find(stream.channel)) {
+        QMessageBox::warning(over, APP_NAME, "Il n'y a plus de place pour un écran de plus.");
+        return false;
     }
-    int channel = kStreamBase;
-    while (std::any_of(settings_.streams.begin(), settings_.streams.end(), [&](const StreamConfig& s) { return s.channel == channel; })) channel++;
-    CameraLayout& l = Layout();
-    const CameraCell cell = {channel, col, row, 1, 1};
-    if (IsStream(channel)) {
-        if (col >= 0 && l.Fits(cell)) l.cells.push_back(cell);
-        else l.Add(channel);
-    }
-    if (!l.Find(channel)) {
-        QMessageBox::warning(this, APP_NAME, "Il n'y a plus de place pour un écran de plus.");
-        return;
-    }
-    settings_.streams.push_back({channel, video, L""});
-    settings_.zooms.erase(channel);              // that of a former one
+    edited.streams.push_back(stream);
+    edited.zooms.erase(stream.channel);          // that of a former one
+    return true;
+}
+
+// Only the streams or the layouts changed: the cameras keep playing.
+void Viewer::ApplyStreams(const AppSettings& edited) {
+    settings_ = edited;
     if (!editing_) focused_ = -1;
     SaveSettings(settings_);
     ApplyLayout();
-    if (streams_.CanInstall()) OfferPlayer();
 }
 
-void Viewer::OfferPlayer() {
-    QMessageBox box(this);
+void Viewer::OfferPlayer(QWidget* over) {
+    QMessageBox box(over);
     box.setWindowTitle(APP_NAME);
     box.setIcon(QMessageBox::Question);
     box.setText("Installer le lecteur vidéo ?");
@@ -1196,11 +1377,6 @@ QRectF Viewer::TileRect(int channel) const {
     if (focused_ >= 0) return focused_ == channel ? QRectF(rect()) : QRectF();
     const CameraCell* c = settings_.layouts.Current().Find(channel);
     return c ? CellRect(c->col, c->row, c->w, c->h) : QRectF();
-}
-
-QRectF Viewer::GearRect() const {
-    float s = 40, m = 8;
-    return QRectF(View().width() - s - m, height() - s - m, s, s);
 }
 
 QRectF Viewer::RemoveButton(const QRectF& r) {
@@ -1453,27 +1629,6 @@ void Viewer::DrawEditOverlay(QPainter& p) {
     p.drawText(hr, Qt::AlignCenter, hint);
 }
 
-void Viewer::DrawGear(QPainter& p, const QRectF& r) {
-    p.setPen(Qt::NoPen);
-    p.setBrush(kPanel);
-    p.drawRoundedRect(r, 6, 6);
-    // Gear: a toothed ring drawn as a path (no icon font needed).
-    QPointF c = r.center();
-    const int teeth = 8;
-    const double outer = 11, inner = 8.5, hole = 3.6;
-    QPainterPath gear;
-    for (int i = 0; i < teeth * 4; i++) {
-        double a = (i / 4 + (i % 4) * 0.25 - 0.125) * 2 * M_PI / teeth;
-        double rad = (i % 4 == 1 || i % 4 == 2) ? outer : inner;
-        QPointF pt(c.x() + rad * std::cos(a), c.y() + rad * std::sin(a));
-        if (i == 0) gear.moveTo(pt); else gear.lineTo(pt);
-    }
-    gear.closeSubpath();
-    gear.addEllipse(c, hole, hole);
-    gear.setFillRule(Qt::OddEvenFill);
-    p.fillPath(gear, kWhite);
-}
-
 // Arrows, zoom and lenses of the IP camera, while it is shown alone and the mouse moves.
 void Viewer::DrawPtz(QPainter& p) {
     const QString error = Ip(focused_).error;
@@ -1548,8 +1703,9 @@ void Viewer::DrawAbove(QPainter& p) {
     QString status = status_;
     if (focused_ >= kIpCamera && status.startsWith("Connexion")) status.clear();   // about the DVR, which is not on screen
     if (status.isEmpty() && !editing_ && focused_ < 0 && Layout().cells.empty())
-        status = PlacedChannels(settings_).empty()
-                     ? "Aucune caméra active : ouvre les réglages (clic droit)"
+        status = IsEmpty(settings_) ? QString("Aucune caméra pour l'instant. Clique ici pour ouvrir la gestion des caméras.")
+               : PlacedChannels(settings_).empty()
+                     ? QString("Toutes les caméras sont cachées : clic droit → Gestion des caméras")
                      : "La disposition « " + W(Layout().name) + " » est vide : clic droit → Modifier la disposition";
     if (!status.isEmpty()) {
         double w = std::min(width() - 40.0, 720.0), h = 64;
@@ -1561,7 +1717,6 @@ void Viewer::DrawAbove(QPainter& p) {
         p.setPen(kWhite);
         p.drawText(box.adjusted(8, 0, -8, 0), Qt::AlignCenter | Qt::TextWordWrap, status);
     }
-    if (!editing_) DrawGear(p, GearRect());
 }
 
 // ---------------------------------------------------------------- window behaviour
@@ -1583,7 +1738,7 @@ void Viewer::mousePressEvent(QMouseEvent* e) {
     if (TapoPress(e->position())) { swallowUp_ = true; return; }
     PtzMove m = PtzAt(e->position());
     if (m == PtzMove::None) {
-        if (CanZoomView() && Zoom(focused_).On() && !GearRect().contains(e->position())) {
+        if (CanZoomView() && Zoom(focused_).On()) {
             viewDown_ = true;
             viewDrag_ = false;
             viewAt_ = e->position();
@@ -1631,7 +1786,7 @@ void Viewer::mouseReleaseEvent(QMouseEvent* e) {
         if (dragged) return;
     }
     if (editing_) { OnEditMouseUp(pt); return; }
-    if (GearRect().contains(pt)) { ShowMenu(mapToGlobal(pt.toPoint())); return; }
+    if (IsEmpty(settings_) && ChannelAt(pt) < 0) { ManageCameras(); return; }
     if (!settings_.focusDoubleClick) ToggleFocus(ChannelAt(pt));
 }
 
@@ -1640,7 +1795,6 @@ void Viewer::mouseDoubleClickEvent(QMouseEvent* e) {
     // Qt sends the second press of a double-click here instead of to mousePressEvent.
     if (editing_) { OnEditMouseDown(e->position()); return; }
     QPointF pt = e->position();
-    if (GearRect().contains(pt)) return;
     if (PtzAt(pt) != PtzMove::None || (Tapo() && (TapoButton().contains(pt) || (TapoShown() && pt.x() >= TapoLayout().x)))) { mousePressEvent(e); return; }   // second quick press
     // Double-click mode: a double-click on a camera shows it alone (or returns to the grid);
     // elsewhere (empty cell), it still toggles full screen.
@@ -1756,7 +1910,6 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
     if (channel >= 0 && channel < kMaxChannels) {
         fillFormats(m.addMenu("Format de l'image : " + MenuText(NameOf(channel))), channel);
         fillTurns(m.addMenu("Orientation : " + MenuText(NameOf(channel))), channel);
-        if (IsIpCamera(channel)) m.addAction("Réglages : " + MenuText(NameOf(channel)) + "…")->setProperty("ipCam", channel);
         m.addSeparator();
     }
     QAction* refresh = nullptr;
@@ -1788,18 +1941,9 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
         for (int ch : cameras) fillTurns(turns->addMenu(MenuText(NameOf(ch))), ch);
     }
     m.addSeparator();
-    QAction* sets = m.addAction("Réglages…");
-    QMenu* ips = m.addMenu("Caméras IP");
-    for (const auto& c : settings_.ipCams)
-        ips->addAction(MenuText(NameOf(c.channel)) + (c.Shown() ? "…" : " (masquée)…"))->setProperty("ipCam", c.channel);
-    if (!settings_.ipCams.empty()) ips->addSeparator();
-    QAction* addIp = ips->addAction("Ajouter une caméra IP…");
-    ips->addSeparator();
-    QAction* relay = ips->addAction("Passer par mon DVR…");
-    relay->setCheckable(true);
-    relay->setChecked(settings_.relay.Used());
-    QAction* stream = m.addAction("Ajouter un stream live…");
+    QAction* manage = m.addAction("Gestion des caméras…");
     QAction* perf = settings_.perf.enabled ? m.addAction("Widget Performances…") : nullptr;
+    QAction* sets = m.addAction("Réglages de l'application…");
     QAction* full = m.addAction("Plein écran\tF11");
     full->setCheckable(true);
     full->setChecked(isFullScreen());
@@ -1817,10 +1961,7 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
     else if (chosen == add) NewLayout();
     else if (chosen == edit) SetEditing(!editing_);
     else if (chosen == sets) OpenSettings();
-    else if (chosen->property("ipCam").isValid()) OpenIpCam(chosen->property("ipCam").toInt());
-    else if (chosen == addIp) AddIpCam();
-    else if (chosen == relay) OpenRelay();
-    else if (chosen == stream) AddStream();
+    else if (chosen == manage) ManageCameras();
     else if (chosen == whole) { settings_.zooms.erase(channel); SaveSettings(settings_); UpdateStreams(); update(); }
     else if (chosen == refresh) { streams_.Refresh(channel); UpdateStreams(); update(); }
     else if (chosen == perf) OpenPerfSettings();
@@ -1833,7 +1974,7 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
 
 void Viewer::ShowAbout() {
     QMessageBox::about(this, "À propos",
-                       APP_NAME " " APP_VERSION "\n\nVisionneuse en direct pour DVR Swann SWDVR-81250H.\n"
+                       APP_NAME " " APP_VERSION "\n\nVisionneuse en direct pour caméras IP, DVR Swann SWDVR-81250H et relais.\n"
                        "Réglages : " + SettingsPath() + "\n\n"
                        "https://github.com/AliasGprime/HibouDeNuitDVR\n\n"
                        "Raccourcis : clic (ou double-clic, selon les réglages) = afficher une caméra seule, "

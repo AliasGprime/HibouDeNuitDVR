@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <stdexcept>
 
 namespace {
@@ -448,7 +449,7 @@ void RtspClient::Connect() {
     addrinfo hints = {}, *list = nullptr;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(target_.host.c_str(), std::to_string(target_.port).c_str(), &hints, &list) != 0 || !list) {
-        if (viaRelay_) throw RelayAbsent("le DVR ne répond pas");
+        if (viaRelay_) throw RelayAbsent("le relais ne répond pas");
         throw std::runtime_error("adresse introuvable");
     }
     bool ok = false;
@@ -465,7 +466,7 @@ void RtspClient::Connect() {
     }
     freeaddrinfo(list);
     if (ok) return;
-    if (viaRelay_) throw RelayAbsent("le DVR ne répond pas");
+    if (viaRelay_) throw RelayAbsent("le relais ne répond pas");
     throw std::runtime_error("la caméra ne répond pas");
 }
 
@@ -610,8 +611,8 @@ void RtspClient::Session() {
     if (viaRelay_) {
         relaySeen_ = true;
         if (r.status == 404) throw RelayWithout();
-        if (r.status == 401 || r.status == 403) throw AuthError("identifiant ou mot de passe du DVR refusé");
-        if (r.status == 503) throw std::runtime_error("le DVR attend cette caméra");
+        if (r.status == 401 || r.status == 403) throw AuthError("identifiant ou mot de passe du relais refusé");
+        if (r.status == 503) throw std::runtime_error("le relais attend cette caméra");
     }
     if (r.status == 401 || r.status == 403) throw AuthError("identifiant ou mot de passe refusé");
     if (r.status != 200) throw std::runtime_error("la caméra a répondu « erreur " + std::to_string(r.status) + " »");
@@ -693,4 +694,38 @@ void RtspClient::Session() {
             buf_.erase(0, 1);                                   // resynchronise on the next packet
         }
     }
+}
+
+// ---------------------------------------------------------------- the cameras of the relay
+
+RelayAnswer AskRelay(const RelayConfig& relay) {
+    RelayAnswer a;
+    std::random_device random;
+    std::string mine;
+    for (int i = 0; i < 4; i++) {
+        char b[9];
+        std::snprintf(b, sizeof b, "%08x", unsigned(random()));
+        mine += b;
+    }
+    RtspClient c({}, nullptr, nullptr, relay);
+    c.running_ = true;
+    c.UseRelay(true);
+    try {
+        c.Connect();
+        const std::string url = "rtsp://" + (relay.host.find(':') != std::string::npos ? "[" + relay.host + "]" : relay.host) + ":" +
+                                std::to_string(relay.port) + "/";
+        const RtspClient::Response r = c.Request("GET_PARAMETER", url, "X-Hibou-Cameras: " + mine + "\r\n");
+        std::string text;
+        if (r.status == 401 || r.status == 403) a.result = RelayAnswer::Refused;
+        else if (r.status != 200) a.result = RelayAnswer::Failed;
+        else if (r.body.empty()) a.result = RelayAnswer::TooOld;
+        else if (Open(r.body, Md5Hex(relay.user + ":" + c.realm_ + ":" + relay.password), c.nonce_, mine, text) && ParseRelayCameras(text, a.cameras))
+            a.result = RelayAnswer::Ok;
+    } catch (const RelayAbsent&) {
+        a.result = RelayAnswer::Absent;
+    } catch (const std::exception&) {
+    }
+    c.Close();
+    c.running_ = false;
+    return a;
 }

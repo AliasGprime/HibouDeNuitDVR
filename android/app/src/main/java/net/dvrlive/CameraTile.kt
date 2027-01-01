@@ -25,7 +25,7 @@ import kotlin.math.roundToInt
 class CameraTile(
     context: Context,
     channel: Int,
-    override val title: String,
+    title: String,
     private val callbacks: Callbacks,
 ) : Tile(context, channel) {
 
@@ -34,6 +34,9 @@ class CameraTile(
         fun onTileSurfaceGone(tile: CameraTile)
     }
 
+    override var title = title
+        set(value) { field = value; showTitle() }
+
     @Volatile var decoder: VideoDecoder? = null
         private set
 
@@ -41,6 +44,7 @@ class CameraTile(
         private set
     var videoHeight = if (isIpCamera(channel)) 1080 else 240
         private set
+    private var lowPicture = false
     /** Size of the decoded pictures. */
     private var pictureWidth = videoWidth
     private var pictureHeight = videoHeight
@@ -222,8 +226,11 @@ class CameraTile(
     }
 
     /** IP camera: opens the decoder for the announced format, unless it is already the right one. */
-    fun setCodec(h265: Boolean) {
-        surface?.let { if (decoder?.h265 != h265) openDecoder(it, h265, restart = false) }
+    fun setCodec(h265: Boolean, low: Boolean) {
+        // Some decoders stop for good when the size of the pictures changes: another quality gets a new one.
+        val resized = low != lowPicture
+        lowPicture = low
+        surface?.let { if (decoder?.h265 != h265 || resized) openDecoder(it, h265, restart = false) }
     }
 
     private fun setPictureSize(width: Int, height: Int) {

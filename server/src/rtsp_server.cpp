@@ -322,6 +322,17 @@ void RtspServer::Handle(Client& c, const std::string& request) {
         if (l.key) Give(c, l.key);
         for (const auto& f : l.after) Give(c, f);
         c.waitKey = !l.complete;
+    } else if (const std::string theirs = Header(headers, "X-Hibou-Cameras"); method == "GET_PARAMETER" && theirs.size() == 32) {
+        // What a viewer needs to add all the cameras by itself, and to reach them while this program is away.
+        std::vector<RelayCamera> list;
+        for (const auto& cam : config_.cameras) {
+            RelayCamera r;
+            r.name = cam.name; r.brand = cam.brand; r.host = cam.host; r.port = cam.port; r.user = cam.user; r.password = cam.password;
+            if (cam.brand == "autre") r.path = cam.path;
+            if (cam.IsDvr()) r.channels = cam.channels;
+            list.push_back(r);
+        }
+        Reply(c, cseq, "200 OK", session + "Content-Type: text/plain\r\n", Seal(RelayCamerasText(list), config_.key, c.nonce, theirs));
     } else if (method == "GET_PARAMETER" || method == "SET_PARAMETER") {
         Reply(c, cseq, "200 OK", session);
     } else if (method == "TEARDOWN") {

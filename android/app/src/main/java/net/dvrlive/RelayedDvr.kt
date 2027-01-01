@@ -70,7 +70,7 @@ class RelayedDvr(private val config: DvrConfig, private val relay: RelayConfig, 
         }
     }
 
-    override fun onIpFormat(channel: Int, h265: Boolean) {}        // always H.264
+    override fun onIpFormat(channel: Int, h265: Boolean, low: Boolean) {}        // always H.264
     override fun onIpFrame(channel: Int, data: ByteArray, keyFrame: Boolean) = listener.onFrame(channel, data, keyFrame)
 
     // ---- from the DVR itself ----

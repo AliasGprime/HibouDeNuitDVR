@@ -75,7 +75,7 @@ struct StreamViews::Impl : std::enable_shared_from_this<StreamViews::Impl> {
 
     bool Compose() {
         if (root) return true;
-        // Not "topmost": child windows (the gear button) stay above the pictures.
+        // Not "topmost": child windows stay above the pictures.
         return SUCCEEDED(DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&device))) &&
                SUCCEEDED(device->CreateTargetForHwnd(hwnd, FALSE, &target)) &&
                SUCCEEDED(device->CreateVisual(&root)) && SUCCEEDED(target->SetRoot(root.Get()));

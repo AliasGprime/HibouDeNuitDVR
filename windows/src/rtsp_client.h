@@ -1,6 +1,8 @@
 // Live video of an IP camera on the local network, over RTSP (RTP carried in the same TCP
 // connection). Shared by the Windows and Linux apps. Only ever talks to the configured address.
 #pragma once
+#include "relay_cameras.h"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -16,6 +18,7 @@ struct IpCamConfig {
     std::string name;               // given by the user; empty = "Caméra IP"
     int lens = 0;                   // when last seen: 1 wide, 2 near, 0 not known (XiongMai)
     bool enabled = false;
+    bool fromRelay = false;         // added with the relay, and kept as the relay says
     std::string host;               // all strings are UTF-8
     int port = 554;
     std::string user = "admin";
@@ -37,7 +40,17 @@ struct RelayConfig {
     std::string user, password;     // its own account, not the one of a camera
 
     bool Used() const { return enabled && !host.empty(); }
+    bool operator==(const RelayConfig& o) const {
+        return enabled == o.enabled && host == o.host && port == o.port && user == o.user && password == o.password;
+    }
 };
+
+// What a relay answers when asked for its cameras.
+struct RelayAnswer {
+    enum Result { Ok, Absent, Refused, TooOld, Failed } result = Failed;
+    std::vector<RelayCamera> cameras;
+};
+RelayAnswer AskRelay(const RelayConfig& relay);      // takes up to a few seconds
 
 // Rebuilds pictures (Annex B) from RTP packets: H.264 (RFC 6184) or H.265 (RFC 7798).
 class RtpVideo {
@@ -78,6 +91,7 @@ public:
     uint32_t FrameTime() const { return frameTime_; }  // in onFrame only: the camera's own clock (90 kHz)
 
 private:
+    friend RelayAnswer AskRelay(const RelayConfig& relay);
     struct Response { int status = 0; std::string headers, body; };
 
     void Run();

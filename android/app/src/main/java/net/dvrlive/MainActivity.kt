@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -34,23 +35,27 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, LayoutGrid.Listener, IpCamClient.Listener {
 
     private val ui = Handler(Looper.getMainLooper())
-    private lateinit var config: DvrConfig
+    /** Everything the user added. The screen was made with it, unless [rebuild]. */
+    private var cams = CameraSet()
+    private var rebuild = false
+    /** Channels removed since: what is kept about their picture must not come back. */
+    private val forgotten = HashSet<Int>()
+    private var manager: CameraManager? = null
     private lateinit var tiles: Array<CameraTile>
     /** Videos from the Internet (YouTube, Angelcam), next to the cameras. */
     private val streamTiles = ArrayList<StreamTile>()
-    private var streams = emptyList<StreamConfig>()
     private val allTiles: List<Tile> get() = tiles.toList() + streamTiles
-    private val placeable: List<Int> get() = enabledChannels + streams.map { it.channel }
+    private val placeable: List<Int> get() = cams.placeable
     private var started = false
     /** Tile for each DVR channel, null when the camera is disabled. */
     private lateinit var tileByChannel: Array<CameraTile?>
     private lateinit var grid: LayoutGrid
     private lateinit var layouts: LayoutSet
-    private lateinit var enabledChannels: List<Int>
     private lateinit var toolbar: LinearLayout
     private lateinit var hint: TextView
     private lateinit var gear: ImageButton
@@ -103,28 +108,27 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        config = loadConfig()
-        ipConfigs = (0 until MAX_IP_CAMERAS).mapNotNull { loadIpConfig(it) }
-        ipClients = ipConfigs.filter { it.usable }.associate { it.channel to IpCamClient(it, loadRelay(), this) }
+        cams = CameraSet.load(prefs())
+        ipConfigs = cams.ips
+        ipClients = ipConfigs.filter { it.usable }.associate { it.channel to IpCamClient(it, cams.relay, this) }
         updater = Updater(this)
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        enabledChannels = channelsOf(config.channels, config.disabled, ipConfigs)
-        streams = prefs().getString(KEY_STREAMS, "")!!.split('\n').mapNotNull { StreamConfig.parse(it) }.distinctBy { it.channel }
+        val enabledChannels = cams.enabled
         layouts = loadLayouts()
         focusDoubleTap = prefs().getBoolean(KEY_FOCUS_DOUBLE_TAP, false)
         grid = LayoutGrid(this, this)
         tiles = Array(enabledChannels.size) { i ->
             CameraTile(this, enabledChannels[i], nameOf(enabledChannels[i]), this).apply {
-                pictureFormat = PictureFormat.entries.getOrElse(prefs().getInt(KEY_FORMAT + channel, 0)) { PictureFormat.ORIGINAL }
-                pictureTurn = PictureTurn.entries.getOrElse(prefs().getInt(KEY_TURN + channel, 0)) { PictureTurn.NONE }
-                restoreZoom(prefs().getString(KEY_ZOOM + channel, null))
+                pictureFormat = PictureFormat.entries.getOrElse(prefs().getInt(CameraSet.KEY_FORMAT + channel, 0)) { PictureFormat.ORIGINAL }
+                pictureTurn = PictureTurn.entries.getOrElse(prefs().getInt(CameraSet.KEY_TURN + channel, 0)) { PictureTurn.NONE }
+                restoreZoom(prefs().getString(CameraSet.KEY_ZOOM + channel, null))
                 setOnClickListener { onTileTapped(this) }
             }
         }
         tileByChannel = arrayOfNulls(IP_CAMERA + MAX_IP_CAMERAS)
         tiles.forEach { tileByChannel[it.channel] = it; grid.addView(it) }
-        streams.forEach { addStreamTile(it) }
+        cams.streams.filter { !it.hidden }.forEach { addStreamTile(it) }
 
         toolbar = buildToolbar()
         hint = TextView(this).apply {
@@ -150,6 +154,8 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             textSize = 15f
             gravity = Gravity.CENTER
         }
+        status.setOnClickListener { openManager() }
+        status.isClickable = false
         root.addView(status, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
 
         gear = ImageButton(this).apply {
@@ -190,12 +196,15 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         if (!editing && layouts.selectForOrientation(landscape)) saveLayouts()
         setEditing(editing)
 
-        if (!prefs().getBoolean(KEY_CONFIGURED, false)) showSettings() else updater.checkAtStartup()
+        val selection = savedInstanceState?.getIntArray(STATE_MANAGER)
+        if (selection != null) openManager(selection)
+        updater.checkAtStartup()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_EDITING, editing)
+        manager?.let { outState.putIntArray(STATE_MANAGER, it.selection) }
     }
 
     override fun onResume() {
@@ -204,6 +213,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     }
 
     override fun onDestroy() {
+        manager?.let { manager = null; it.dismiss() }
         streamTiles.forEach { it.close() }
         updater.release()
         super.onDestroy()
@@ -211,12 +221,12 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
     override fun onStart() {
         super.onStart()
-        val c = RelayedDvr(config, loadRelay(), this)
+        val c = RelayedDvr(cams.dvr, cams.relay, this)
         client = c
         tiles.filter { it.surfaceReady && it.visibility == View.VISIBLE }.forEach {
             if (isIpCamera(it.channel)) ipClients[it.channel]?.start() else if (it.decoder != null) c.startChannel(it.channel)
         }
-        c.start()
+        if (tiles.any { !isIpCamera(it.channel) }) c.start()
         ptzs = ipConfigs.filter { it.usable && it.kind == IpCamKind.XIONGMAI }.associate { cam ->
             cam.channel to PtzClient(cam, savedLens(cam)) { e -> ui.post { if (focused?.channel == cam.channel) showPtzError(e); showLens() } }
         }
@@ -235,10 +245,12 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         started = true
         showStreams()
         ui.post(fpsTicker)
+        ui.post(relayCheck)
     }
 
     override fun onStop() {
         ui.removeCallbacks(fpsTicker)
+        ui.removeCallbacks(relayCheck)
         saveZooms()
         started = false
         showStreams()
@@ -271,7 +283,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     /** One tap (or two quick taps, depending on the settings) shows a camera alone / returns to the grid. */
     private fun onTileTapped(tile: Tile) {
         if (!focusDoubleTap) { toggleFocus(tile); return }
-        val now = android.os.SystemClock.uptimeMillis()
+        val now = SystemClock.uptimeMillis()
         if (lastTapTile === tile && now - lastTapTime <= ViewConfiguration.getDoubleTapTimeout()) {
             lastTapTile = null
             toggleFocus(tile)
@@ -336,7 +348,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     /** What is enlarged stays so, also the next time. */
     private fun saveZooms() {
         val edit = prefs().edit()
-        allTiles.forEach { t -> t.savedZoom()?.let { edit.putString(KEY_ZOOM + t.channel, it) } ?: edit.remove(KEY_ZOOM + t.channel) }
+        allTiles.filter { it.channel !in forgotten }.forEach { t -> t.savedZoom()?.let { edit.putString(CameraSet.KEY_ZOOM + t.channel, it) } ?: edit.remove(CameraSet.KEY_ZOOM + t.channel) }
         edit.apply()
     }
 
@@ -495,7 +507,6 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             registerBack()
         } else {
             unregisterBack()
-            pruneStreams()
             saveLayouts()
         }
         grid.editing = on
@@ -514,12 +525,11 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
     override fun onEmptyCellTapped(col: Int, row: Int) {
         val free = placeable.filter { layouts.currentLayout.find(it) == null }
-        val names = (free.map { nameOf(it) } + getString(R.string.ip_add) + getString(R.string.stream_menu)).toTypedArray()
+        val names = (free.map { nameOf(it) } + getString(R.string.cameras_menu)).toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(R.string.add_camera)
             .setItems(names) { _, which ->
-                if (which == free.size) { addIpCamera(col, row); return@setItems }
-                if (which == free.size + 1) { askStream(col, row); return@setItems }
+                if (which == free.size) { openManager(); return@setItems }
                 layouts.currentLayout.cells.add(CameraCell(free[which], col, row, 1, 1))
                 onLayoutEdited()
             }
@@ -530,8 +540,9 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     // ---- streams ----
 
     override fun nameOf(channel: Int): String =
-        streamTiles.firstOrNull { it.channel == channel }?.title
-            ?: ipConfigs.firstOrNull { it.channel == channel }?.name?.ifEmpty { null }
+        cams.stream(channel)?.let { s -> s.name.ifBlank { s.title }.ifBlank { getString(R.string.stream_name) } }
+            ?: cams.ip(channel)?.name?.ifEmpty { null }
+            ?: cams.dvrNames[channel]
             ?: when {
                 channel == IP_CAMERA -> getString(R.string.ip_camera)
                 isIpCamera(channel) -> getString(R.string.ip_camera_n, channel - IP_CAMERA + 1)
@@ -540,13 +551,16 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
     private fun addStreamTile(s: StreamConfig) {
         val t = StreamTile(this, s) { new ->                    // the title, once the site gives it
-            streams = streams.map { if (it.channel == new.channel) new else it }
-            saveStreams()
+            cams.stream(new.channel)?.takeIf { it.video == new.video }?.let {
+                cams = cams.withStream(it.copy(title = new.title))
+                cams.save(prefs())
+                manager?.refresh()
+            }
         }
         t.setOnClickListener { onTileTapped(t) }
         t.setOnLongClickListener { showStreamMenu(t); true }
         t.setEditing(editing)
-        t.restoreZoom(prefs().getString(KEY_ZOOM + s.channel, null))
+        t.restoreZoom(prefs().getString(CameraSet.KEY_ZOOM + s.channel, null))
         streamTiles.add(t)
         grid.addView(t)
     }
@@ -559,66 +573,9 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         menu.show()
     }
 
-    private fun saveStreams() = prefs().edit().putString(KEY_STREAMS, streams.joinToString("\n") { it.serialize() }).apply()
-
     /** The players of the current layout run while they are on screen; the others are closed. */
     private fun showStreams() {
         streamTiles.forEach { it.update(layouts.currentLayout.find(it.channel) != null, started && it.visibility == View.VISIBLE) }
-    }
-
-    /** Forgets the streams that are in no layout any more. */
-    private fun pruneStreams() {
-        val gone = streamTiles.filter { t -> layouts.layouts.none { it.find(t.channel) != null } }
-        if (gone.isEmpty()) return
-        val edit = prefs().edit()
-        gone.forEach { it.close(); grid.removeView(it); edit.remove(KEY_ZOOM + it.channel) }
-        edit.apply()
-        streamTiles.removeAll(gone.toSet())
-        streams = streams.filter { s -> gone.none { it.channel == s.channel } }
-        saveStreams()
-    }
-
-    /** Asks for a link, then adds the video in this cell, or in the first free one. */
-    private fun askStream(col: Int = -1, row: Int = -1, initial: String = "") {
-        val edit = EditText(this).apply {
-            setSingleLine(); setText(initial); setHint(R.string.stream_link)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        }
-        val dlg = AlertDialog.Builder(this)
-            .setTitle(R.string.stream_menu)
-            .setView(FrameLayout(this).apply { setPadding(48, 16, 48, 0); addView(edit) })
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                val text = edit.text.toString()
-                val video = StreamConfig.videoOf(text)
-                if (video != null) addStream(video, col, row)
-                else AlertDialog.Builder(this).setMessage(R.string.stream_unknown)
-                    .setPositiveButton(android.R.string.ok) { _, _ -> askStream(col, row, text) }.show()
-            }
-            .setNegativeButton(R.string.cancel, null)
-            .create()
-        dlg.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
-        dlg.show()
-        edit.requestFocus()
-    }
-
-    private fun addStream(video: String, col: Int, row: Int) {
-        val l = layouts.currentLayout
-        val channel = (STREAM_BASE until STREAM_BASE + MAX_STREAMS).firstOrNull { c -> streams.none { it.channel == c } }
-        if (channel != null) {
-            val cell = CameraCell(channel, col, row, 1, 1)
-            if (col >= 0 && l.fits(cell)) l.cells.add(cell) else l.add(channel)
-        }
-        if (channel == null || l.find(channel) == null) {
-            AlertDialog.Builder(this).setMessage(R.string.stream_no_room).setPositiveButton(android.R.string.ok, null).show()
-            return
-        }
-        val s = StreamConfig(channel, video, "")
-        streams = streams + s
-        addStreamTile(s)
-        saveStreams()
-        saveLayouts()
-        if (focused != null) { focused = null; if (!editing) unregisterBack() }
-        onLayoutEdited()
     }
 
     private fun showMainMenu(anchor: View) {
@@ -635,15 +592,13 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         m.add(0, MENU_EDIT, 1, R.string.edit_layout)
         if (tiles.isNotEmpty()) m.add(0, MENU_FORMAT, 2, R.string.format_menu)
         if (tiles.isNotEmpty()) m.add(0, MENU_TURN, 2, R.string.turn_menu)
-        m.add(0, MENU_IP_CAMERA, 2, R.string.ip_camera_menu)
-        m.add(0, MENU_STREAM, 2, R.string.stream_menu)
+        m.add(0, MENU_CAMERAS, 2, R.string.cameras_menu)
         m.add(0, MENU_SETTINGS, 3, R.string.settings_menu)
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 MENU_EDIT -> setEditing(true)
                 MENU_SETTINGS -> showSettings()
-                MENU_IP_CAMERA -> chooseIpCamera()
-                MENU_STREAM -> askStream()
+                MENU_CAMERAS -> openManager()
                 MENU_WHOLE -> { focused?.resetZoom(); saveZooms() }
                 MENU_REFRESH -> (focused as? StreamTile)?.refresh()
                 MENU_FORMAT -> (focused as? CameraTile)?.let { chooseFormat(listOf(it)) } ?: chooseFormatCamera()
@@ -673,7 +628,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             .setTitle(getString(R.string.format_title, name))
             .setSingleChoiceItems(PictureFormat.entries.map { getString(it.label) }.toTypedArray(), current) { d, i ->
                 val edit = prefs().edit()
-                chosen.forEach { it.pictureFormat = PictureFormat.entries[i]; edit.putInt(KEY_FORMAT + it.channel, i) }
+                chosen.forEach { it.pictureFormat = PictureFormat.entries[i]; edit.putInt(CameraSet.KEY_FORMAT + it.channel, i) }
                 edit.apply()
                 d.dismiss()
             }
@@ -694,7 +649,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             .setTitle(getString(R.string.turn_title, tile.title))
             .setSingleChoiceItems(PictureTurn.entries.map { getString(it.label) }.toTypedArray(), tile.pictureTurn.ordinal) { d, i ->
                 tile.pictureTurn = PictureTurn.entries[i]
-                prefs().edit().putInt(KEY_TURN + tile.channel, i).apply()
+                prefs().edit().putInt(CameraSet.KEY_TURN + tile.channel, i).apply()
                 d.dismiss()
             }
             .setNegativeButton(R.string.cancel, null)
@@ -764,7 +719,6 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             .setMessage(getString(R.string.delete_layout_confirm, layouts.currentLayout.name))
             .setPositiveButton(R.string.delete) { _, _ ->
                 layouts.erase(layouts.current)
-                if (!editing) pruneStreams()
                 selectLayout(layouts.current)
             }
             .setNegativeButton(R.string.cancel, null)
@@ -904,9 +858,9 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     }
 
     /** Waits for the decoder, so the first key picture is not lost (the next one can be seconds away). */
-    override fun onIpFormat(channel: Int, h265: Boolean) {
+    override fun onIpFormat(channel: Int, h265: Boolean, low: Boolean) {
         val done = CountDownLatch(1)
-        ui.post { tileByChannel[channel]?.setCodec(h265); done.countDown() }
+        ui.post { tileByChannel[channel]?.setCodec(h265, low); done.countDown() }
         done.await(3, TimeUnit.SECONDS)
     }
 
@@ -918,174 +872,232 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         // The connection text is about the DVR: useless while an IP camera or a stream is shown alone.
         val text = connectionText.takeIf { (focused?.channel ?: 0) < IP_CAMERA } ?: when {
             editing || focused != null -> null
-            placeable.isEmpty() -> getString(R.string.no_camera)
+            cams.isEmpty -> getString(R.string.no_camera)
+            placeable.isEmpty() -> getString(R.string.all_hidden)
             layouts.currentLayout.cells.isEmpty() -> getString(R.string.layout_empty, layouts.currentLayout.name)
             else -> null
         }
         status.text = text
+        status.isClickable = cams.isEmpty && !editing
         status.visibility = if (text == null) View.GONE else View.VISIBLE
     }
 
-    // ---- settings ----
-
     private fun prefs() = getSharedPreferences("dvr", MODE_PRIVATE)
 
-    private fun loadConfig(): DvrConfig {
-        val p = prefs()
-        return DvrConfig(
-            host = p.getString(KEY_HOST, "192.168.1.18")!!,
-            port = p.getInt(KEY_PORT, 9000),
-            user = p.getString(KEY_USER, "admin")!!,
-            password = p.getString(KEY_PASSWORD, "")!!,
-            channels = p.getInt(KEY_CHANNELS, 8).coerceIn(1, 16),
-            disabled = p.getString(KEY_DISABLED, "")!!.split(',').mapNotNull { it.trim().toIntOrNull() }.toSet(),
-        )
-    }
+    // ---- "Gestion des caméras" ----
 
-    private fun channelsOf(count: Int, disabled: Set<Int>, ips: List<IpCamConfig>): List<Int> =
-        (0 until count).filter { it !in disabled } + ips.filter { it.usable }.map { it.channel }
+    private fun message(text: String) { AlertDialog.Builder(this).setMessage(text).setPositiveButton(android.R.string.ok, null).show() }
 
-    private fun updateChannels(after: List<Int>) = streams.map { it.channel }.let { layouts.updateChannels(enabledChannels + it, after + it) }
-
-    /** The first IP camera has the keys "ip_host"…, the next ones "ip2_host"… */
-    private fun ipKey(slot: Int, key: String) = if (slot == 0) "ip_$key" else "ip${slot + 1}_$key"
-
-    /** Null: no camera in this slot. */
-    private fun loadIpConfig(slot: Int): IpCamConfig? {
-        val p = prefs()
-        fun text(key: String, default: String = "") = p.getString(ipKey(slot, key), default)!!
-        return IpCamConfig(
-            channel = IP_CAMERA + slot,
-            name = text("name"),
-            enabled = p.getBoolean(ipKey(slot, "enabled"), false),
-            host = text("host"),
-            port = p.getInt(ipKey(slot, "port"), 554),
-            user = text("user", "admin"),
-            password = text("password"),
-            lowRes = p.getBoolean(ipKey(slot, "low_res"), false),
-            path = text("path"),
-        ).takeIf { it.host.isNotBlank() }
-    }
-
-    /** Keeps the settings of a camera (null: forgets it), puts it in the layouts and starts again with it. */
-    private fun saveIpCamera(channel: Int, c: IpCamConfig?, col: Int = -1, row: Int = -1) {
-        val slot = channel - IP_CAMERA
-        updateChannels(channelsOf(config.channels, config.disabled, (ipConfigs.filter { it.channel != channel } + listOfNotNull(c)).sortedBy { it.channel }))
-        val cell = CameraCell(channel, col, row, 1, 1)
-        val l = layouts.currentLayout
-        if (col >= 0 && l.find(channel) != null) {          // the cell that was touched instead of the first free one
-            val before = l.cells.toList()
-            l.remove(channel)
-            if (l.fits(cell)) l.cells.add(cell) else { l.cells.clear(); l.cells.addAll(before) }
-        }
-        saveLayouts()
-        val e = prefs().edit()
-        if (c == null) {
-            tileByChannel.getOrNull(channel)?.resetZoom()
-            for (k in listOf("name", "enabled", "host", "port", "user", "password", "low_res", "path")) e.remove(ipKey(slot, k))
-            e.remove(KEY_FORMAT + channel).remove(KEY_TURN + channel).remove(KEY_ZOOM + channel)
-        } else {
-            e.putString(ipKey(slot, "name"), c.name)
-                .putBoolean(ipKey(slot, "enabled"), c.enabled)
-                .putString(ipKey(slot, "host"), c.host)
-                .putInt(ipKey(slot, "port"), c.port)
-                .putString(ipKey(slot, "user"), c.user)
-                .putString(ipKey(slot, "password"), c.password)
-                .putBoolean(ipKey(slot, "low_res"), c.lowRes)
-                .putString(ipKey(slot, "path"), c.path)
-        }
-        e.apply()
-        IpCamClient.forgetRefusal(channel)
-        recreate()
-    }
-
-    private fun chooseIpCamera() {
-        if (ipConfigs.isEmpty()) { addIpCamera(); return }
-        val names = ipConfigs.map { nameOf(it.channel) + if (it.usable) "" else " " + getString(R.string.ip_hidden) } + getString(R.string.ip_add) +
-            getString(if (loadRelay().used) R.string.relay_on else R.string.relay_off)
-        AlertDialog.Builder(this)
-            .setTitle(R.string.ip_cameras)
-            .setItems(names.toTypedArray()) { _, i ->
-                if (i < ipConfigs.size) showIpCamera(ipConfigs[i], false) else if (i == ipConfigs.size) addIpCamera() else showRelay()
+    private fun openManager(selection: IntArray = IntArray(0)) {
+        if (manager != null) return
+        val m = CameraManager(this, selection, object : CameraManager.Actions {
+            override fun rows() = cameraRows()
+            override fun add() = chooseSource()
+            override fun edit(id: Int) = editRow(id)
+            override fun remove(ids: List<Int>) = removeRows(ids)
+            override fun rename(id: Int) = askName(R.string.cameras_rename_title, nameOf(id)) { renameCamera(id, it.take(40)) }
+            override fun hide(ids: List<Int>, hide: Boolean) {
+                val shown = if (hide) emptyList() else ids.filter { it >= STREAM_BASE && cams.stream(it)?.hidden == true }
+                change(ids.fold(cams) { s, id -> s.hide(id, hide) }, shown)
             }
-            .setNegativeButton(R.string.cancel, null)
-            .show()
-    }
-
-    private fun loadRelay() = prefs().let { p ->
-        RelayConfig(p.getBoolean(KEY_RELAY + "enabled", false), p.getString(KEY_RELAY + "host", "")!!, p.getInt(KEY_RELAY + "port", 8554),
-            p.getString(KEY_RELAY + "user", "")!!, p.getString(KEY_RELAY + "password", "")!!)
-    }
-
-    /** Address and account of the user's own DVR. */
-    private fun showRelay() {
-        val c = loadRelay()
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 0) }
-        val enabled = CheckBox(this).apply { setText(R.string.relay_enabled); isChecked = c.enabled || c.host.isEmpty(); box.addView(this) }
-        fun field(label: Int, value: String, type: Int) = EditText(this).apply {
-            box.addView(TextView(this@MainActivity).apply { setText(label) })
-            setSingleLine(); setHint(label); setText(value); inputType = type
-            box.addView(this)
+        })
+        manager = m
+        m.setOnDismissListener {
+            if (manager !== m) return@setOnDismissListener      // the activity is going
+            manager = null
+            if (rebuild) recreate() else hideSystemBars()
         }
-        val host = field(R.string.relay_host, c.host, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        val port = field(R.string.relay_port, c.port.toString(), InputType.TYPE_CLASS_NUMBER)
-        val user = field(R.string.relay_user, c.user, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
-        val pass = field(R.string.relay_password, c.password, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        box.addView(TextView(this).apply { setText(R.string.relay_note); alpha = 0.6f; setPadding(0, 16, 0, 0) })
-        val dlg = AlertDialog.Builder(this)
-            .setTitle(R.string.relay_title)
-            .setView(ScrollView(this).apply { addView(box) })
-            .setPositiveButton(R.string.save, null)
-            .setNegativeButton(R.string.cancel, null)
-            .show()
-        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            if (enabled.isChecked && host.text.isBlank()) { host.error = getString(R.string.relay_no_host); host.requestFocus(); return@setOnClickListener }
-            dlg.dismiss()
-            prefs().edit().putBoolean(KEY_RELAY + "enabled", enabled.isChecked)
-                .putString(KEY_RELAY + "host", host.text.toString().trim())
-                .putInt(KEY_RELAY + "port", port.text.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: 8554)
-                .putString(KEY_RELAY + "user", user.text.toString().trim())
-                .putString(KEY_RELAY + "password", pass.text.toString())
-                .apply()
-            IpCamClient.forgetRelayRefusal()
-            recreate()
+        m.show()
+    }
+
+    private fun cameraRows(): List<CameraRow> {
+        val via = if (cams.relay.used) getString(R.string.origin_relay) else ""
+        val rows = ArrayList<CameraRow>()
+        for (ch in 0 until cams.dvr.channels) if (ch !in cams.dvrRemoved)
+            rows += CameraRow(ch, nameOf(ch), getString(R.string.origin_swann, ch + 1) + if (cams.dvrFromRelay) via else "", ch in cams.dvr.disabled)
+        for (c in cams.ips) {
+            val kind = when (c.kind) { IpCamKind.TAPO -> "Tapo"; IpCamKind.XIONGMAI -> "iCSee"; IpCamKind.OTHER -> getString(R.string.ip_camera) }
+            rows += CameraRow(c.channel, nameOf(c.channel), "$kind  ·  ${c.host}" + if (c.fromRelay) via else "", !c.enabled)
         }
+        for (s in cams.streams) rows += CameraRow(s.channel, nameOf(s.channel), getString(if (s.isAngelcam) R.string.origin_angelcam else R.string.origin_youtube), s.hidden)
+        if (cams.relay.host.isNotBlank()) rows += CameraRow(CameraRow.RELAY, getString(R.string.relay_row), cams.relay.host + if (cams.relay.enabled) "" else getString(R.string.relay_unused))
+        return rows
     }
 
-    private fun addIpCamera(col: Int = -1, row: Int = -1) {
-        val channel = (IP_CAMERA until IP_CAMERA + MAX_IP_CAMERAS).firstOrNull { c -> ipConfigs.none { it.channel == c } }
-        if (channel == null) AlertDialog.Builder(this).setMessage(R.string.ip_no_room).setPositiveButton(android.R.string.ok, null).show()
-        else showIpCamera(IpCamConfig(channel, enabled = true, user = "", path = IpCamConfig.TAPO_PATH), true, col, row)
+    /**
+     * Keeps [now], and puts the cameras that appear in the layouts. The streams only go where they are asked: [streams], in the
+     * current layout. The screen is made again with them, when the list of the cameras is closed if it is open.
+     */
+    private fun change(now: CameraSet, streams: List<Int> = emptyList()) {
+        val old = cams
+        val before = old.placeable
+        layouts.updateChannels(before, now.placeable.filter { it in before || it < STREAM_BASE })
+        streams.forEach { layouts.currentLayout.add(it) }
+        now.ips.filter { it != old.ip(it.channel) }.forEach { IpCamClient.forgetRefusal(it.channel) }
+        if (now.relay != old.relay) { IpCamClient.forgetRelayRefusal(); relayNext = 0 }
+        forgotten += now.forget
+        now.save(prefs())
+        cams = now.copy(forget = emptySet())
+        saveLayouts()
+        rebuild = true
+        manager?.refresh() ?: recreate()
     }
 
-    private fun showIpCamera(c: IpCamConfig, isNew: Boolean, col: Int = -1, row: Int = -1) {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 0) }
-        fun check(text: Int, on: Boolean) = CheckBox(this).apply { setText(text); isChecked = on; box.addView(this) }
-        fun label(text: Int) = TextView(this).apply { setText(text); box.addView(this) }
-        fun field(label: Int, value: String, type: Int) = EditText(this).apply {
+    private fun renameCamera(channel: Int, name: String) {
+        val s = cams.stream(channel)
+        val c = cams.ip(channel)
+        cams = when {
+            s != null -> cams.withStream(s.copy(name = name))
+            c != null -> cams.withIp(c.copy(name = name))
+            name == getString(R.string.camera_label, channel + 1) -> cams.copy(dvrNames = cams.dvrNames - channel)
+            else -> cams.copy(dvrNames = cams.dvrNames + (channel to name))
+        }
+        cams.save(prefs())
+        tileByChannel.getOrNull(channel)?.title = nameOf(channel)
+        cams.stream(channel)?.let { now -> streamTiles.firstOrNull { it.channel == channel && it.video == now.video }?.configure(now) }
+        manager?.refresh()
+    }
+
+    private fun removeRows(all: List<Int>) {
+        val relay = CameraRow.RELAY in all
+        val ids = all - CameraRow.RELAY
+        fun removed() = ids.fold(cams) { s, id -> s.remove(id) }
+        fun askRelay() {
+            if (cams.let { removed() }.let { s -> !s.dvrFromRelay && s.ips.none { it.fromRelay } }) {
+                if (ids.isNotEmpty()) { change(removed().removeRelay(true)); return }
+                AlertDialog.Builder(this).setMessage(R.string.relay_remove).setNegativeButton(R.string.cancel, null)
+                    .setPositiveButton(R.string.delete) { _, _ -> change(removed().removeRelay(true)) }.show()
+                return
+            }
+            AlertDialog.Builder(this).setMessage(R.string.relay_remove_keep)
+                .setPositiveButton(R.string.relay_keep) { _, _ -> change(removed().removeRelay(true)) }
+                .setNegativeButton(R.string.relay_drop) { _, _ -> change(removed().removeRelay(false)) }
+                .setNeutralButton(R.string.cancel, null).show()
+        }
+        if (ids.isEmpty()) { askRelay(); return }
+        var text = if (ids.size == 1) getString(R.string.cameras_remove_one, nameOf(ids[0])) else getString(R.string.cameras_remove_many, ids.size)
+        if (!relay) {
+            if (ids.any { cams.ip(it)?.fromRelay ?: (it < IP_CAMERA && cams.dvrFromRelay) }) text += "\n\n" + getString(R.string.cameras_remove_relay)
+            else if (ids[0] < IP_CAMERA && ids.size < cams.dvr.channels - cams.dvrRemoved.size) text += "\n\n" + getString(R.string.cameras_remove_dvr)
+        }
+        AlertDialog.Builder(this).setMessage(text).setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.delete) { _, _ -> if (relay) askRelay() else change(removed()) }.show()
+    }
+
+    private fun editRow(id: Int) {
+        if (id == CameraRow.RELAY) showRelay(false)
+        else if (id >= STREAM_BASE) cams.stream(id)?.let { showStream(it, false) }
+        else if (isIpCamera(id)) cams.ip(id)?.let { showIpCamera(it, false) }
+        else showDvr(false)
+    }
+
+    private fun chooseSource() {
+        val choices = listOf(R.string.source_ip to R.string.source_ip_note, R.string.source_swann to R.string.source_swann_note,
+            R.string.source_relay to R.string.source_relay_note, R.string.source_stream to R.string.source_stream_note)
+        val list = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_2, android.R.id.text1, choices.map { getString(it.first) }) {
+            override fun getView(position: Int, old: View?, parent: android.view.ViewGroup) = super.getView(position, old, parent).apply {
+                findViewById<TextView>(android.R.id.text2).setText(choices[position].second)
+            }
+        }
+        AlertDialog.Builder(this).setTitle(R.string.source_title)
+            .setAdapter(list) { _, i ->
+                when (i) {
+                    0 -> CameraSet.freeIp(cams)?.let { showIpCamera(IpCamConfig(it, enabled = true, user = "", path = IpCamConfig.TAPO_PATH), true) }
+                        ?: message(getString(R.string.ip_no_room))
+                    1 -> showDvr(true)
+                    2 -> showRelay(true)
+                    else -> CameraSet.freeStream(cams)?.let { showStream(StreamConfig(it, "", ""), true) } ?: message(getString(R.string.stream_no_room))
+                }
+            }
+            .setNegativeButton(R.string.cancel, null).show()
+    }
+
+    /** A window with fields; [ok] tells whether it can close. */
+    private inner class Form {
+        val box = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 0) }
+        lateinit var dialog: AlertDialog
+        fun label(text: Int) = TextView(this@MainActivity).apply { setText(text); box.addView(this) }
+        fun note(text: String) = TextView(this@MainActivity).apply { this.text = text; alpha = 0.6f; setPadding(0, 16, 0, 0); box.addView(this) }
+        fun check(text: Int, on: Boolean) = CheckBox(this@MainActivity).apply { setText(text); isChecked = on; box.addView(this) }
+        fun field(label: Int, value: String, type: Int, hint: Int = label) = EditText(this@MainActivity).apply {
             label(label)
-            setSingleLine(); setHint(label); setText(value); inputType = type
+            setSingleLine(); setHint(hint); setText(value); inputType = type
             box.addView(this)
         }
-        val uri = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        val name = field(R.string.ip_name, c.name, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES)
-        name.setHint(R.string.ip_name_hint)
+        fun show(title: Int, isNew: Boolean, ok: () -> Boolean) {
+            dialog = AlertDialog.Builder(this@MainActivity).setTitle(title)
+                .setView(ScrollView(this@MainActivity).apply { addView(box) })
+                .setPositiveButton(if (isNew) R.string.form_add else R.string.save, null)
+                .setNegativeButton(R.string.cancel, null).show()
+            // Set here, so the window stays open when something is missing.
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { if (ok()) dialog.dismiss() }
+        }
+        fun filled(f: EditText, missing: Int): Boolean {
+            if (f.text.isNotBlank()) return true
+            f.error = getString(missing); f.requestFocus()
+            return false
+        }
+    }
+    private val uriType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+    private val nameType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+    private val userType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+    private val passwordType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+    private fun portOf(f: EditText, default: Int) = f.text.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: default
+
+    private fun showStream(s: StreamConfig, isNew: Boolean) = Form().run {
+        val link = field(R.string.stream_link, if (isNew) "" else s.link, uriType)
+        val name = field(R.string.ip_name, s.name, nameType, R.string.stream_name_hint)
         name.filters = arrayOf(android.text.InputFilter.LengthFilter(40))
+        note(getString(R.string.stream_note))
+        show(if (isNew) R.string.stream_add_title else R.string.stream_edit_title, isNew) {
+            val video = StreamConfig.videoOf(link.text.toString())
+            val named = name.text.toString().trim()
+            if (video == null) { message(getString(R.string.stream_unknown)); return@show false }
+            if (isNew) {
+                val trial = layouts.currentLayout.copy("").apply { add(s.channel) }
+                if (trial.find(s.channel) == null) { message(getString(R.string.stream_no_room)); return@show false }
+                change(cams.withStream(s.copy(video = video, name = named)), listOf(s.channel))
+            } else cams.stream(s.channel)?.let { now ->          // its title may have come while the window was open
+                change(cams.withStream(if (video == now.video) now.copy(name = named) else now.copy(video = video, title = "", name = named))
+                    .let { if (video == now.video) it else it.copy(forget = setOf(s.channel)) })
+            }
+            true
+        }
+    }
+
+    private fun showIpCamera(c: IpCamConfig, isNew: Boolean) = Form().run {
+        val name = field(R.string.ip_name, c.name, nameType, R.string.ip_name_hint)
+        name.filters = arrayOf(android.text.InputFilter.LengthFilter(40))
+        fun nameText() = name.text.toString().replace('\n', ' ').trim()
+        // With a relay, the quality follows the way the picture comes.
+        fun low() = if (cams.relay.used) null else check(R.string.ip_low_res, c.lowRes)
+        if (c.fromRelay) {
+            val low = low()
+            val enabled = check(R.string.ip_enabled, c.enabled)
+            note(getString(R.string.ip_note_relay, c.host))
+            if (low == null) note(getString(R.string.ip_note_quality))
+            show(R.string.ip_camera, false) {
+                change(cams.withIp(c.copy(name = nameText(), lowRes = low?.isChecked ?: c.lowRes, enabled = enabled.isChecked)))
+                true
+            }
+            return@run
+        }
         label(R.string.ip_kind)
-        val kind = Spinner(this).apply {
+        val kind = Spinner(this@MainActivity).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, IpCamKind.entries.map { getString(it.label) })
             setSelection(c.kind.ordinal)
             box.addView(this)
         }
-        val host = field(R.string.host, c.host, uri)
+        val host = field(R.string.host, c.host, uriType)
         val port = field(R.string.ip_port, c.port.toString(), InputType.TYPE_CLASS_NUMBER)
-        val user = field(R.string.user, c.user, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
-        val pass = field(R.string.password, c.password, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val user = field(R.string.user, c.user, userType)
+        val pass = field(R.string.password, c.password, passwordType)
         val pathLabel = label(R.string.ip_path)
-        val path = EditText(this).apply { setSingleLine(); setText(if (c.kind == IpCamKind.OTHER) c.path else ""); inputType = uri; box.addView(this) }
-        val low = check(R.string.ip_low_res, c.lowRes)
-        val enabled = check(R.string.ip_enabled, c.enabled)
-        val note = TextView(this).apply { alpha = 0.6f; setPadding(0, 16, 0, 0); box.addView(this) }
+        val path = EditText(this@MainActivity).apply { setSingleLine(); setText(if (c.kind == IpCamKind.OTHER) c.path else ""); inputType = uriType; box.addView(this) }
+        val low = low()
+        val enabled = if (isNew) null else check(R.string.ip_enabled, c.enabled)
+        val note = note("")
+        if (low == null) note(getString(R.string.ip_note_quality))
         fun chosen() = IpCamKind.entries[kind.selectedItemPosition.coerceAtLeast(0)]
         fun showKind() {
             val other = if (chosen() == IpCamKind.OTHER) View.VISIBLE else View.GONE
@@ -1100,67 +1112,52 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = showKind()
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
-
-        val dlg = AlertDialog.Builder(this)
-            .setTitle(if (isNew) R.string.ip_add_title else R.string.ip_camera)
-            .setView(ScrollView(this).apply { addView(box) })
-            .setPositiveButton(R.string.save, null)
-            .setNegativeButton(R.string.cancel, null)
-            .apply { if (!isNew) setNeutralButton(R.string.ip_remove) { _, _ -> removeIpCamera(c) } }
-            .show()
-        // Set here, so the window stays open when the address is missing.
-        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            if (host.text.isBlank()) { host.error = getString(R.string.ip_no_host); host.requestFocus(); return@setOnClickListener }
-            dlg.dismiss()
-            saveIpCamera(c.channel, IpCamConfig(
-                c.channel, name.text.toString().replace('\n', ' ').trim(), enabled.isChecked, host.text.toString().trim(),
-                port.text.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: 554,
-                user.text.toString().trim(), pass.text.toString(), low.isChecked,
+        show(if (isNew) R.string.ip_add_title else R.string.ip_camera, isNew) {
+            if (!filled(host, R.string.ip_no_host)) return@show false
+            val now = IpCamConfig(
+                c.channel, nameText(), enabled?.isChecked ?: true, host.text.toString().trim(), portOf(port, 554),
+                user.text.toString().trim(), pass.text.toString(), low?.isChecked ?: c.lowRes,
                 when (chosen()) {
                     IpCamKind.TAPO -> IpCamConfig.TAPO_PATH
                     IpCamKind.XIONGMAI -> ""
                     IpCamKind.OTHER -> path.text.toString().trim().ifEmpty { "/" }
                 },
-            ), col, row)
+            )
+            if (isNew && cams.ips.any { it.host == now.host && it.port == now.port }) {
+                AlertDialog.Builder(this@MainActivity).setMessage(R.string.ip_twice).setNegativeButton(R.string.cancel, null)
+                    .setPositiveButton(R.string.form_add) { _, _ -> dialog.dismiss(); change(cams.withIp(now)) }.show()
+                return@show false
+            }
+            change(cams.withIp(now))
+            true
         }
     }
 
-    private fun removeIpCamera(c: IpCamConfig) {
-        AlertDialog.Builder(this)
-            .setMessage(getString(R.string.ip_remove_confirm, nameOf(c.channel)))
-            .setPositiveButton(R.string.delete) { _, _ -> saveIpCamera(c.channel, null) }
-            .setNegativeButton(R.string.cancel, null)
-            .show()
-    }
+    /** The whole Swann DVR: address, account, and which cameras are shown. */
+    private fun showDvr(isNew: Boolean) = Form().run {
+        val c = cams.dvr
+        val relay = cams.dvrFromRelay && !isNew
+        if (isNew && c.channels > 0) note(getString(R.string.dvr_already))
+        val host = if (relay) null else field(R.string.host, c.host, uriType)
+        val port = if (relay) null else field(R.string.port, c.port.toString(), InputType.TYPE_CLASS_NUMBER)
+        val user = if (relay) null else field(R.string.user, c.user, userType)
+        val pass = if (relay) null else field(R.string.password, c.password, passwordType)
+        val chans = if (relay) null else field(R.string.channels, (if (c.channels > 0) c.channels else 8).toString(), InputType.TYPE_CLASS_NUMBER)
+        fun count() = if (chans == null) c.channels else (chans.text.toString().toIntOrNull() ?: 0).coerceIn(0, 16)
 
-    private fun showSettings() {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 0) }
-        fun field(hint: Int, value: String, type: Int): EditText = EditText(this).apply {
-            setSingleLine(); setHint(hint); setText(value); inputType = type
-            box.addView(TextView(this@MainActivity).apply { setText(hint) })
-            box.addView(this)
-        }
-        val host = field(R.string.host, config.host, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        val port = field(R.string.port, config.port.toString(), InputType.TYPE_CLASS_NUMBER)
-        val user = field(R.string.user, config.user, InputType.TYPE_CLASS_TEXT)
-        val pass = field(R.string.password, config.password, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        val chans = field(R.string.channels, config.channels.toString(), InputType.TYPE_CLASS_NUMBER)
-
-        // One checkbox per camera; unchecked cameras are neither shown nor requested.
-        box.addView(TextView(this).apply { setText(R.string.active_cameras); setPadding(0, 24, 0, 0) })
-        val checks = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        box.addView(checks)
-        val enabled = BooleanArray(16) { it !in config.disabled }
+        label(R.string.active_cameras).setPadding(0, 24, 0, 0)
+        val checks = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; box.addView(this) }
+        val enabled = BooleanArray(16) { it !in c.disabled }
         fun rebuildChecks() {
             checks.removeAllViews()
-            val count = (chans.text.toString().toIntOrNull() ?: 0).coerceIn(0, 16)
+            val count = count()
             var row: LinearLayout? = null
             for (ch in 0 until count) {
                 if (ch % 4 == 0) {
-                    row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
                     checks.addView(row)
                 }
-                row!!.addView(CheckBox(this).apply {
+                row!!.addView(CheckBox(this@MainActivity).apply {
                     text = (ch + 1).toString()
                     isChecked = enabled[ch]
                     setOnCheckedChangeListener { _, on -> enabled[ch] = on }
@@ -1168,53 +1165,127 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             }
             // pad the last row so the columns stay aligned
             if (count % 4 != 0) repeat(4 - count % 4) {
-                row?.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
+                row?.addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f))
             }
         }
         rebuildChecks()
-        chans.addTextChangedListener(object : TextWatcher {
+        chans?.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) = rebuildChecks()
         })
-        val checkUpdates = CheckBox(this).apply {
-            setText(R.string.check_updates)
-            isChecked = prefs().getBoolean(Updater.KEY_CHECK, true)
-            setPadding(paddingLeft, 24, paddingRight, 0)
+        if (relay) note(getString(R.string.dvr_note_relay, c.host))
+        show(if (isNew) R.string.dvr_add_title else R.string.dvr_edit_title, isNew) {
+            if (host != null && !filled(host, R.string.dvr_no_host)) return@show false
+            val n = count()
+            if (n == 0) { chans?.error = getString(R.string.dvr_no_channels); chans?.requestFocus(); return@show false }
+            val disabled = (0 until n).filter { !enabled[it] }.toSet()
+            change(cams.withDvr(if (host == null) c.copy(disabled = disabled) else
+                DvrConfig(host.text.toString().trim(), portOf(port!!, 9000), user!!.text.toString().trim(), pass!!.text.toString(), n, disabled)))
+            true
         }
-        val doubleTap = CheckBox(this).apply {
-            setText(R.string.focus_double_tap)
-            isChecked = focusDoubleTap
-            setPadding(paddingLeft, 24, paddingRight, 0)
-        }
-        box.addView(doubleTap)
-        box.addView(checkUpdates)
-        box.addView(TextView(this).apply {
-            text = getString(R.string.version_label, updater.currentVersion)
-            alpha = 0.6f
-            setPadding(0, 16, 0, 0)
-        })
+    }
 
+    /** Address and account of the user's own relay: its cameras come with it. */
+    private fun showRelay(isNew: Boolean) = Form().run {
+        val c = cams.relay
+        if (isNew && c.host.isNotBlank()) note(getString(R.string.relay_already))
+        val host = field(R.string.relay_host, c.host, uriType)
+        val port = field(R.string.relay_port, c.port.toString(), InputType.TYPE_CLASS_NUMBER)
+        val user = field(R.string.relay_user, c.user, userType)
+        val pass = field(R.string.relay_password, c.password, passwordType)
+        val used = if (isNew) null else check(R.string.relay_enabled, c.enabled)
+        val note = note(getString(R.string.relay_note))
+        show(if (isNew) R.string.relay_add_title else R.string.relay_title, isNew) {
+            if (!filled(host, R.string.relay_no_host)) return@show false
+            val r = RelayConfig(used?.isChecked ?: true, host.text.toString().trim(), portOf(port, 8554), user.text.toString().trim(), pass.text.toString())
+            if (!r.enabled) { change(cams.copy(relay = r)); return@show true }
+            val ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ok.isEnabled = false
+            note.setText(R.string.relay_asking)
+            thread(isDaemon = true) {
+                val answer = IpCamClient.askRelay(r)
+                ui.post {
+                    if (isDestroyed || !dialog.isShowing) return@post
+                    ok.isEnabled = true
+                    note.setText(R.string.relay_note)
+                    if (answer.result == RelayAnswer.Result.OK) {
+                        dialog.dismiss()
+                        relayAdded(r, answer.cameras, isNew)
+                        return@post
+                    }
+                    val problem = getString(when (answer.result) {
+                        RelayAnswer.Result.REFUSED -> R.string.relay_refused
+                        RelayAnswer.Result.ABSENT -> R.string.relay_absent
+                        RelayAnswer.Result.TOO_OLD -> R.string.relay_too_old
+                        else -> R.string.relay_failed
+                    })
+                    if (isNew) { message(problem); return@post }
+                    AlertDialog.Builder(this@MainActivity).setMessage(problem + "\n\n" + getString(R.string.relay_save_anyway))
+                        .setNegativeButton(R.string.cancel, null)
+                        .setPositiveButton(R.string.save) { _, _ -> dialog.dismiss(); change(cams.copy(relay = r)) }.show()
+                }
+            }
+            false
+        }
+    }
+
+    private fun relayAdded(r: RelayConfig, found: List<RelayCamera>, isNew: Boolean) {
+        val before = cams.enabled.size
+        val now = cams.copy(relay = r).let { if (isNew) it.welcome(found) else it }.merge(found)
+        change(now)
+        relayNext = SystemClock.elapsedRealtime() + 300_000
+        if (!isNew) return
+        val tell = ArrayList<String>()
+        if (found.isEmpty()) tell += getString(R.string.relay_empty)
+        else if (now.enabled.size <= before) tell += getString(R.string.relay_same)
+        found.filter { it.isDvr && it.host != now.dvr.host }.forEach { tell += getString(R.string.relay_other_dvr, it.host, now.dvr.host) }
+        if (tell.isNotEmpty()) message(tell.joinToString("\n\n"))
+    }
+
+    /** Asks the relay from time to time what its cameras are now. */
+    private val relayCheck = object : Runnable {
+        override fun run() {
+            ui.postDelayed(this, 5_000)
+            val relay = cams.relay
+            // Not under an open window or menu, nor while the user looks at one camera: it waits.
+            if (!relay.used || relayAsking || !mayRefresh() || SystemClock.elapsedRealtime() < relayNext) return
+            relayAsking = true
+            thread(isDaemon = true) {
+                val answer = IpCamClient.askRelay(relay)
+                ui.post {
+                    relayAsking = false
+                    if (!started || relay != cams.relay || !mayRefresh()) return@post
+                    // A relay too old to answer, or a wrong password: no use asking often.
+                    relayNext = SystemClock.elapsedRealtime() + when (answer.result) {
+                        RelayAnswer.Result.OK -> 300_000
+                        RelayAnswer.Result.ABSENT, RelayAnswer.Result.FAILED -> 30_000
+                        else -> 3_600_000
+                    }
+                    if (answer.result != RelayAnswer.Result.OK) return@post
+                    val now = cams.merge(answer.cameras)
+                    val next = relayNext
+                    if (now.copy(forget = emptySet()) != cams) { change(now); relayNext = next }
+                }
+            }
+        }
+    }
+    private var relayAsking = false
+    private fun mayRefresh() = manager == null && !editing && focused == null && hasWindowFocus()
+
+    // ---- settings ----
+
+    private fun showSettings() {
+        val form = Form()
+        val doubleTap = form.check(R.string.focus_double_tap, focusDoubleTap)
+        val checkUpdates = form.check(R.string.check_updates, prefs().getBoolean(Updater.KEY_CHECK, true))
+        form.note(getString(R.string.version_label, updater.currentVersion))
         AlertDialog.Builder(this)
             .setTitle(R.string.settings_title)
-            .setView(ScrollView(this).apply { addView(box) })
+            .setView(ScrollView(this).apply { addView(form.box) })
             .setPositiveButton(R.string.save) { _, _ ->
-                val count = (chans.text.toString().toIntOrNull() ?: 8).coerceIn(1, 16)
-                val disabled = (0 until count).filter { !enabled[it] }.toSet()
-                updateChannels(channelsOf(count, disabled, ipConfigs))
-                saveLayouts()
-                prefs().edit()
-                    .putString(KEY_HOST, host.text.toString().trim())
-                    .putInt(KEY_PORT, port.text.toString().toIntOrNull() ?: 9000)
-                    .putString(KEY_USER, user.text.toString())
-                    .putString(KEY_PASSWORD, pass.text.toString())
-                    .putInt(KEY_CHANNELS, count)
-                    .putString(KEY_DISABLED, disabled.joinToString(","))
-                    .putBoolean(KEY_CONFIGURED, true)
-                    .putBoolean(Updater.KEY_CHECK, checkUpdates.isChecked)
-                    .putBoolean(KEY_FOCUS_DOUBLE_TAP, doubleTap.isChecked)
-                    .apply()
-                recreate()
+                focusDoubleTap = doubleTap.isChecked
+                prefs().edit().putBoolean(Updater.KEY_CHECK, checkUpdates.isChecked).putBoolean(KEY_FOCUS_DOUBLE_TAP, focusDoubleTap).apply()
             }
             .setNegativeButton(R.string.cancel, null)
             .setNeutralButton(R.string.update_check_now) { _, _ -> updater.check(manual = true) }
@@ -1235,38 +1306,28 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     }
 
     companion object {
-        private const val KEY_HOST = "host"
-        private const val KEY_PORT = "port"
-        private const val KEY_USER = "user"
-        private const val KEY_PASSWORD = "password"
-        private const val KEY_CHANNELS = "channels"
-        private const val KEY_DISABLED = "disabled"
-        private const val KEY_CONFIGURED = "configured"
         private const val KEY_LAYOUTS = "layouts"
         private const val KEY_LAYOUT_CURRENT = "layout_current"
         private const val KEY_LAYOUT_LAST_LAND = "layout_last_landscape"
         private const val KEY_LAYOUT_LAST_PORT = "layout_last_portrait"
         private const val STATE_EDITING = "editing"
+        private const val STATE_MANAGER = "manager"
+        /** When to ask the relay for its cameras again, for the life of the app. */
+        private var relayNext = 0L
         private const val KEY_FOCUS_DOUBLE_TAP = "focus_double_tap"
         private const val MENU_EDIT = 1
         private const val MENU_SETTINGS = 2
         private const val MENU_NEW_LAYOUT = 3
         private const val MENU_RENAME_LAYOUT = 4
         private const val MENU_DELETE_LAYOUT = 5
-        private const val MENU_IP_CAMERA = 6
+        private const val MENU_CAMERAS = 6
         private const val MENU_FORMAT = 7
-        private const val MENU_STREAM = 8
         private const val MENU_REFRESH = 9
         private const val MENU_TURN = 10
         private const val MENU_WHOLE = 11
         private const val OUT_OF_SIGHT = 100000f
-        private const val KEY_STREAMS = "streams"
         private const val KEY_PTZ_SPEED = "ptz_speed"
-        private const val KEY_RELAY = "relay_"
         private const val KEY_PTZ_LENS = "ptz_lens_"
-        private const val KEY_FORMAT = "picture_format_"
-        private const val KEY_TURN = "picture_turn_"
-        private const val KEY_ZOOM = "picture_zoom_"
         private const val MENU_LAYOUT_BASE = 100
     }
 }

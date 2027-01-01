@@ -221,6 +221,13 @@ void LayoutSet::EnablePerfWidget(bool on) {
 
 void LayoutSet::UpdateChannels(const std::vector<int>& before, const std::vector<int>& after) {
     for (auto& l : layouts) {
+        if (before.empty() && l.cells.empty()) {   // the first cameras: a grid of the right size, in order
+            const CameraLayout fresh = CameraLayout::Auto(l.name, l.orientation, after);
+            l.cols = fresh.cols;
+            l.rows = fresh.rows;
+            l.cells = fresh.cells;
+            continue;
+        }
         l.Prune(after);
         for (int ch : after)
             if (std::find(before.begin(), before.end(), ch) == before.end()) l.Add(ch);

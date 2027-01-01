@@ -34,7 +34,7 @@ On peut désactiver la vérification dans les réglages, ou ignorer une version 
 - Toucher ou cliquer une caméra l'affiche seule ; Retour ou Échap revient à la grille. Un réglage permet d'exiger plutôt un double toucher ou un double-clic (pour ne pas agrandir une caméra par accident). Pendant ce temps, les autres caméras ne sont plus demandées au DVR.
 - Décodage H.264 sans tampon : chaque image est affichée dès qu'elle est décodée. Si le décodeur prend plus d'environ 330 ms de retard, l'application repart à la prochaine image clé plutôt que d'accumuler du délai.
 - Cadence affichée par caméra. Sous Windows et Linux, un réglage masque tous les textes sur les images (noms des caméras et cadence).
-- Caméras désactivables dans les réglages : une caméra décochée n'est jamais demandée au DVR et n'utilise aucune bande passante.
+- Une seule fenêtre pour ajouter, modifier, renommer, cacher ou supprimer les caméras. Une caméra cachée n'est jamais demandée au DVR et n'utilise aucune bande passante.
 - Caméras IP du réseau local (jusqu'à 16) : chacune dans sa case à côté des caméras du DVR, en RTSP, sans passer par le service en ligne du fabricant.
 - Zoom dans l'image d'une caméra ou d'un stream affiché seul, à la molette ou avec deux doigts, sans bouger la caméra.
 - Réglages d'image d'une caméra Tapo depuis l'application, et débit reçu affiché quand une caméra est seule à l'écran.
@@ -105,7 +105,15 @@ La deuxième commande demande l'identifiant et le mot de passe du DVR, puis les 
 Essais, avec de fausses caméras et sans rien installer : `python3 server/tests/essais.py server/build`.
 
 ## Utilisation
-Au premier lancement, entre l'adresse du DVR, le port (9000), l'identifiant et le mot de passe, ainsi que le nombre de caméras. La roue dentée en bas à droite rouvre les réglages.
+Au premier lancement, cliquer (ou toucher) le texte au milieu de l'écran ouvre « Gestion des caméras ». Ensuite, le menu est au clic droit sous Windows et Linux, et à la roue dentée en bas à droite sur Android.
+
+**Gestion des caméras** — toutes les caméras dans une seule liste : chacune de celles du DVR Swann, les caméras IP, les streams et le relais.
+
+- **Ajouter…** : une caméra IP, un DVR Swann, un relais (toutes ses caméras d'un coup, avec leur adresse) ou un stream live.
+- **Éditer…** : l'adresse, le port, l'identifiant et le mot de passe ; pour une caméra du Swann, les réglages de tout le DVR ; pour un stream, son lien. L'adresse et le mot de passe d'une caméra venue du relais suivent ce qui est réglé sur lui.
+- **Supprimer** : la caméra quitte l'application. Le relais, lui, la garde : Ajouter → Un relais la remet.
+- **Renommer…**
+- **Cacher / Afficher** : une caméra cachée reste dans la liste, mais n'est dans aucune disposition et n'est plus demandée.
 
 **Modifier la disposition** — sur Android : roue dentée → Modifier la disposition ; sur Windows et Linux : clic droit → Modifier la disposition (ou Ctrl+E). Une barre apparaît en haut de l'écran :
 
@@ -118,15 +126,17 @@ Au premier lancement, entre l'adresse du DVR, le port (9000), l'identifiant et l
 
 Tout est enregistré dès qu'on touche « Terminé ».
 
-**Format des images** — roue dentée → Format des images, puis une caméra ou « Toutes les caméras » ; sous Windows et Linux, un clic droit sur une caméra propose directement son format. « Étirer » montre toute l'image mais la déforme ; « remplir » garde les proportions et coupe ce qui dépasse. « Toute la case » ne laisse aucune bande noire. Seul l'affichage change, pas les réglages du DVR ni des caméras.
+**Format des images** — menu → Format des images, puis une caméra ou « Toutes les caméras » ; sous Windows et Linux, un clic droit sur une caméra propose directement son format. « Étirer » montre toute l'image mais la déforme ; « remplir » garde les proportions et coupe ce qui dépasse. « Toute la case » ne laisse aucune bande noire. Seul l'affichage change, pas les réglages du DVR ni des caméras.
 
 **Orientation des images** — même menu, pour une caméra fixée à l'envers ou sur le côté : tourner à droite, à l'envers ou tourner à gauche. Les flèches d'une caméra motorisée suivent l'image telle qu'elle est affichée.
 
-**Caméras IP** — roue dentée en bas à droite (ou clic droit sous Windows et Linux) → Caméras IP → Ajouter une caméra IP…, puis un nom, la marque, l'adresse de la caméra, son identifiant et son mot de passe. Pour une Tapo (TP-Link), c'est le compte créé dans la caméra, pas celui de TP-Link. Pour une autre marque que Tapo ou XiongMai (applications iCSee, XMEye…), indiquer le chemin RTSP (il est dans la documentation de la caméra). Le même menu sert à modifier, masquer ou retirer une caméra. La vidéo peut être en H.264 ou en H.265, sans rien installer de plus. Dans le routeur, réserver l'adresse de la caméra pour qu'elle ne change pas.
+**Caméras IP** — Gestion des caméras → Ajouter → Une caméra IP, puis un nom, la marque, l'adresse de la caméra, son identifiant et son mot de passe. Pour une Tapo (TP-Link), c'est le compte créé dans la caméra, pas celui de TP-Link. Pour une autre marque que Tapo ou XiongMai (applications iCSee, XMEye…), indiquer le chemin RTSP (il est dans la documentation de la caméra). La vidéo peut être en H.264 ou en H.265, sans rien installer de plus. Dans le routeur, réserver l'adresse de la caméra pour qu'elle ne change pas.
 
-**Passer par mon DVR** — une caméra IP n'accepte que quelques appareils à la fois. Un vieux PC sous Linux, toujours allumé, peut s'y connecter une seule fois et redonner l'image à tout le monde (voir « Le DVR maison »). Caméras IP → Passer par mon DVR…, puis l'adresse de ce PC, l'identifiant et le mot de passe choisis sur lui. Les caméras restent réglées comme avant, et les flèches et les réglages d'une caméra lui parlent toujours directement. Si ce DVR ne répond pas, ou ne connaît pas une caméra, l'application va la chercher directement, puis revient à lui dès qu'il répond. Les caméras du DVR Swann passent par lui de la même façon, s'il a été ajouté sur ce PC avec la même adresse que dans l'application. Une caméra affichée seule indique en haut « relais » ou « lien direct ».
+**Relais** — une caméra IP n'accepte que quelques appareils à la fois. Un vieux PC sous Linux, toujours allumé, peut s'y connecter une seule fois et redonner l'image à tout le monde (voir « Le DVR maison »). Gestion des caméras → Ajouter → Un relais, puis l'adresse de ce PC, l'identifiant et le mot de passe choisis sur lui. Ses caméras s'ajoutent toutes, et la liste suit ensuite les changements faits sur lui ; il l'envoie chiffrée, avec les adresses et les mots de passe. Si le relais ne répond pas, ou ne connaît pas une caméra, l'application va la chercher directement, puis revient à lui dès qu'il répond. Les flèches et les réglages d'une caméra lui parlent toujours directement. Une caméra affichée seule indique en haut « relais » ou « lien direct ».
 
-**Streams live** — clic droit ou roue dentée → « Ajouter un stream live… », puis coller le lien d'une vidéo YouTube ou d'une caméra Angelcam (`https://v.angelcam.com/iframe?v=…`) ; ou, en modifiant la disposition, choisir une case vide. Un direct joue en direct, une autre vidéo recommence sans fin, toujours sans le son. S'il reste bloqué, clic droit dessus (appui long sous Android) → « Actualiser le stream » le relance. On peut en ajouter plusieurs, les déplacer, les agrandir et les retirer (×) comme une caméra. Chaque disposition a ses propres cases : un stream ajouté à la disposition verticale n'est pas dans l'horizontale, mais une case vide de celle-ci le propose. La lecture passe par le lecteur officiel du site, affiché par WebView2 (Microsoft Edge, présent dans Windows 11), Android System WebView ou, sous Linux, Qt WebEngine (s'il manque, cliquer la case du stream propose de l'installer, avec le mot de passe demandé par le système ; sans lui, le reste de l'application fonctionne) : une vidéo que son propriétaire interdit de lire hors de YouTube ne s'affiche pas, et YouTube peut montrer des publicités. Sous Windows, son cache est dans `%LOCALAPPDATA%\HibouDeNuitDVR`.
+Sur Android, avec un relais, la qualité des caméras IP se choisit toute seule : la meilleure par le relais, l'image réduite en lien direct. L'image du DVR Swann est la même dans les deux cas.
+
+**Streams live** — Gestion des caméras → Ajouter → Un stream live, puis coller le lien d'une vidéo YouTube ou d'une caméra Angelcam (`https://v.angelcam.com/iframe?v=…`) . Un direct joue en direct, une autre vidéo recommence sans fin, toujours sans le son. S'il reste bloqué, clic droit dessus (appui long sous Android) → « Actualiser le stream » le relance. On peut en ajouter plusieurs, les déplacer, les agrandir et les retirer d'une disposition (×) comme une caméra : ils restent dans la liste. Chaque disposition a ses propres cases : un stream ajouté à la disposition verticale n'est pas dans l'horizontale, mais une case vide de celle-ci le propose. La lecture passe par le lecteur officiel du site, affiché par WebView2 (Microsoft Edge, présent dans Windows 11), Android System WebView ou, sous Linux, Qt WebEngine (s'il manque, cliquer la case du stream propose de l'installer, avec le mot de passe demandé par le système ; sans lui, le reste de l'application fonctionne) : une vidéo que son propriétaire interdit de lire hors de YouTube ne s'affiche pas, et YouTube peut montrer des publicités. Sous Windows, son cache est dans `%LOCALAPPDATA%\HibouDeNuitDVR`.
 
 **Zoom dans l'image** — afficher une caméra ou un stream seul, puis tourner la molette ou garder enfoncées les touches + et − (Windows et Linux), ou écarter deux doigts (Android). Glisser l'image pour la déplacer. De retour à la grille, la petite image montre toujours la partie agrandie, même après avoir fermé l'application. Pour revoir l'image entière : reculer le zoom, ou menu → « Image entière ». Ce zoom est numérique : il agrandit l'image reçue et ne bouge pas la caméra, ce qui permet de viser plus finement qu'avec les moteurs.
 
@@ -142,7 +152,7 @@ Les commandes passent par le port 34567 de la caméra, sur le réseau local ; ne
 
 L'application ne se connecte qu'à l'adresse indiquée, mais elle n'empêche pas la caméra de joindre les serveurs de son fabricant : pour cela, bloquer l'accès Internet de la caméra dans le routeur. Le mot de passe RTSP circule sans chiffrement sur le réseau local.
 
-**Widget « Performances »** (Windows et Linux) — il n'est pas affiché par défaut. Pour l'ajouter : modifier la disposition, cliquer une case vide, puis « Widget « Performances » » ; ou cocher le widget dans les réglages. Il se déplace, s'agrandit et se retire comme une caméra ; le décocher dans les réglages le retire de toutes les dispositions. Roue dentée en bas à droite (ou clic droit) → Widget Performances… permet de choisir ce qu'il affiche :
+**Widget « Performances »** (Windows et Linux) — il n'est pas affiché par défaut. Pour l'ajouter : modifier la disposition, cliquer une case vide, puis « Widget « Performances » » ; ou cocher le widget dans les réglages. Il se déplace, s'agrandit et se retire comme une caméra ; le décocher dans les réglages le retire de toutes les dispositions. Clic droit → Widget Performances… permet de choisir ce qu'il affiche :
 
 - utilisation, température et fréquence du CPU ; mémoire RAM ;
 - utilisation, mémoire, température et consommation de la carte graphique ;

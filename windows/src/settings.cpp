@@ -17,6 +17,7 @@ const wchar_t* kIpCam = L"CameraIP";      // first camera; the others have their
 std::wstring IpSection(int slot) { return slot ? kIpCam + std::to_wstring(slot + 1) : kIpCam; }
 const wchar_t* kRelay = L"MonDVR";
 const wchar_t* kStreams = L"Streams";
+const wchar_t* kNames = L"NomsDVR";       // C1=…: names of the cameras of the Swann DVR
 
 bool CanWriteIn(const std::wstring& dir) {
     std::wstring probe = dir + L"\\.hibou_write_test";
@@ -107,16 +108,21 @@ AppSettings LoadSettings() {
     std::wstring p = SettingsPath();
     StripUtf8Bom(p);
     AppSettings s;
-    s.configured = ReadInt(p, kSection, L"Configured", 0) != 0;
+    const bool dvr = ReadInt(p, kSection, L"Configured", 0) != 0;
     s.dvr.host = ReadStr(p, kSection, L"Host", s.dvr.host.c_str());
     s.dvr.port = ReadInt(p, kSection, L"Port", 9000);
     s.dvr.user = ReadStr(p, kSection, L"User", L"admin");
     s.dvr.password = Unprotect(ReadStr(p, kSection, L"Password", L""));
-    s.dvr.channels = std::clamp(ReadInt(p, kSection, L"Channels", 8), 1, 16);
+    s.dvr.channels = dvr ? std::clamp(ReadInt(p, kSection, L"Channels", 8), 0, 16) : 0;
+    s.dvrFromRelay = ReadInt(p, kSection, L"FromRelay", 0) != 0;
     std::wstringstream ss(ReadStr(p, kSection, L"Disabled", L""));
     std::wstring item;
     while (std::getline(ss, item, L',')) {
         try { s.dvr.disabled.insert(std::stoi(item)); } catch (...) {}
+    }
+    std::wstringstream gone(ReadStr(p, kSection, L"Removed", L""));
+    while (std::getline(gone, item, L',')) {
+        try { const int ch = std::stoi(item); if (s.dvr.disabled.count(ch)) s.dvrRemoved.insert(ch); } catch (...) {}
     }
     s.checkUpdates = ReadInt(p, kApp, L"CheckUpdates", 1) != 0;
     s.skippedVersion = ReadStr(p, kApp, L"SkippedVersion", L"");
@@ -157,6 +163,7 @@ AppSettings LoadSettings() {
         if (c.port <= 0 || c.port > 65535) c.port = 554;
         c.user = ToUtf8(ReadStr(p, sec, L"User", L"admin"));
         c.password = ToUtf8(Unprotect(ReadStr(p, sec, L"Password", L"")));
+        c.fromRelay = ReadInt(p, sec, L"FromRelay", 0) != 0;
         c.lowRes = ReadInt(p, sec, L"LowRes", 0) != 0;
         c.path = ToUtf8(ReadStr(p, sec, L"Path", L""));
         c.lens = std::clamp(int(ReadInt(p, sec, L"Lens", 0)), 0, 2);
@@ -168,6 +175,10 @@ AppSettings LoadSettings() {
     if (s.relay.port <= 0 || s.relay.port > 65535) s.relay.port = 8554;
     s.relay.user = ToUtf8(ReadStr(p, kRelay, L"User", L""));
     s.relay.password = ToUtf8(Unprotect(ReadStr(p, kRelay, L"Password", L"")));
+    std::stringstream removed(ToUtf8(ReadStr(p, kRelay, L"Removed", L"")));
+    for (std::string host; std::getline(removed, host, ',');) if (!host.empty()) s.relayRemoved.insert(host);
+    for (int ch = 0; ch < s.dvr.channels; ch++)
+        if (const std::wstring name = ReadStr(p, kNames, (L"C" + std::to_wstring(ch + 1)).c_str(), L""); !name.empty()) s.dvrNames[ch] = ToUtf8(name);
     s.ptzSpeed = std::clamp(int(ReadInt(p, kIpCam, L"Speed", 2)), 0, 2);
     // Streams: "slot|video id|title".
     const int streams = std::min(ReadInt(p, kStreams, L"Count", 0), kMaxStreams);
@@ -177,6 +188,8 @@ AppSettings LoadSettings() {
         if (b == std::wstring::npos) continue;
         StreamConfig c{kStreamBase + _wtoi(line.c_str()), line.substr(a + 1, b - a - 1), line.substr(b + 1)};
         const bool known = std::any_of(s.streams.begin(), s.streams.end(), [&](const StreamConfig& o) { return o.channel == c.channel; });
+        c.name = ReadStr(p, kStreams, (L"N" + std::to_wstring(i)).c_str(), L"");
+        c.hidden = ReadInt(p, kStreams, (L"H" + std::to_wstring(i)).c_str(), 0) != 0;
         if (IsStream(c.channel) && IsStreamId(c.video) && !known) s.streams.push_back(c);
     }
     // Camera layouts.
@@ -199,20 +212,20 @@ AppSettings LoadSettings() {
         s.layouts.lastLandscape = idx(L"LastLandscape", -1);
         s.layouts.lastPortrait = idx(L"LastPortrait", -1);
     }
-    PruneStreams(s);
-    // If the password could not be decrypted (other PC / account), ask again.
-    if (!ReadStr(p, kSection, L"Password", L"").empty() && s.dvr.password.empty()) s.configured = false;
+    s.lostPassword = (s.dvr.channels > 0 && s.dvr.password.empty() && !ReadStr(p, kSection, L"Password", L"").empty()) ||
+                     (s.relay.Used() && s.relay.password.empty() && !ReadStr(p, kRelay, L"Password", L"").empty());
     return s;
 }
 
 void SaveSettings(const AppSettings& s) {
     std::wstring p = SettingsPath();
-    WriteStr(p, kSection, L"Configured", s.configured ? L"1" : L"0");
+    WriteStr(p, kSection, L"Configured", s.dvr.channels > 0 ? L"1" : L"0");
     WriteStr(p, kSection, L"Host", s.dvr.host);
     WriteStr(p, kSection, L"Port", std::to_wstring(s.dvr.port));
     WriteStr(p, kSection, L"User", s.dvr.user);
     WriteStr(p, kSection, L"Password", Protect(s.dvr.password));
     WriteStr(p, kSection, L"Channels", std::to_wstring(s.dvr.channels));
+    WriteStr(p, kSection, L"FromRelay", s.dvrFromRelay ? L"1" : L"0");
     std::wstring dis;
     for (int ch : s.dvr.disabled) {
         if (ch >= s.dvr.channels) continue;
@@ -220,6 +233,9 @@ void SaveSettings(const AppSettings& s) {
         dis += std::to_wstring(ch);
     }
     WriteStr(p, kSection, L"Disabled", dis);
+    std::wstring gone;
+    for (int ch : s.dvrRemoved) gone += (gone.empty() ? L"" : L",") + std::to_wstring(ch);
+    WriteStr(p, kSection, L"Removed", gone);
     WriteStr(p, kApp, L"CheckUpdates", s.checkUpdates ? L"1" : L"0");
     WriteStr(p, kApp, L"SkippedVersion", s.skippedVersion);
     WriteStr(p, kApp, L"WindowLeft", std::to_wstring(s.window.left));
@@ -251,6 +267,7 @@ void SaveSettings(const AppSettings& s) {
         WriteStr(p, sec, L"Port", std::to_wstring(c->port));
         WriteStr(p, sec, L"User", FromUtf8(c->user));
         WriteStr(p, sec, L"Password", Protect(FromUtf8(c->password)));
+        WriteStr(p, sec, L"FromRelay", c->fromRelay ? L"1" : L"0");
         WriteStr(p, sec, L"LowRes", c->lowRes ? L"1" : L"0");
         WriteStr(p, sec, L"Path", FromUtf8(c->path));
         WriteStr(p, sec, L"Lens", std::to_wstring(c->lens));
@@ -260,12 +277,20 @@ void SaveSettings(const AppSettings& s) {
     WriteStr(p, kRelay, L"Port", std::to_wstring(s.relay.port));
     WriteStr(p, kRelay, L"User", FromUtf8(s.relay.user));
     WriteStr(p, kRelay, L"Password", Protect(FromUtf8(s.relay.password)));
+    std::string removed;
+    for (const auto& host : s.relayRemoved) removed += (removed.empty() ? "" : ",") + host;
+    WriteStr(p, kRelay, L"Removed", FromUtf8(removed));
+    WritePrivateProfileStringW(kNames, nullptr, nullptr, p.c_str());
+    for (const auto& n : s.dvrNames) WriteStr(p, kNames, (L"C" + std::to_wstring(n.first + 1)).c_str(), FromUtf8(n.second));
     WriteStr(p, kIpCam, L"Speed", std::to_wstring(s.ptzSpeed));
     WritePrivateProfileStringW(kStreams, nullptr, nullptr, p.c_str());
     if (!s.streams.empty()) WriteStr(p, kStreams, L"Count", std::to_wstring(s.streams.size()));
-    for (size_t i = 0; i < s.streams.size(); i++)
+    for (size_t i = 0; i < s.streams.size(); i++) {
         WriteStr(p, kStreams, (L"S" + std::to_wstring(i)).c_str(),
                  std::to_wstring(s.streams[i].channel - kStreamBase) + L"|" + s.streams[i].video + L"|" + s.streams[i].title);
+        if (!s.streams[i].name.empty()) WriteStr(p, kStreams, (L"N" + std::to_wstring(i)).c_str(), s.streams[i].name);
+        if (s.streams[i].hidden) WriteStr(p, kStreams, (L"H" + std::to_wstring(i)).c_str(), L"1");
+    }
     WritePrivateProfileStringW(kLayouts, nullptr, nullptr, p.c_str());  // rewrite the whole section
     const auto& ls = s.layouts.layouts;
     WriteStr(p, kLayouts, L"Count", std::to_wstring(ls.size()));
@@ -282,16 +307,11 @@ void UpdateLayouts(const AppSettings& before, AppSettings& edited) {
 
 std::vector<int> PlacedChannels(const AppSettings& s) {
     std::vector<int> v = EnabledChannels(s);
-    for (const auto& c : s.streams) v.push_back(c.channel);
+    for (const auto& c : s.streams) if (!c.hidden) v.push_back(c.channel);
     return v;
 }
 
-void PruneStreams(AppSettings& s) {
-    auto placed = [&](const StreamConfig& c) {
-        return std::any_of(s.layouts.layouts.begin(), s.layouts.layouts.end(), [&](const CameraLayout& l) { return l.Find(c.channel) != nullptr; });
-    };
-    s.streams.erase(std::remove_if(s.streams.begin(), s.streams.end(), [&](const StreamConfig& c) { return !placed(c); }), s.streams.end());
-}
+bool IsEmpty(const AppSettings& s) { return s.dvr.channels == 0 && s.ipCams.empty() && s.streams.empty(); }
 
 IpCamConfig* FindIpCam(AppSettings& s, int channel) {
     for (auto& c : s.ipCams) if (c.channel == channel) return &c;

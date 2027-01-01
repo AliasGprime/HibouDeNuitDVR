@@ -13,6 +13,8 @@ struct StreamConfig {
     int channel = 0;
     std::wstring video;   // YouTube video id (11 characters), or "angelcam:<camera id>"
     std::wstring title;   // as given by the site, empty until known
+    std::wstring name;    // given by the user instead of the title
+    bool hidden = false;  // in the list of the cameras, but in no layout
 };
 
 inline bool IsYouTubeId(const std::wstring& s) {
@@ -79,6 +81,11 @@ inline std::wstring AngelcamId(const std::wstring& s) {
         return id.size() >= 4 && id.size() <= 32 ? L"angelcam:" + id : L"";
     }
     return L"";
+}
+
+// A link that gives this video again.
+inline std::wstring StreamLink(const std::wstring& video) {
+    return IsAngelcam(video) ? L"https://v.angelcam.com/iframe?v=" + video.substr(9) : video.empty() ? L"" : L"https://www.youtube.com/watch?v=" + video;
 }
 
 // What StreamConfig::video holds for a link; empty when the site is not known.

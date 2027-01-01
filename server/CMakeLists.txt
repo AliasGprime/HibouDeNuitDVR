@@ -13,7 +13,7 @@ string(STRIP "${APP_VERSION}" APP_VERSION)
 # The connections to the cameras and to the Swann DVR are those of the viewers.
 set(SHARED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../windows/src")
 find_package(Threads REQUIRED)
-add_library(relay STATIC src/config.cpp src/stream.cpp src/rtsp_server.cpp ${SHARED_DIR}/rtsp_client.cpp ../linux/src/dvr_client.cpp)
+add_library(relay STATIC src/config.cpp src/stream.cpp src/rtsp_server.cpp ${SHARED_DIR}/rtsp_client.cpp ${SHARED_DIR}/relay_cameras.cpp ../linux/src/dvr_client.cpp)
 # Only the client of the Swann DVR from the Linux app (a copy of its header's folder would bring util.h twice).
 target_include_directories(relay PUBLIC src ../linux/src ${SHARED_DIR})
 target_compile_options(relay PUBLIC -Wall -Wextra)

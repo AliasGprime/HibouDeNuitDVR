@@ -321,4 +321,6 @@ data class DvrConfig(
     val channels: Int,
     /** Channels (0-based) the user turned off: never requested, so they use no bandwidth. */
     val disabled: Set<Int> = emptySet(),
-)
+) {
+    override fun toString() = "DvrConfig"   // never lets the password reach a log
+}

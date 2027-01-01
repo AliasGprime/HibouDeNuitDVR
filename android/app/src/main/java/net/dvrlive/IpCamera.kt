@@ -35,23 +35,25 @@ data class IpCamConfig(
     val port: Int = 554,
     val user: String = "admin",
     val password: String = "",
-    /** Secondary stream: smaller picture, less data. */
+    /** Secondary stream: smaller picture, less data. Only followed without a relay. */
     val lowRes: Boolean = false,
     /** RTSP path for other brands; empty = XiongMai cameras (iCSee, XMEye…). */
     val path: String = "",
     /** 1 to 16: camera of the DVR at [host], which does not speak RTSP (relay only). */
     val dvrCamera: Int = 0,
+    /** Added with the relay, and kept as the relay says. */
+    val fromRelay: Boolean = false,
 ) {
     val usable get() = enabled && host.isNotBlank()
     val kind get() = when (path) { "" -> IpCamKind.XIONGMAI; TAPO_PATH -> IpCamKind.TAPO; else -> IpCamKind.OTHER }
     /** The same, without what the camera does not see. */
-    val login get() = copy(name = "", enabled = true, lowRes = false)
+    val login get() = copy(name = "", enabled = true, lowRes = false, fromRelay = false)
     override fun toString() = "IpCamConfig"   // never lets the password reach a log
 
     companion object { const val TAPO_PATH = "/stream1" }        // "/stream2" is its smaller picture
 }
 
-/** The user's own DVR (server/): connects once to each camera and gives its picture to all the viewers. */
+/** The user's own relay (server/): connects once to each camera and gives its picture to all the viewers. */
 data class RelayConfig(
     val enabled: Boolean = false,
     val host: String = "",
@@ -175,8 +177,8 @@ class IpCamClient(private val config: IpCamConfig, private val relay: RelayConfi
     /** All called on the network thread. */
     interface Listener {
         fun onIpState(channel: Int, state: Status, message: String?)
-        /** Before the first picture of a connection; may wait until the decoder is ready. */
-        fun onIpFormat(channel: Int, h265: Boolean)
+        /** Before the first picture of a connection; [low]: the reduced one. May wait until the decoder is ready. */
+        fun onIpFormat(channel: Int, h265: Boolean, low: Boolean)
         fun onIpFrame(channel: Int, data: ByteArray, keyFrame: Boolean)
     }
 
@@ -247,9 +249,10 @@ class IpCamClient(private val config: IpCamConfig, private val relay: RelayConfi
             while (live) {
                 report(Status.CONNECTING)
                 viaRelay = relay.used && !relayDown
-                // The relay knows a camera by its address.
-                target = if (!viaRelay) config else config.copy(host = relay.host, port = relay.port, user = relay.user, password = relay.password,
-                    path = "/" + config.host + if (config.dvrCamera > 0) "/canal${config.dvrCamera}" else if (config.lowRes) "/2" else "/1")
+                // The relay knows a camera by its address. It always gives the normal picture; while it is away, the camera itself is
+                // asked for its reduced one. Without a relay, the user chooses.
+                target = if (!viaRelay) config.copy(lowRes = relay.used || config.lowRes) else config.copy(host = relay.host, port = relay.port, user = relay.user, password = relay.password,
+                    path = "/" + config.host + if (config.dvrCamera > 0) "/canal${config.dvrCamera}" else "/1")
                 relayBack = false
                 watching = null
                 var now = false                   // no pause before the next try
@@ -284,6 +287,31 @@ class IpCamClient(private val config: IpCamConfig, private val relay: RelayConfi
                 }
                 closeSocket()
                 if (!now) try { sleep(3000) } catch (_: InterruptedException) {}
+            }
+        }
+
+        /** Asks the relay for its cameras. This session is never started as a thread. */
+        fun ask(): RelayAnswer {
+            viaRelay = true
+            target = config.copy(host = relay.host, port = relay.port, user = relay.user, password = relay.password)
+            val mine = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+            try {
+                connect()
+                val url = "rtsp://" + (if (':' in relay.host) "[${relay.host}]" else relay.host) + ":${relay.port}/"
+                val r = request("GET_PARAMETER", url, "X-Hibou-Cameras: $mine\r\n")
+                return when {
+                    r.status == 401 || r.status == 403 -> RelayAnswer(RelayAnswer.Result.REFUSED)
+                    r.status != 200 -> RelayAnswer(RelayAnswer.Result.FAILED)
+                    r.body.isEmpty() -> RelayAnswer(RelayAnswer.Result.TOO_OLD)
+                    else -> RelayCamera.open(r.body, md5Hex("${relay.user}:$realm:${relay.password}"), nonce, mine)?.let { RelayCamera.parse(it) }
+                        ?.let { RelayAnswer(RelayAnswer.Result.OK, it) } ?: RelayAnswer(RelayAnswer.Result.FAILED)
+                }
+            } catch (_: RelayAbsent) {
+                return RelayAnswer(RelayAnswer.Result.ABSENT)
+            } catch (_: Exception) {
+                return RelayAnswer(RelayAnswer.Result.FAILED)
+            } finally {
+                closeSocket()
             }
         }
 
@@ -414,7 +442,7 @@ class IpCamClient(private val config: IpCamConfig, private val relay: RelayConfi
             if (target.path.isNotBlank()) return listOf("/" + target.path.trim().removePrefix("/"))
             // XiongMai: the account is part of the path. Most firmwares take the hashed password, some the plain one.
             fun path(pw: String) =
-                "/user=${escape(config.user)}_password=${pw}_channel=0_stream=${if (config.lowRes) 1 else 0}&onvif=0.sdp?real_stream"
+                "/user=${escape(config.user)}_password=${pw}_channel=0_stream=${if (target.lowRes) 1 else 0}&onvif=0.sdp?real_stream"
             return listOf(path(xmPasswordHash(config.password)), path(escape(config.password)))
         }
 
@@ -440,7 +468,7 @@ class IpCamClient(private val config: IpCamConfig, private val relay: RelayConfi
             if (viaRelay) {
                 relaySeen = true
                 if (r!!.status == 404) throw RelayWithout()
-                if (r.status == 503) throw Refusal("le DVR attend cette caméra")
+                if (r.status == 503) throw Refusal("le relais attend cette caméra")
             }
             if (r!!.status == 401 || r.status == 403) throw AuthError()
             if (r.status != 200) throw Refusal("erreur ${r.status}")
@@ -465,7 +493,7 @@ class IpCamClient(private val config: IpCamConfig, private val relay: RelayConfi
             val timeout = number(s, "timeout=") ?: 60
             val channel = number(r.header("transport"), "interleaved=") ?: 0
 
-            if (live) listener.onIpFormat(config.channel, h265)
+            if (live) listener.onIpFormat(config.channel, h265, !viaRelay && target.lowRes)
             val rtp = RtpVideo(h265, sdp.params) { data, key -> if (live) listener.onIpFrame(config.channel, data, key) }
             // Video may arrive before the answer to PLAY, so both are handled by the loop below.
             send("PLAY", url, "Range: npt=0.000-\r\n")
@@ -508,8 +536,18 @@ class IpCamClient(private val config: IpCamConfig, private val relay: RelayConfi
         @Volatile private var refused = emptySet<IpCamConfig>()
 
         @Volatile private var refusedRelay: RelayConfig? = null
-        private const val RELAY_REFUSED = "identifiant ou mot de passe du DVR refusé"
+        private const val RELAY_REFUSED = "identifiant ou mot de passe du relais refusé"
         fun forgetRelayRefusal() { refusedRelay = null }
+
+        /** The cameras of a relay; takes up to a few seconds, not for the main thread. */
+        fun askRelay(relay: RelayConfig): RelayAnswer {
+            val c = IpCamClient(IpCamConfig(), relay, object : Listener {
+                override fun onIpState(channel: Int, state: Status, message: String?) {}
+                override fun onIpFormat(channel: Int, h265: Boolean, low: Boolean) {}
+                override fun onIpFrame(channel: Int, data: ByteArray, keyFrame: Boolean) {}
+            })
+            return c.Session().also { c.session = it }.ask()
+        }
 
         /** Called when the user saves the settings of this camera: allows one new try. */
         fun forgetRefusal(channel: Int) { refused = refused.filter { it.channel != channel }.toSet() }

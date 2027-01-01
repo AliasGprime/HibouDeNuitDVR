@@ -3,10 +3,12 @@
 // several named layouts chosen automatically for horizontal/vertical screens, on-screen layout
 // editor, click a camera for full view, only displayed cameras are requested from the DVR,
 // automatic reconnection, update check on GitHub.
+#include "add_dialog.h"
 #include "dvr_client.h"
 #include "layout.h"
 #include "ptz_client.h"
 #include "relayed_dvr.h"
+#include "relay_merge.h"
 #include "settings.h"
 #include "settings_dialog.h"
 #include "stream_view.h"
@@ -40,9 +42,8 @@ namespace {
 
 enum MenuId {
     ID_SETTINGS = 1, ID_FULLSCREEN, ID_CHECK_UPDATES, ID_ABOUT, ID_QUIT, ID_EDIT_LAYOUT,
-    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_ADD_IPCAM, ID_RELAY, ID_ADD_STREAM, ID_REFRESH_STREAM, ID_WHOLE_PICTURE,
+    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_CAMERAS, ID_REFRESH_STREAM, ID_WHOLE_PICTURE,
     ID_LAYOUT_BASE = 1000,   // + layout index
-    ID_IPCAM_BASE = 4000,    // + channel: settings of that IP camera
     ID_TURNS_BASE = 3500,    // + channel * kPictureTurns + quarter turns
     ID_FORMAT_BASE = 3000,   // + (channel + 1) * kPictureFormats + format; channel -1 = all
     ID_ADD_CAMERA = 2000,    // + channel (or kPerfWidget)
@@ -116,11 +117,22 @@ private:
     void ApplyLayout();
     void OpenSettings();
     void OpenPerfSettings();
-    void OpenIpCam(int channel);                  // its settings
-    void AddIpCam(int col = -1, int row = -1);    // -1: first free cell
-    bool AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew);
-    void OpenRelay();
+    void ManageCameras();              // the window where cameras are added, removed, renamed and set up
+    std::vector<CameraRow> CameraRows() const;
+    void AddSource(HWND over);         // IP camera, Swann DVR or relay
+    void RemoveRows(HWND over, std::vector<int> ids);
+    void RenameCamera(HWND over, int channel);
+    void OpenIpCam(HWND over, int channel);   // its settings
+    void OpenSwann(HWND over);
+    static void SetDvr(AppSettings& edited, const DvrConfig& dvr);
+    void OpenRelay(HWND over);
+    void AskLostPassword();
+    void RefreshRelay();                          // what changed on the relay
+    void OnRelayCameras(const RelayAnswer& answer, const RelayConfig& asked);
     void ApplySettings(const AppSettings& edited);
+    void ApplyStreams(const AppSettings& edited);
+    static StreamConfig* FindStream(AppSettings& s, int channel);
+    void OpenStream(HWND over, int channel);
     void ToggleFocus(int channel);
     PictureSize FitTile(int channel, double w, double h) const;
     bool CanZoomView() const;
@@ -159,11 +171,10 @@ private:
 
     // streams (YouTube, Angelcam)
     std::wstring NameOf(int channel) const;
-    void AddStream(int col = -1, int row = -1);   // -1: first free cell
+    bool AddStream(HWND over, AppSettings& edited, StreamConfig stream);
     std::vector<StreamViews::Place> StreamPlaces();
     void UpdateStreams();
     void DrawStream(int channel, const D2D1_RECT_F& r);
-    void ShowGearWindow(bool on);
 
     // window
     void ToggleFullscreen();
@@ -182,7 +193,6 @@ private:
     D2D1_RECT_F CellRect(int col, int row, int w, int h);
     bool CellAt(POINT pt, int& col, int& row);
     int ChannelAt(POINT pt);
-    D2D1_RECT_F GearRect() const;
     D2D1_RECT_F RemoveButton(const D2D1_RECT_F& tile) const;
     D2D1_RECT_F ResizeHandle(const D2D1_RECT_F& tile) const;
     std::vector<ToolItem> Toolbar(float& height);
@@ -229,8 +239,6 @@ private:
     std::unique_ptr<StreamViews> streams_;
     std::vector<StreamViews::Place> streamPlaces_;   // as last given to streams_
     bool streamsPosted_ = false;
-    HWND gearWnd_ = nullptr;           // the gear button again, above a stream
-    int gearDpi_ = 0;
     PerfMonitor perf_;                 // "Performances" widget
     std::set<int> streaming_;          // channels currently requested from the DVR
     int focused_ = -1;                 // channel shown alone, -1 = layout
@@ -247,6 +255,9 @@ private:
     POINT dragStart_ = {}, dragNow_ = {};
     bool swallowUp_ = false;           // mouse-down already handled (button, menu): ignore its release
 
+    bool relayAsked_ = false;          // an answer is on its way
+    ULONGLONG relayNext_ = 0;          // when to ask the relay for its cameras again
+
     std::mutex stateLock_;
     std::wstring stateMsg_;
     std::wstring status_;      // connection status overlay, empty = hidden
@@ -260,7 +271,7 @@ private:
     ComPtr<ID2D1HwndRenderTarget> rt_;
     ComPtr<ID2D1SolidColorBrush> white_, green_, shadow_, panel_, red_, accent_, ghost_, okFill_, badFill_, button_, dim_, perfBrush_;
     ComPtr<ID2D1StrokeStyle> dash_;
-    ComPtr<IDWriteTextFormat> labelFmt_, sideFmt_, headFmt_, fpsFmt_, statusFmt_, gearFmt_, toolFmt_, hintFmt_, bigFmt_;
+    ComPtr<IDWriteTextFormat> labelFmt_, sideFmt_, headFmt_, fpsFmt_, statusFmt_, iconFmt_, toolFmt_, hintFmt_, bigFmt_;
     int fmtDpi_ = 0;
     ComPtr<IDWriteTextFormat> perfLeft_, perfRight_;   // widget rows, at size perfFont_
     float perfFont_ = 0;
@@ -313,7 +324,7 @@ void App::StartStreaming() {
         cam.ptz->Known(config.lens == 1 ? PtzMove::Wide : config.lens == 2 ? PtzMove::Near : PtzMove::None);
     }
     ApplyLayout();
-    client_->Start();
+    if (settings_.dvr.channels > 0) client_->Start();
 }
 
 void App::StopStreaming() {
@@ -387,64 +398,250 @@ void App::ApplySettings(const AppSettings& edited) {
     StartStreaming();
 }
 
-// Window with the settings of an IP camera; true if `edited` now holds them.
-bool App::AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew) {
-    const int channel = config.channel;
-    const std::string host = config.host;
-    const IpCamAnswer answer = ShowIpCamDialog(hwnd_, config, isNew);
-    if (answer == IpCamAnswer::Cancel) return false;
-    IpCamConfig* old = FindIpCam(edited, channel);
-    if (answer == IpCamAnswer::Remove) {
-        const std::wstring q = L"Retirer « " + NameOf(channel) + L" » de l'application ?";
-        if (MessageBoxW(hwnd_, q.c_str(), APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
-        edited.formats[channel] = edited.turns[channel] = edited.lights[channel] = 0;
-        edited.zooms.erase(channel);
-        if (old) edited.ipCams.erase(edited.ipCams.begin() + (old - edited.ipCams.data()));
-        return true;
-    }
-    if (config.host != host) config.lens = 0;
-    if (old) *old = config;
-    else edited.ipCams.push_back(config);
-    std::sort(edited.ipCams.begin(), edited.ipCams.end(), [](const IpCamConfig& a, const IpCamConfig& b) { return a.channel < b.channel; });
-    return true;
+void App::ManageCameras() {
+    CameraActions a;
+    a.rows = [this] { return CameraRows(); };
+    a.add = [this](HWND over) { AddSource(over); };
+    a.remove = [this](HWND over, const std::vector<int>& ids) { RemoveRows(over, ids); };
+    a.rename = [this](HWND over, int id) { RenameCamera(over, id); };
+    a.settings = [this](HWND over, int id) { id == kRelayRow ? OpenRelay(over) : IsStream(id) ? OpenStream(over, id) : IsIpCamera(id) ? OpenIpCam(over, id) : OpenSwann(over); };
+    a.hide = [this](const std::vector<int>& ids, bool hide) {
+        AppSettings edited = settings_;
+        AppSettings before = settings_;
+        bool cameras = false;
+        for (int ch : ids) {
+            if (StreamConfig* s = FindStream(edited, ch)) { s->hidden = hide; FindStream(before, ch)->hidden = false; }
+            else { HideCamera(edited, ch, hide); cameras = true; }
+        }
+        UpdateLayouts(before, edited);
+        if (!hide) for (int ch : ids) if (IsStream(ch)) edited.layouts.Current().Add(ch);   // a stream comes back in this layout only
+        if (cameras) ApplySettings(edited);
+        else ApplyStreams(edited);
+    };
+    ShowCameraManager(hwnd_, a);
 }
 
-void App::OpenIpCam(int channel) {
-    const IpCamConfig* config = FindIpCam(settings_, channel);
+std::vector<CameraRow> App::CameraRows() const {
+    std::vector<CameraRow> rows;
+    const wchar_t* via = settings_.relay.Used() ? L"  ·  relais" : L"";
+    for (int ch = 0; ch < settings_.dvr.channels; ch++)
+        if (!settings_.dvrRemoved.count(ch))
+            rows.push_back({ch, NameOf(ch), L"DVR Swann, n° " + std::to_wstring(ch + 1) + (settings_.dvrFromRelay ? via : L""), settings_.dvr.disabled.count(ch) > 0});
+    for (const auto& c : settings_.ipCams) {
+        const wchar_t* kind = c.Kind() == IpCamKind::Tapo ? L"Tapo" : c.Kind() == IpCamKind::XiongMai ? L"iCSee" : L"Caméra IP";
+        rows.push_back({c.channel, NameOf(c.channel), kind + (L"  ·  " + FromUtf8(c.host)) + (c.fromRelay ? via : L""), !c.Shown()});
+    }
+    for (const auto& c : settings_.streams)
+        rows.push_back({c.channel, NameOf(c.channel), IsAngelcam(c.video) ? L"Stream live  ·  Angelcam" : L"Stream live  ·  YouTube", c.hidden});
+    if (!settings_.relay.host.empty())
+        rows.push_back({kRelayRow, L"[ Relais ]", FromUtf8(settings_.relay.host) + (settings_.relay.enabled ? L"" : L"  ·  non utilisé")});
+    return rows;
+}
+
+void App::AddSource(HWND over) {
+    SourceForm form;
+    form.hasDvr = settings_.dvr.channels > 0;
+    form.hasRelay = !settings_.relay.host.empty();
+    form.dvrFromRelay = settings_.dvrFromRelay;
+    if (form.hasDvr) form.dvr = settings_.dvr;
+    else form.dvr.host.clear();
+    form.relay = settings_.relay;
+    form.cam.user.clear();
+    form.cam.enabled = true;
+    form.cam.channel = kIpCamera;
+    while (FindIpCam(settings_, form.cam.channel)) form.cam.channel++;
+    if (!ShowSourceDialog(over, form)) return;
+
     AppSettings edited = settings_;
-    if (!config || !AskIpCam(edited, *config, false)) return;
-    // The lens may have been noted while the window was open.
-    if (IpCamConfig* now = FindIpCam(edited, channel); now && now->host == config->host) now->lens = config->lens;
+    std::wstring tell;
+    if (form.source == Source::IpCamera) {
+        if (!IsIpCamera(form.cam.channel)) {
+            MessageBoxW(over, L"Il n'y a plus de place pour une caméra IP de plus.", APP_NAME, MB_ICONWARNING);
+            return;
+        }
+        if (std::any_of(edited.ipCams.begin(), edited.ipCams.end(), [&](const IpCamConfig& c) { return c.host == form.cam.host && c.port == form.cam.port; }) &&
+            MessageBoxW(over, L"Une caméra avec cette adresse est déjà dans la liste. L'ajouter quand même ?", APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+        edited.ipCams.push_back(form.cam);
+        std::sort(edited.ipCams.begin(), edited.ipCams.end(), [](const IpCamConfig& a, const IpCamConfig& b) { return a.channel < b.channel; });
+    } else if (form.source == Source::Stream) {
+        if (AddStream(over, edited, form.stream)) ApplyStreams(edited);
+        return;
+    } else if (form.source == Source::Swann) {
+        SetDvr(edited, form.dvr);
+    } else {
+        const size_t before = EnabledChannels(settings_).size();
+        edited.relay = form.relay;
+        edited.relayRemoved.clear();                       // all of them, also those removed before
+        for (const RelayCamera& c : form.cameras)
+            if (c.IsDvr() && edited.dvr.host == FromUtf8(c.host)) {
+                for (int ch : edited.dvrRemoved) edited.dvr.disabled.erase(ch);
+                edited.dvrRemoved.clear();
+            }
+        MergeRelayCameras(edited, form.cameras);
+        const int added = int(EnabledChannels(edited).size()) - int(before);
+        if (form.cameras.empty()) tell = L"Le relais est ajouté, mais aucune caméra n'est réglée sur lui pour l'instant. Elles apparaîtront ici toutes seules.";
+        else if (added <= 0) tell = L"Le relais est ajouté. Ses caméras étaient déjà dans la liste : elles passent maintenant par lui.";
+        for (const RelayCamera& c : form.cameras)
+            if (c.IsDvr() && edited.dvr.host != FromUtf8(c.host))
+                tell += std::wstring(tell.empty() ? L"" : L"\n\n") + L"Le relais a aussi un DVR Swann (" + FromUtf8(c.host) + L"), mais l'application en a déjà un à une autre adresse (" +
+                        edited.dvr.host + L") et n'en accepte qu'un. Supprime les caméras de l'ancien, puis ajoute de nouveau le relais.";
+        relayNext_ = GetTickCount64() + 300000;
+    }
+    UpdateLayouts(settings_, edited);
+    ApplySettings(edited);
+    if (!tell.empty()) MessageBoxW(over, tell.c_str(), APP_NAME, MB_ICONINFORMATION);
+}
+
+void App::RemoveRows(HWND over, std::vector<int> ids) {
+    AppSettings edited = settings_;
+    const bool relay = !ids.empty() && ids.back() == kRelayRow;
+    if (relay) ids.pop_back();
+    if (!ids.empty()) {
+        std::wstring q = ids.size() == 1 ? L"Supprimer « " + NameOf(ids[0]) + L" » de l'application ?" : L"Supprimer les " + std::to_wstring(ids.size()) + L" éléments choisis de l'application ?";
+        if (!relay) {
+            const bool viaRelay = std::any_of(ids.begin(), ids.end(), [&](int ch) { const IpCamConfig* c = FindIpCam(settings_, ch); return c ? c->fromRelay : ch < kIpCamera && settings_.dvrFromRelay; });
+            if (viaRelay) q += L"\n\nLe relais, lui, les garde. Pour les remettre ici : Ajouter → Un relais.";
+            else if (ids[0] < kIpCamera && int(ids.size()) < settings_.dvr.channels - int(settings_.dvrRemoved.size())) q += L"\n\nPour remettre une caméra du DVR : Ajouter → Un DVR Swann.";
+        }
+        if (MessageBoxW(over, q.c_str(), APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+        for (int ch : ids) {
+            if (!IsStream(ch)) { RemoveCamera(edited, ch); continue; }
+            edited.streams.erase(edited.streams.begin() + (FindStream(edited, ch) - edited.streams.data()));
+            edited.zooms.erase(ch);
+        }
+    }
+    if (relay) {
+        const auto left = [&] { return edited.dvrFromRelay || std::any_of(edited.ipCams.begin(), edited.ipCams.end(), [](const IpCamConfig& c) { return c.fromRelay; }); };
+        int keep = IDYES;
+        if (left())
+            keep = MessageBoxW(over, L"Le relais va être supprimé. Garder ses caméras dans l'application ?\n\n"
+                                     L"Oui : elles restent, et l'application se connecte directement à elles.\nNon : elles sont supprimées avec lui.",
+                               APP_NAME, MB_YESNOCANCEL | MB_ICONQUESTION);
+        else if (ids.empty())
+            keep = MessageBoxW(over, L"Supprimer le relais de l'application ?", APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES ? IDYES : IDCANCEL;
+        if (keep != IDYES && keep != IDNO) return;
+        RemoveRelay(edited, keep == IDYES);
+    }
+    UpdateLayouts(settings_, edited);
+    if (!relay && std::all_of(ids.begin(), ids.end(), IsStream)) ApplyStreams(edited);
+    else ApplySettings(edited);
+}
+
+void App::RenameCamera(HWND over, int channel) {
+    std::wstring name = NameOf(channel);
+    if (!PromptText(over, L"Renommer la caméra", L"Nom de la caméra :", name)) return;
+    const std::string text = ToUtf8(name.substr(0, 40));
+    if (StreamConfig* s = FindStream(settings_, channel)) s->name = name.substr(0, 40);
+    else if (IpCamConfig* c = FindIpCam(settings_, channel)) c->name = text;
+    else if (name == TileName(channel)) settings_.dvrNames.erase(channel);
+    else settings_.dvrNames[channel] = text;
+    SaveSettings(settings_);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+StreamConfig* App::FindStream(AppSettings& s, int channel) {
+    for (auto& c : s.streams) if (c.channel == channel) return &c;
+    return nullptr;
+}
+
+void App::OpenStream(HWND over, int channel) {
+    const StreamConfig* stream = FindStream(settings_, channel);
+    if (!stream) return;
+    SourceForm form;
+    form.source = Source::Stream;
+    form.isNew = false;
+    form.stream = *stream;
+    if (!ShowSourceDialog(over, form)) return;
+    AppSettings edited = settings_;
+    if (StreamConfig* now = FindStream(edited, channel)) {
+        if (form.stream.video == now->video) form.stream.title = now->title;   // it may have come while the window was open
+        else edited.zooms.erase(channel);
+        *now = form.stream;
+    }
+    ApplyStreams(edited);
+}
+
+void App::OpenIpCam(HWND over, int channel) {
+    const IpCamConfig* config = FindIpCam(settings_, channel);
+    if (!config) return;
+    const std::string host = config->host;
+    SourceForm form;
+    form.source = Source::IpCamera;
+    form.isNew = false;
+    form.cam = *config;
+    if (!ShowSourceDialog(over, form)) return;
+    AppSettings edited = settings_;
+    IpCamConfig* now = FindIpCam(edited, channel);
+    if (!now) return;
+    form.cam.lens = form.cam.host == host ? now->lens : 0;   // it may have been noted while the window was open
+    *now = form.cam;
     UpdateLayouts(settings_, edited);
     ApplySettings(edited);
 }
 
-void App::OpenRelay() {
-    AppSettings edited = settings_;
-    if (ShowRelayDialog(hwnd_, edited.relay)) ApplySettings(edited);
+// The DVR as the user left it in its window.
+void App::SetDvr(AppSettings& edited, const DvrConfig& dvr) {
+    edited.dvr = dvr;
+    for (int ch = dvr.channels; ch < 16; ch++) ForgetCamera(edited, ch);
+    for (auto it = edited.dvrRemoved.begin(); it != edited.dvrRemoved.end();)      // shown again, or beyond the last one
+        it = *it < dvr.channels && dvr.disabled.count(*it) ? std::next(it) : edited.dvrRemoved.erase(it);
 }
 
-void App::AddIpCam(int col, int row) {
-    IpCamConfig config;
-    config.channel = kIpCamera;
-    while (FindIpCam(settings_, config.channel)) config.channel++;
-    if (!IsIpCamera(config.channel)) {
-        MessageBoxW(hwnd_, L"Il n'y a plus de place pour une caméra IP de plus.", APP_NAME, MB_ICONWARNING);
-        return;
-    }
-    config.enabled = true;
-    config.path = IpCamConfig::kTapoPath;
-    config.user.clear();
+void App::OpenSwann(HWND over) {
+    SourceForm form;
+    form.source = Source::Swann;
+    form.isNew = false;
+    form.dvrFromRelay = settings_.dvrFromRelay;
+    form.dvr = settings_.dvr;
+    if (!ShowSourceDialog(over, form)) return;
     AppSettings edited = settings_;
-    if (!AskIpCam(edited, config, true)) return;
-    const CameraCell cell = {config.channel, col, row, 1, 1};
-    CameraLayout& l = edited.layouts.Current();
-    const bool chosen = col >= 0 && FindIpCam(edited, config.channel)->Shown() && l.Fits(cell);
+    SetDvr(edited, form.dvr);
     UpdateLayouts(settings_, edited);
-    if (chosen) {                      // in this layout, the cell that was clicked instead of the first free one
-        l = settings_.layouts.Current();
-        l.cells.push_back(cell);
-    }
+    ApplySettings(edited);
+}
+
+void App::OpenRelay(HWND over) {
+    SourceForm form;
+    form.source = Source::Relay;
+    form.isNew = false;
+    form.relay = settings_.relay;
+    if (!ShowSourceDialog(over, form)) return;
+    AppSettings edited = settings_;
+    edited.relay = form.relay;
+    if (form.answered) MergeRelayCameras(edited, form.cameras);
+    relayNext_ = 0;
+    UpdateLayouts(settings_, edited);
+    ApplySettings(edited);
+}
+
+// The settings came from another PC or account: their passwords cannot be read here. That of the relay gives the others.
+void App::AskLostPassword() {
+    if (!settings_.lostPassword) return;
+    settings_.lostPassword = false;
+    if (settings_.relay.Used() && settings_.relay.password.empty()) OpenRelay(hwnd_);
+    else if (settings_.dvr.channels > 0 && !settings_.dvrFromRelay) OpenSwann(hwnd_);
+}
+
+void App::RefreshRelay() {
+    if (relayAsked_ || !settings_.relay.Used() || GetTickCount64() < relayNext_) return;
+    relayAsked_ = true;
+    std::thread([hwnd = hwnd_, relay = settings_.relay] {
+        auto* a = new std::pair<RelayAnswer, RelayConfig>(AskRelay(relay), relay);
+        if (!PostMessageW(hwnd, WM_APP_RELAY, 0, (LPARAM)a)) delete a;
+    }).detach();
+}
+
+void App::OnRelayCameras(const RelayAnswer& answer, const RelayConfig& asked) {
+    relayAsked_ = false;
+    if (!(asked == settings_.relay)) { relayNext_ = 0; return; }
+    // A relay too old to answer, or a wrong password: no use asking often.
+    const bool away = answer.result == RelayAnswer::Absent || answer.result == RelayAnswer::Failed;
+    relayNext_ = GetTickCount64() + (away ? 30000 : answer.result == RelayAnswer::Ok ? 300000 : 3600000);
+    if (answer.result != RelayAnswer::Ok) return;
+    if (!IsWindowEnabled(hwnd_) || editing_) { relayNext_ = GetTickCount64() + 10000; return; }   // not under an open window
+    AppSettings edited = settings_;
+    if (!MergeRelayCameras(edited, answer.cameras)) return;
+    UpdateLayouts(settings_, edited);
     ApplySettings(edited);
 }
 
@@ -593,8 +790,8 @@ TapoPanel App::TapoLayout() {
 }
 
 D2D1_RECT_F App::TapoButton() const {
-    const D2D1_RECT_F gear = GearRect();
-    return {gear.left - Dp(188), gear.top, gear.left - Dp(8), gear.bottom};
+    const RECT rc = View();
+    return {rc.right - Dp(188), rc.bottom - Dp(48), rc.right - Dp(8), rc.bottom - Dp(8)};
 }
 
 bool App::TapoPress(POINT pt) {
@@ -696,7 +893,7 @@ void App::SetEditing(bool on) {
     drag_ = Drag::None;
     if (GetCapture() == hwnd_) ReleaseCapture();
     if (on) focused_ = -1;
-    else { PruneStreams(settings_); SaveSettings(settings_); }
+    else SaveSettings(settings_);
     ApplyLayout();
 }
 
@@ -792,8 +989,7 @@ void App::AddCameraMenu(int col, int row) {
     }
     if (n == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Toutes les caméras sont déjà placées");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_ADD_IPCAM, L"Nouvelle caméra IP…");
-    AppendMenuW(m, MF_STRING, ID_ADD_STREAM, L"Stream live (YouTube, Angelcam)…");
+    AppendMenuW(m, MF_STRING, ID_CAMERAS, L"Gestion des caméras…");
     if (!Layout().Find(kPerfWidget)) {
         AppendMenuW(m, MF_STRING, ID_ADD_CAMERA + kPerfWidget, L"Widget « Performances »");
     }
@@ -801,10 +997,8 @@ void App::AddCameraMenu(int col, int row) {
     GetCursorPos(&p);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd_, nullptr);
     DestroyMenu(m);
-    if (cmd == ID_ADD_STREAM) {
-        AddStream(col, row);
-    } else if (cmd == ID_ADD_IPCAM) {
-        AddIpCam(col, row);
+    if (cmd == ID_CAMERAS) {
+        ManageCameras();
     } else if (cmd >= ID_ADD_CAMERA && cmd < ID_ADD_CAMERA + kStreamBase + kMaxStreams) {
         if (cmd == ID_ADD_CAMERA + kPerfWidget) settings_.perf.enabled = true;
         Layout().cells.push_back({cmd - ID_ADD_CAMERA, col, row, 1, 1});
@@ -879,36 +1073,31 @@ std::wstring App::NameOf(int channel) const {
         if (c && !c->name.empty()) return FromUtf8(c->name);
         return channel == kIpCamera ? L"Caméra IP" : L"Caméra IP " + std::to_wstring(channel - kIpCamera + 1);
     }
+    if (const auto named = settings_.dvrNames.find(channel); named != settings_.dvrNames.end()) return FromUtf8(named->second);
     if (!IsStream(channel)) return TileName(channel);
     for (const auto& s : settings_.streams)
-        if (s.channel == channel && !s.title.empty()) return s.title.size() > 60 ? s.title.substr(0, 59) + L"…" : s.title;
+        if (s.channel == channel && !s.name.empty()) return s.name;
+        else if (s.channel == channel && !s.title.empty()) return s.title.size() > 60 ? s.title.substr(0, 59) + L"…" : s.title;
     return L"Stream";
 }
 
-void App::AddStream(int col, int row) {
-    std::wstring text;
-    std::wstring video;
-    for (;;) {
-        if (!PromptText(hwnd_, L"Ajouter un stream live", L"Lien YouTube ou Angelcam :", text)) return;
-        video = StreamId(text);
-        if (!video.empty()) break;
-        MessageBoxW(hwnd_, L"Ce lien n'est ni une vidéo YouTube, ni une caméra Angelcam.\n\nPour YouTube, ouvre la vidéo ou le direct, puis copie son adresse. Par exemple :\n"
-                    L"https://www.youtube.com/watch?v=…\nhttps://v.angelcam.com/iframe?v=…", APP_NAME, MB_ICONWARNING);
+// In the current layout only: each one has its own.
+bool App::AddStream(HWND over, AppSettings& edited, StreamConfig stream) {
+    stream.channel = kStreamBase;
+    while (FindStream(edited, stream.channel)) stream.channel++;
+    if (IsStream(stream.channel)) edited.layouts.Current().Add(stream.channel);
+    if (!edited.layouts.Current().Find(stream.channel)) {
+        MessageBoxW(over, L"Il n'y a plus de place pour un écran de plus.", APP_NAME, MB_ICONWARNING);
+        return false;
     }
-    int channel = kStreamBase;
-    while (std::any_of(settings_.streams.begin(), settings_.streams.end(), [&](const StreamConfig& s) { return s.channel == channel; })) channel++;
-    CameraLayout& l = Layout();
-    const CameraCell cell = {channel, col, row, 1, 1};
-    if (IsStream(channel)) {
-        if (col >= 0 && l.Fits(cell)) l.cells.push_back(cell);
-        else l.Add(channel);
-    }
-    if (!l.Find(channel)) {
-        MessageBoxW(hwnd_, L"Il n'y a plus de place pour un écran de plus.", APP_NAME, MB_ICONWARNING);
-        return;
-    }
-    settings_.streams.push_back({channel, video, L""});
-    settings_.zooms.erase(channel);              // that of a former one
+    edited.streams.push_back(stream);
+    edited.zooms.erase(stream.channel);          // that of a former one
+    return true;
+}
+
+// Only the streams or the layouts changed: the cameras keep playing.
+void App::ApplyStreams(const AppSettings& edited) {
+    settings_ = edited;
     if (!editing_) focused_ = -1;
     SaveSettings(settings_);
     ApplyLayout();
@@ -958,62 +1147,6 @@ void App::UpdateStreams() {
         });
     }
     streams_->Show(streamPlaces_);
-    const D2D1_RECT_F g = GearRect();
-    ShowGearWindow(!editing_ && std::any_of(streamPlaces_.begin(), streamPlaces_.end(), [&](const StreamViews::Place& p) {
-        return p.active && p.rect.right > g.left && p.rect.left < g.right && p.rect.bottom > g.top && p.rect.top < g.bottom;
-    }));
-}
-
-// The streams are composed over what the window draws: the gear button gets a small window of its own above them.
-void App::ShowGearWindow(bool on) {
-    if (!on) {
-        if (gearWnd_) ShowWindow(gearWnd_, SW_HIDE);
-        return;
-    }
-    if (!gearWnd_) {
-        WNDCLASSW wc = {};
-        wc.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
-            return m == WM_NCHITTEST ? HTTRANSPARENT : DefWindowProcW(h, m, w, l);   // clicks go to the main window
-        };
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"HibouGear";
-        RegisterClassW(&wc);
-        gearWnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_CHILD, 0, 0, 1, 1, hwnd_, nullptr, wc.hInstance, nullptr);
-        if (!gearWnd_) return;
-    }
-    const D2D1_RECT_F g = GearRect();
-    const int size = int(g.right - g.left);
-    if (gearDpi_ != dpi_) {
-        gearDpi_ = dpi_;
-        HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen);
-        BITMAPINFO bi = {{sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB}};
-        uint32_t* px = nullptr;
-        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&px), nullptr, 0);
-        HFONT font = CreateFontW(-int(Dp(20)), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe MDL2 Assets");
-        if (bmp) {
-            HGDIOBJ oldBmp = SelectObject(dc, bmp), oldFont = SelectObject(dc, font);
-            RECT r = {0, 0, size, size};
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, RGB(255, 255, 255));
-            DrawTextW(dc, L"\xE713", 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            GdiFlush();
-            for (int i = 0; i < size * size; i++) {   // white glyph on black, 67 % opaque; premultiplied
-                const uint32_t v = px[i] & 0xFF;
-                px[i] = (171 + v * 84 / 255) << 24 | v << 16 | v << 8 | v;
-            }
-            POINT zero = {};
-            SIZE sz = {size, size};
-            BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-            UpdateLayeredWindow(gearWnd_, screen, nullptr, &sz, dc, &zero, 0, &blend, ULW_ALPHA);
-            SelectObject(dc, oldFont);
-            SelectObject(dc, oldBmp);
-            DeleteObject(bmp);
-        }
-        DeleteObject(font);
-        DeleteDC(dc);
-        ReleaseDC(nullptr, screen);
-    }
-    SetWindowPos(gearWnd_, HWND_TOP, int(g.left), int(g.top), size, size, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 // What is under the player: its name while editing, and why there is no picture.
@@ -1069,12 +1202,6 @@ int App::ChannelAt(POINT pt) {
     if (!CellAt(pt, col, row)) return -1;
     int i = Layout().IndexAt(col, row);
     return i < 0 ? -1 : Layout().cells[size_t(i)].channel;
-}
-
-D2D1_RECT_F App::GearRect() const {
-    RECT rc = View();
-    float s = Dp(40), m = Dp(8);
-    return {rc.right - s - m, rc.bottom - s - m, rc.right - m, rc.bottom - m};
 }
 
 D2D1_RECT_F App::RemoveButton(const D2D1_RECT_F& r) const {
@@ -1171,7 +1298,7 @@ void App::EnsureFormats() {
     make(L"Segoe UI", 13, fpsFmt_, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     make(L"Segoe UI", 16, statusFmt_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     statusFmt_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-    make(L"Segoe MDL2 Assets", 20, gearFmt_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    make(L"Segoe MDL2 Assets", 20, iconFmt_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     make(L"Segoe UI", 14, toolFmt_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     make(L"Segoe UI", 12.5f, hintFmt_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     make(L"Segoe UI", 30, bigFmt_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -1331,7 +1458,7 @@ void App::DrawEditOverlay() {
         D2D1_RECT_F x = RemoveButton(r);
         rt_->FillEllipse(D2D1::Ellipse({(x.left + x.right) / 2, (x.top + x.bottom) / 2}, (x.right - x.left) / 2,
                                        (x.bottom - x.top) / 2), shadow_.Get());
-        rt_->DrawText(L"\xE711", 1, gearFmt_.Get(), x, white_.Get());  // Cancel glyph
+        rt_->DrawText(L"\xE711", 1, iconFmt_.Get(), x, white_.Get());  // Cancel glyph
         D2D1_RECT_F h = ResizeHandle(r);
         ComPtr<ID2D1PathGeometry> tri;
         if (SUCCEEDED(d2d_->CreatePathGeometry(&tri))) {
@@ -1417,7 +1544,7 @@ void App::DrawPtz() {
         } else if (b.move == PtzMove::Near || b.move == PtzMove::Wide) {
             rt_->DrawText(b.move == PtzMove::Near ? L"Proche" : L"Large", b.move == PtzMove::Near ? 6 : 5, hintFmt_.Get(), r, white_.Get());
         } else {
-            rt_->DrawText(glyph, 1, gearFmt_.Get(), r, white_.Get());
+            rt_->DrawText(glyph, 1, iconFmt_.Get(), r, white_.Get());
         }
         top = std::min(top, b.y);
     }
@@ -1455,20 +1582,15 @@ void App::Render() {
     std::wstring status = status_;
     if (focused_ >= kIpCamera && status.rfind(L"Connexion", 0) == 0) status.clear();   // about the DVR, which is not on screen
     if (status.empty() && !editing_ && focused_ < 0 && Layout().cells.empty())
-        status = PlacedChannels(settings_).empty()
-                     ? L"Aucune caméra active : ouvre les réglages (clic droit)"
+        status = IsEmpty(settings_) ? L"Aucune caméra pour l'instant. Clique ici pour ouvrir la gestion des caméras."
+               : PlacedChannels(settings_).empty()
+                     ? L"Toutes les caméras sont cachées : clic droit → Gestion des caméras"
                      : L"La disposition « " + Layout().name + L" » est vide : clic droit → Modifier la disposition";
     if (!status.empty()) {
         float w = std::min(float(rc.right) - Dp(40), Dp(720)), h = Dp(64);
         D2D1_RECT_F box = {(rc.right - w) / 2, (rc.bottom - h) / 2, (rc.right + w) / 2, (rc.bottom + h) / 2};
         rt_->FillRoundedRectangle(D2D1::RoundedRect(box, Dp(8), Dp(8)), shadow_.Get());
         rt_->DrawText(status.c_str(), UINT32(status.size()), statusFmt_.Get(), box, white_.Get());
-    }
-
-    if (!editing_) {
-        D2D1_RECT_F gr = GearRect();
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(gr, Dp(6), Dp(6)), panel_.Get());
-        rt_->DrawText(L"\xE713", 1, gearFmt_.Get(), gr, white_.Get());  // Settings glyph
     }
 
     if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) DiscardDeviceResources();
@@ -1538,7 +1660,6 @@ void App::ShowMenu(POINT pt, int channel) {
     if (channel >= 0 && channel < kMaxChannels) {
         AppendMenuW(m, MF_POPUP, (UINT_PTR)formatMenu(channel), (L"Format de l'image : " + MenuText(NameOf(channel))).c_str());
         AppendMenuW(m, MF_POPUP, (UINT_PTR)turnsMenu(channel), (L"Orientation : " + MenuText(NameOf(channel))).c_str());
-        if (IsIpCamera(channel)) AppendMenuW(m, MF_STRING, ID_IPCAM_BASE + channel, (L"Réglages : " + MenuText(NameOf(channel)) + L"…").c_str());
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
     if (IsStream(channel) && streams_) {
@@ -1567,17 +1688,9 @@ void App::ShowMenu(POINT pt, int channel) {
         AppendMenuW(m, MF_POPUP, (UINT_PTR)turns, L"Orientation des images");
     }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Réglages…");
-    HMENU ips = CreatePopupMenu();
-    for (const auto& c : settings_.ipCams)
-        AppendMenuW(ips, MF_STRING, ID_IPCAM_BASE + c.channel, (MenuText(NameOf(c.channel)) + (c.Shown() ? L"…" : L" (masquée)…")).c_str());
-    if (!settings_.ipCams.empty()) AppendMenuW(ips, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(ips, MF_STRING, ID_ADD_IPCAM, L"Ajouter une caméra IP…");
-    AppendMenuW(ips, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(ips, MF_STRING | (settings_.relay.Used() ? MF_CHECKED : 0), ID_RELAY, L"Passer par mon DVR…");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)ips, L"Caméras IP");
-    AppendMenuW(m, MF_STRING, ID_ADD_STREAM, L"Ajouter un stream live…");
+    AppendMenuW(m, MF_STRING, ID_CAMERAS, L"Gestion des caméras…");
     if (settings_.perf.enabled) AppendMenuW(m, MF_STRING, ID_PERF_SETTINGS, L"Widget Performances…");
+    AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Réglages de l'application…");
     AppendMenuW(m, MF_STRING | (fullscreen_ ? MF_CHECKED : 0), ID_FULLSCREEN, L"Plein écran\tF11");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (updateCheckRunning_ ? MF_GRAYED : 0), ID_CHECK_UPDATES, L"Rechercher une mise à jour");
@@ -1595,15 +1708,12 @@ void App::ShowMenu(POINT pt, int channel) {
         SetTurns((cmd - ID_TURNS_BASE) / kPictureTurns, (cmd - ID_TURNS_BASE) % kPictureTurns);
         return;
     }
-    if (cmd >= ID_IPCAM_BASE + kIpCamera && cmd < ID_IPCAM_BASE + kMaxChannels) { OpenIpCam(cmd - ID_IPCAM_BASE); return; }
     if (cmd >= ID_LAYOUT_BASE && cmd < ID_LAYOUT_BASE + int(ls.size())) { SelectLayout(cmd - ID_LAYOUT_BASE); return; }
     switch (cmd) {
     case ID_NEW_LAYOUT: NewLayout(); break;
     case ID_EDIT_LAYOUT: SetEditing(!editing_); break;
     case ID_SETTINGS: OpenSettings(); break;
-    case ID_ADD_IPCAM: AddIpCam(); break;
-    case ID_RELAY: OpenRelay(); break;
-    case ID_ADD_STREAM: AddStream(); break;
+    case ID_CAMERAS: ManageCameras(); break;
     case ID_WHOLE_PICTURE:
         settings_.zooms.erase(channel);
         SaveSettings(settings_);
@@ -1617,7 +1727,7 @@ void App::ShowMenu(POINT pt, int channel) {
     case ID_CHECK_UPDATES: StartUpdateCheck(true); break;
     case ID_ABOUT:
         MessageBoxW(hwnd_,
-                    APP_NAME L" " APP_VERSION L"\n\nVisionneuse en direct pour DVR Swann SWDVR-81250H.\n"
+                    APP_NAME L" " APP_VERSION L"\n\nVisionneuse en direct pour caméras IP, DVR Swann SWDVR-81250H et relais.\n"
                     L"Application portable : les réglages sont dans " APP_NAME L".ini à côté du programme.\n\n"
                     L"https://github.com/AliasGprime/HibouDeNuitDVR\n\n"
                     L"Raccourcis : clic (ou double-clic, selon les réglages) = afficher une caméra seule, Échap = revenir,\n"
@@ -1741,6 +1851,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         SaveLens();
+        RefreshRelay();
         if (streams_) UpdateStreams();   // a stopped player is started again
         for (int ch = 0; ch < kMaxChannels; ch++) {
             Tile& t = tiles_[ch];
@@ -1763,9 +1874,9 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         { std::lock_guard<std::mutex> g(stateLock_); m = stateMsg_; }
         switch (DvrClient::State(wp)) {
         case DvrClient::State::Connected: status_.clear(); break;
-        case DvrClient::State::Connecting: status_ = L"Connexion au DVR…"; break;
+        case DvrClient::State::Connecting: status_ = L"Connexion au DVR Swann…"; break;
         case DvrClient::State::Disconnected: status_ = L"Connexion perdue : " + m + L" — nouvelle tentative…"; break;
-        case DvrClient::State::AuthFailed: status_ = L"Connexion refusée : vérifie l'identifiant et le mot de passe"; break;
+        case DvrClient::State::AuthFailed: status_ = L"DVR Swann : connexion refusée, vérifie l'identifiant et le mot de passe"; break;
         }
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
@@ -1784,6 +1895,11 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
                         MB_YESNO | MB_ICONQUESTION) == IDYES && Ip(int(wp)).tapo)
             Ip(int(wp)).tapo->Reboot();
         return 0;
+    case WM_APP_RELAY: {
+        const std::unique_ptr<std::pair<RelayAnswer, RelayConfig>> a(reinterpret_cast<std::pair<RelayAnswer, RelayConfig>*>(lp));
+        OnRelayCameras(a->first, a->second);
+        return 0;
+    }
     case WM_APP_STREAMS:
         UpdateStreams();
         return 0;
@@ -1802,7 +1918,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (m == PtzMove::Speed) NextPtzSpeed();
             else if (m == PtzMove::Near || m == PtzMove::Wide) SetLens(m);
             else { ptzKey_ = 0; PtzHold(m); }
-        } else if (POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; CanZoomView() && Zoom(focused_).On() && !In(GearRect(), pt)) {
+        } else if (POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; CanZoomView() && Zoom(focused_).On()) {
             viewDown_ = true;
             viewDrag_ = false;
             viewAt_ = pt;
@@ -1869,19 +1985,13 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (dragged) return 0;
         }
         if (editing_) { OnEditMouseUp(pt); return 0; }
-        if (In(GearRect(), pt)) {
-            POINT s = pt;
-            ClientToScreen(hwnd_, &s);
-            ShowMenu(s);
-            return 0;
-        }
+        if (IsEmpty(settings_) && ChannelAt(pt) < 0) { ManageCameras(); return 0; }
         if (!settings_.focusDoubleClick) ToggleFocus(ChannelAt(pt));
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
         if (editing_) return 0;
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (In(GearRect(), pt)) return 0;
         if (PtzAt(pt) != PtzMove::None || (Tapo() && (In(TapoButton(), pt) || (TapoShown() && pt.x >= TapoLayout().x)))) return Handle(WM_LBUTTONDOWN, wp, lp);   // second quick press
         // Double-click mode: a double-click on a camera shows it alone (or returns to the grid);
         // elsewhere (empty cell), it still toggles full screen.
@@ -1979,20 +2089,10 @@ int App::Run(HINSTANCE inst, int show) {
     UpdateWindow(hwnd_);
     SetTimer(hwnd_, 1, 1000, nullptr);
 
-    if (!settings_.configured) {
-        status_ = L"Configure l'accès au DVR";
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        AppSettings edited = settings_;
-        if (ShowSettingsDialog(hwnd_, edited)) {
-            UpdateLayouts(settings_, edited);
-            settings_ = edited;
-            SaveSettings(settings_);
-        }
-        status_.clear();
-    }
     landscape_ = -1;
     CheckOrientation();
     StartStreaming();
+    AskLostPassword();
     if (settings_.checkUpdates) StartUpdateCheck(false);
 
     MSG m;
