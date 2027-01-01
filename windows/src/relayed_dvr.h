@@ -84,37 +84,32 @@ private:
 
     // One state for all the cameras: what goes wrong is only told when none of them has a picture.
     void OnRelay(int ch, RtspClient::State s, const std::string& message) {
-        State told = State::Connected;
-        Text text;
-        {
-            std::lock_guard<std::mutex> g(lock_);
-            if (!wanted_.count(ch)) return;
-            if (s == RtspClient::State::Direct) {
-                states_.erase(ch);
-                direct_.insert(ch);
-                dvr_.StartChannel(ch);
-                StartDvr();
-                return;
-            }
-            if (direct_.erase(ch)) dvr_.StopChannel(ch);     // the relay is back
-            states_[ch] = s;
-            if (!direct_.empty()) return;                    // the DVR itself tells its state
-            for (const auto& other : states_) if (other.second == RtspClient::State::Connected) s = other.second;
-            if (s != RtspClient::State::Connected) {
-                told = s == RtspClient::State::Connecting ? State::Connecting : State::Disconnected;
-                text = Native(message);
-            }
+        std::lock_guard<std::mutex> g(lock_);                // also while telling, to keep the states in order
+        if (!wanted_.count(ch)) return;
+        if (s == RtspClient::State::Direct) {
+            states_.erase(ch);
+            direct_.insert(ch);
+            dvr_.StartChannel(ch);
+            StartDvr();
+            // Already connected when its cameras come back on screen: replaces what the relay's side just told.
+            if (dvrTold_) listener_->OnState(dvrState_, dvrMessage_);
+            return;
         }
-        listener_->OnState(told, text);
+        if (direct_.erase(ch)) dvr_.StopChannel(ch);         // the relay is back
+        states_[ch] = s;
+        if (!direct_.empty()) return;                        // the DVR itself tells its state
+        for (const auto& other : states_) if (other.second == RtspClient::State::Connected) s = other.second;
+        if (s == RtspClient::State::Connected) listener_->OnState(State::Connected, Text());
+        else listener_->OnState(s == RtspClient::State::Connecting ? State::Connecting : State::Disconnected, Native(message));
     }
 
     // From the DVR itself.
     void OnState(State state, const Text& message) override {
-        {
-            std::lock_guard<std::mutex> g(lock_);
-            if (relay_.Used() && direct_.empty()) return;
-        }
-        listener_->OnState(state, message);
+        std::lock_guard<std::mutex> g(lock_);
+        dvrTold_ = true;
+        dvrState_ = state;
+        dvrMessage_ = message;
+        if (!relay_.Used() || !direct_.empty()) listener_->OnState(state, message);
     }
     void OnFrame(int ch, std::vector<uint8_t>&& data, bool key) override { listener_->OnFrame(ch, std::move(data), key); }
 
@@ -125,6 +120,10 @@ private:
     std::mutex lock_;                                // what follows
     std::set<int> wanted_, direct_;
     std::map<int, RtspClient::State> states_;
+    // Last state of the DVR itself, which only tells it when it changes.
+    bool dvrTold_ = false;
+    State dvrState_ = State::Connecting;
+    Text dvrMessage_;
     DvrClient dvr_;
     std::map<int, std::unique_ptr<RtspClient>> relayed_;   // only touched by the thread of the window; stopped first
 };

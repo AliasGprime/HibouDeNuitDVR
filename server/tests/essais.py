@@ -15,6 +15,7 @@ class Banc:
         self.base, self.proc, self.dossier = base, [], tempfile.mkdtemp(prefix='hibou-essai-')
         self.port = base
         self.serveur = None
+        open(self.dossier + '/journal', 'w').close()
 
     def camera(self, n, *options):
         p = subprocess.Popen([sys.executable, ICI + '/fausse_camera.py', str(self.base + n), *map(str, options)], stderr=subprocess.DEVNULL)
@@ -47,8 +48,8 @@ class Banc:
             assert time.time() < fin, 'caméras absentes'
             time.sleep(0.1)
 
-    def client(self, hote, n, secondes, petit=0, relais='127.0.0.1', mdp='secret-essai'):
-        p = subprocess.Popen([BIN + '/faux-client', relais, str(self.port), 'hibou', mdp, hote, str(self.base + n), str(petit), str(secondes)],
+    def client(self, hote, n, secondes, petit=0, relais='127.0.0.1', mdp='secret-essai', cachee=-9):
+        p = subprocess.Popen([BIN + '/faux-client', relais, str(self.port), 'hibou', mdp, hote, str(self.base + n), str(petit), str(secondes), str(cachee)],
                              stdout=subprocess.PIPE, text=True)
         self.proc.append(p)
         return p
@@ -278,6 +279,16 @@ def swann_repli(b):
     return 'repli sur le Swann puis retour au DVR, Swann inconnu du DVR pris en direct'
 
 
+def swann_cachee(b):
+    """DVR absent : une caméra du Swann cachée puis remontrée. Le Swann est déjà connecté, et l'état affiché doit le dire."""
+    b.swann(1)
+    l = lignes(b.client('127.0.0.3', 1, 16, 'c1', cachee=7))
+    assert l[5]['etat'].startswith('1 ') and sum(x['images'] for x in l[8:9]) == 0, l
+    verifier(l, debut=12)
+    assert l[-1]['etat'].startswith('1 '), 'images reçues, mais état ' + l[-1]['etat']
+    return 'image et état de retour'
+
+
 def longtemps(b, secondes):
     """Mémoire sur la durée, avec des appareils qui vont et viennent."""
     b.camera(1)
@@ -305,7 +316,7 @@ if __name__ == '__main__':
         finally:
             b.fin()
         sys.exit()
-    essais = [f for f in (plusieurs, lent, coupure, redemarrage, refus, muette, swann, swann_repli) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
+    essais = [f for f in (plusieurs, lent, coupure, redemarrage, refus, muette, swann, swann_repli, swann_cachee) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
     def lancer(i):
         b = Banc(20000 + 20 * i)
         try:

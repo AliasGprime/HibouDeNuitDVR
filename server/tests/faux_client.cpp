@@ -12,7 +12,7 @@
 #include <thread>
 
 int main(int argc, char** argv) {
-    if (argc < 9) { std::puts("faux-client relay port user password camera cameraPort low(0/1, or c1 to c16: camera of a Swann DVR) seconds"); return 2; }
+    if (argc < 9) { std::puts("faux-client relay port user password camera cameraPort low(0/1, or c1 to c16: camera of a Swann DVR) seconds [second when a Swann camera is hidden, for 2 s]"); return 2; }
     RelayConfig relay;
     relay.enabled = std::strcmp(argv[1], "-") != 0;
     relay.host = argv[1]; relay.port = std::atoi(argv[2]); relay.user = argv[3]; relay.password = argv[4];
@@ -68,8 +68,10 @@ int main(int argc, char** argv) {
     RelayedDvr dvr(dvrConfig, relay, &swann);
     if (channel < 0) client.Start();
     else { dvr.StartChannel(channel); dvr.Start(); }
-    const int seconds = std::atoi(argv[8]);
+    const int seconds = std::atoi(argv[8]), hidden = argc > 9 && channel >= 0 ? std::atoi(argv[9]) : -9;
     for (int i = 0; i < seconds; i++) {
+        if (i == hidden) dvr.StopChannel(channel);
+        if (i == hidden + 2) dvr.StartChannel(channel);
         std::this_thread::sleep_for(std::chrono::seconds(1));
         std::lock_guard<std::mutex> g(lock);
         std::printf("{\"t\":%.0f,\"images\":%ld,\"cles\":%ld,\"trous\":%ld,\"abimees\":%ld,\"retard\":%.1f,\"pire\":%.0f,\"premiere\":%.2f,\"relais\":%d,\"etat\":\"%s\"}\n",
