@@ -28,6 +28,16 @@ struct IpCamConfig {
     static constexpr const char* kTapoPath = "/stream1";   // "/stream2" is its smaller picture
 };
 
+// The user's own DVR (server/): connects once to each camera and gives its picture to all the viewers.
+struct RelayConfig {
+    bool enabled = false;
+    std::string host;               // UTF-8
+    int port = 8554;
+    std::string user, password;     // its own account, not the one of a camera
+
+    bool Used() const { return enabled && !host.empty(); }
+};
+
 // Rebuilds pictures (Annex B) from RTP packets: H.264 (RFC 6184) or H.265 (RFC 7798).
 class RtpVideo {
 public:
@@ -35,6 +45,7 @@ public:
     RtpVideo(FrameFn fn, bool h265) : fn_(std::move(fn)), h265_(h265) {}
     void SetParameterSets(std::vector<uint8_t> annexB) { params_ = std::move(annexB); }
     void Packet(const uint8_t* p, size_t n);
+    uint32_t Timestamp() const { return ts_; }       // of the picture being delivered (90 kHz)
 
 private:
     void Nal(const uint8_t* p, size_t n);
@@ -53,18 +64,24 @@ public:
     enum class State { Connecting, Connected, Disconnected, AuthFailed };
     using StateFn = std::function<void(State, const std::string& message)>;
 
-    // Both callbacks run on the network thread.
-    RtspClient(IpCamConfig config, StateFn onState, RtpVideo::FrameFn onFrame);
+    // Both callbacks run on the network thread. With a relay, the picture comes from it; the camera itself is used when
+    // the relay is off or does not have this camera, until the relay answers again.
+    RtspClient(IpCamConfig config, StateFn onState, RtpVideo::FrameFn onFrame, RelayConfig relay = {});
     ~RtspClient();
     void Start();
     void Stop();
+    void Renew() { renew_ = true; }                  // the next Start() also makes the relay open the camera again
+    uint32_t FrameTime() const { return frameTime_; }  // in onFrame only: the camera's own clock (90 kHz)
 
 private:
     struct Response { int status = 0; std::string headers, body; };
 
     void Run();
     void Session();                                  // one connection; throws std::runtime_error when it ends
+    void UseRelay(bool on);                          // fills target_
     void Connect();
+    bool RelayAnswers();                             // tried from time to time while the camera is used directly
+    void CloseProbe();
     void Close();
     bool WaitIo(bool write, int ms);
     void SendAll(const std::string& s);
@@ -76,6 +93,12 @@ private:
     std::vector<std::string> Paths() const;
 
     IpCamConfig config_;
+    RelayConfig relay_;
+    IpCamConfig target_;                             // where this session connects: the camera or the relay
+    bool viaRelay_ = false, relayDown_ = false, probeRelay_ = false, relaySeen_ = false;
+    std::atomic<bool> renew_{false};
+    uint32_t frameTime_ = 0;
+    intptr_t probe_ = -1;
     StateFn onState_;
     RtpVideo::FrameFn onFrame_;
     std::thread thread_;

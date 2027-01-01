@@ -266,6 +266,51 @@ IpCamAnswer ShowIpCamDialog(QWidget* parent, IpCamConfig& config, bool isNew) {
     return IpCamAnswer::Save;
 }
 
+bool ShowRelayDialog(QWidget* parent, RelayConfig& config) {
+    QDialog dlg(parent);
+    dlg.setWindowTitle("Mon DVR");
+    auto* root = new QVBoxLayout(&dlg);
+    auto* enabled = new QCheckBox("Passer par mon DVR pour les caméras IP");
+    enabled->setChecked(config.enabled || config.host.empty());
+    root->addWidget(enabled);
+    auto* form = new QFormLayout;
+    root->addLayout(form);
+    auto* host = new QLineEdit(QString::fromStdString(config.host));
+    auto* port = new QSpinBox;
+    port->setRange(1, 65535);
+    port->setValue(config.port);
+    auto* user = new QLineEdit(QString::fromStdString(config.user));
+    auto* pass = new QLineEdit(QString::fromStdString(config.password));
+    pass->setEchoMode(QLineEdit::Password);
+    form->addRow("Adresse du DVR", host);
+    form->addRow("Port", port);
+    form->addRow("Identifiant du DVR", user);
+    form->addRow("Mot de passe du DVR", pass);
+    auto* note = new QLabel("L'identifiant et le mot de passe choisis sur le DVR, pas ceux d'une caméra. Si le DVR ne répond pas, "
+                            "l'application va directement aux caméras, puis revient au DVR dès qu'il répond.");
+    note->setWordWrap(true);
+    note->setMinimumSize(360, 4 * note->fontMetrics().lineSpacing());
+    root->addWidget(note);
+    auto* buttons = new QDialogButtonBox;
+    buttons->addButton("Enregistrer", QDialogButtonBox::AcceptRole)->setDefault(true);
+    buttons->addButton("Annuler", QDialogButtonBox::RejectRole);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, [&dlg, host, enabled] {
+        if (!enabled->isChecked() || !host->text().trimmed().isEmpty()) { dlg.accept(); return; }
+        QMessageBox::warning(&dlg, "Mon DVR", "Il manque l'adresse de ton DVR. Par exemple : 192.168.1.60");
+        host->setFocus();
+    });
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    root->addWidget(buttons);
+    host->setFocus();
+    if (dlg.exec() != QDialog::Accepted) return false;
+    config.enabled = enabled->isChecked();
+    config.host = host->text().trimmed().toStdString();
+    config.port = port->value();
+    config.user = user->text().trimmed().toStdString();
+    config.password = pass->text().toStdString();
+    return true;
+}
+
 bool PromptText(QWidget* parent, const QString& title, const QString& label, QString& text) {
     bool ok = false;
     QString t = QInputDialog::getText(parent, title, label, QLineEdit::Normal, text, &ok).trimmed();

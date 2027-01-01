@@ -14,6 +14,7 @@
 struct AppSettings {
     DvrConfig dvr;
     std::vector<IpCamConfig> ipCams;   // cameras outside the DVR, by channel ([CameraIP], [CameraIP2]… sections)
+    RelayConfig relay;                 // the user's own DVR, between the IP cameras and this app ([MonDVR] section)
     std::vector<StreamConfig> streams;   // videos from the Internet ([Streams] section)
     bool configured = false;
     bool checkUpdates = true;

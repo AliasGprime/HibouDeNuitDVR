@@ -30,3 +30,8 @@ windows/build/
 # Linux build outputs
 linux/build/
 linux/HibouDeNuitDVR-linux-x86_64
+
+# DVR build outputs
+server/build/
+server/hibou-dvr
+__pycache__/

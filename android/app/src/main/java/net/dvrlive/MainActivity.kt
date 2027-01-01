@@ -102,7 +102,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         config = loadConfig()
         ipConfigs = (0 until MAX_IP_CAMERAS).mapNotNull { loadIpConfig(it) }
-        ipClients = ipConfigs.filter { it.usable }.associate { it.channel to IpCamClient(it, this) }
+        ipClients = ipConfigs.filter { it.usable }.associate { it.channel to IpCamClient(it, loadRelay(), this) }
         updater = Updater(this)
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
@@ -220,7 +220,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         tapos = ipConfigs.filter { it.usable && it.kind == IpCamKind.TAPO }.associate { cam ->
             cam.channel to TapoClient(cam) { reopen ->
                 ui.post {
-                    if (reopen && client != null && tileByChannel[cam.channel]?.visibility == View.VISIBLE) ipClients[cam.channel]?.restart()
+                    if (reopen && client != null && tileByChannel[cam.channel]?.visibility == View.VISIBLE) ipClients[cam.channel]?.renew()
                     if (focused?.channel == cam.channel) tapoPanel.refresh()
                 }
             }
@@ -998,12 +998,55 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
     private fun chooseIpCamera() {
         if (ipConfigs.isEmpty()) { addIpCamera(); return }
-        val names = ipConfigs.map { nameOf(it.channel) + if (it.usable) "" else " " + getString(R.string.ip_hidden) } + getString(R.string.ip_add)
+        val names = ipConfigs.map { nameOf(it.channel) + if (it.usable) "" else " " + getString(R.string.ip_hidden) } + getString(R.string.ip_add) +
+            getString(if (loadRelay().used) R.string.relay_on else R.string.relay_off)
         AlertDialog.Builder(this)
             .setTitle(R.string.ip_cameras)
-            .setItems(names.toTypedArray()) { _, i -> if (i < ipConfigs.size) showIpCamera(ipConfigs[i], false) else addIpCamera() }
+            .setItems(names.toTypedArray()) { _, i ->
+                if (i < ipConfigs.size) showIpCamera(ipConfigs[i], false) else if (i == ipConfigs.size) addIpCamera() else showRelay()
+            }
             .setNegativeButton(R.string.cancel, null)
             .show()
+    }
+
+    private fun loadRelay() = prefs().let { p ->
+        RelayConfig(p.getBoolean(KEY_RELAY + "enabled", false), p.getString(KEY_RELAY + "host", "")!!, p.getInt(KEY_RELAY + "port", 8554),
+            p.getString(KEY_RELAY + "user", "")!!, p.getString(KEY_RELAY + "password", "")!!)
+    }
+
+    /** Address and account of the user's own DVR. */
+    private fun showRelay() {
+        val c = loadRelay()
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 0) }
+        val enabled = CheckBox(this).apply { setText(R.string.relay_enabled); isChecked = c.enabled || c.host.isEmpty(); box.addView(this) }
+        fun field(label: Int, value: String, type: Int) = EditText(this).apply {
+            box.addView(TextView(this@MainActivity).apply { setText(label) })
+            setSingleLine(); setHint(label); setText(value); inputType = type
+            box.addView(this)
+        }
+        val host = field(R.string.relay_host, c.host, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val port = field(R.string.relay_port, c.port.toString(), InputType.TYPE_CLASS_NUMBER)
+        val user = field(R.string.relay_user, c.user, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+        val pass = field(R.string.relay_password, c.password, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        box.addView(TextView(this).apply { setText(R.string.relay_note); alpha = 0.6f; setPadding(0, 16, 0, 0) })
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(R.string.relay_title)
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton(R.string.save, null)
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (enabled.isChecked && host.text.isBlank()) { host.error = getString(R.string.relay_no_host); host.requestFocus(); return@setOnClickListener }
+            dlg.dismiss()
+            prefs().edit().putBoolean(KEY_RELAY + "enabled", enabled.isChecked)
+                .putString(KEY_RELAY + "host", host.text.toString().trim())
+                .putInt(KEY_RELAY + "port", port.text.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: 8554)
+                .putString(KEY_RELAY + "user", user.text.toString().trim())
+                .putString(KEY_RELAY + "password", pass.text.toString())
+                .apply()
+            IpCamClient.forgetRelayRefusal()
+            recreate()
+        }
     }
 
     private fun addIpCamera(col: Int = -1, row: Int = -1) {
@@ -1216,6 +1259,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         private const val OUT_OF_SIGHT = 100000f
         private const val KEY_STREAMS = "streams"
         private const val KEY_PTZ_SPEED = "ptz_speed"
+        private const val KEY_RELAY = "relay_"
         private const val KEY_PTZ_LENS = "ptz_lens_"
         private const val KEY_FORMAT = "picture_format_"
         private const val KEY_TURN = "picture_turn_"

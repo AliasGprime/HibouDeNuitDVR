@@ -32,6 +32,47 @@ using Clock = std::chrono::steady_clock;
 
 struct AuthError : std::runtime_error { using std::runtime_error::runtime_error; };
 struct Stopped : std::runtime_error { Stopped() : std::runtime_error("") {} };
+struct RelayAbsent : std::runtime_error { using std::runtime_error::runtime_error; };
+struct RelayWithout : std::runtime_error { RelayWithout() : std::runtime_error("") {} };   // it does not have this camera
+struct RelayBack : std::runtime_error { RelayBack() : std::runtime_error("") {} };
+
+void CloseSocket(intptr_t& s) {
+#ifdef _WIN32
+    if (s != -1) closesocket(SOCKET(s));
+#else
+    if (s != -1) closesocket(int(s));
+#endif
+    s = -1;
+}
+
+// Non-blocking for its whole life: every wait goes through poll, which Stop() can interrupt.
+intptr_t NewSocket(const addrinfo* a) {
+    intptr_t s = intptr_t(socket(a->ai_family, a->ai_socktype, a->ai_protocol));
+    if (s == -1) return s;
+#ifdef _WIN32
+    u_long on = 1;
+    ioctlsocket(SOCKET(s), FIONBIO, &on);
+    auto fd = SOCKET(s);
+#else
+    int fd = int(s);
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);
+    return s;
+}
+
+bool SocketOk(intptr_t s) {
+    int err = 0;
+    socklen_t len = sizeof err;
+#ifdef _WIN32
+    getsockopt(SOCKET(s), SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
+#else
+    getsockopt(int(s), SOL_SOCKET, SO_ERROR, &err, &len);
+#endif
+    return err == 0;
+}
 
 std::array<uint8_t, 16> Md5(const std::string& s) {
     static const int shift[4][4] = {{7, 12, 17, 22}, {5, 9, 14, 20}, {4, 11, 16, 23}, {6, 10, 15, 21}};
@@ -283,8 +324,8 @@ void RtpVideo::Flush() {
 
 // ---------------------------------------------------------------- RTSP
 
-RtspClient::RtspClient(IpCamConfig config, StateFn onState, RtpVideo::FrameFn onFrame)
-    : config_(std::move(config)), onState_(std::move(onState)), onFrame_(std::move(onFrame)) {}
+RtspClient::RtspClient(IpCamConfig config, StateFn onState, RtpVideo::FrameFn onFrame, RelayConfig relay)
+    : config_(std::move(config)), relay_(std::move(relay)), onState_(std::move(onState)), onFrame_(std::move(onFrame)) {}
 
 RtspClient::~RtspClient() { Stop(); }
 
@@ -307,9 +348,21 @@ void RtspClient::Run() {
 #endif
     while (running_) {
         onState_(State::Connecting, "");
+        bool now = false;                   // no pause before the next try
+        UseRelay(relay_.Used() && !relayDown_);
         try {
             Session();
         } catch (const Stopped&) {
+        } catch (const RelayBack&) {
+            relayDown_ = false;
+            now = true;
+        } catch (const RelayWithout&) {
+            relayDown_ = now = true;
+            probeRelay_ = false;
+        } catch (const RelayAbsent&) {
+            // Just restarting, perhaps: a relay that was there gets a second chance before the camera is used directly.
+            if (relaySeen_) relaySeen_ = false;
+            else relayDown_ = probeRelay_ = now = true;
         } catch (const AuthError& e) {
             // No retry: cameras lock the account after a few wrong passwords.
             refused_ = true;
@@ -318,22 +371,50 @@ void RtspClient::Run() {
             break;
         } catch (const std::exception& e) {
             if (running_) onState_(State::Disconnected, e.what());
+            if (!viaRelay_) relayDown_ = false;  // the camera does not answer: the relay comes first again
         }
         Close();
-        for (int i = 0; i < 30 && running_; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        for (int i = 0; i < 30 && running_ && !now; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 #ifdef _WIN32
     WSACleanup();
 #endif
 }
 
+void RtspClient::UseRelay(bool on) {
+    viaRelay_ = on;
+    target_ = config_;
+    if (!on) return;
+    target_.host = relay_.host;
+    target_.port = relay_.port;
+    target_.user = relay_.user;
+    target_.password = relay_.password;
+    target_.path = "/" + config_.host + (config_.lowRes ? "/2" : "/1");   // the relay knows a camera by its address
+}
+
+void RtspClient::CloseProbe() { CloseSocket(probe_); }
+
+bool RtspClient::RelayAnswers() {
+    if (probe_ != -1) {
+        pollfd p = {};
+        p.fd = decltype(p.fd)(probe_);
+        p.events = POLLOUT;
+        const bool ok = poll(&p, 1, 0) > 0 && (p.revents & POLLOUT) && !(p.revents & (POLLERR | POLLHUP)) && SocketOk(probe_);
+        CloseProbe();
+        return ok;
+    }
+    addrinfo hints = {}, *list = nullptr;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(relay_.host.c_str(), std::to_string(relay_.port).c_str(), &hints, &list) != 0 || !list) return false;
+    probe_ = NewSocket(list);
+    if (probe_ != -1) (void)!connect(decltype(pollfd::fd)(probe_), list->ai_addr, socklen_t(list->ai_addrlen));
+    freeaddrinfo(list);
+    return false;                          // the answer is looked at next time
+}
+
 void RtspClient::Close() {
-#ifdef _WIN32
-    if (sock_ != -1) closesocket(SOCKET(sock_));
-#else
-    if (sock_ != -1) closesocket(int(sock_));
-#endif
-    sock_ = -1;
+    CloseSocket(sock_);
+    CloseProbe();
     buf_.clear();
 }
 
@@ -352,38 +433,26 @@ bool RtspClient::WaitIo(bool write, int ms) {
 void RtspClient::Connect() {
     addrinfo hints = {}, *list = nullptr;
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(config_.host.c_str(), std::to_string(config_.port).c_str(), &hints, &list) != 0 || !list)
+    if (getaddrinfo(target_.host.c_str(), std::to_string(target_.port).c_str(), &hints, &list) != 0 || !list) {
+        if (viaRelay_) throw RelayAbsent("le DVR ne répond pas");
         throw std::runtime_error("adresse introuvable");
+    }
     bool ok = false;
     for (addrinfo* a = list; a && !ok && running_; a = a->ai_next) {
-        sock_ = intptr_t(socket(a->ai_family, a->ai_socktype, a->ai_protocol));
+        sock_ = NewSocket(a);
         if (sock_ == -1) continue;
-        // Non-blocking for its whole life: every wait goes through WaitIo, which Stop() can interrupt.
-#ifdef _WIN32
-        u_long on = 1;
-        ioctlsocket(SOCKET(sock_), FIONBIO, &on);
-        auto fd = SOCKET(sock_);
-#else
-        int fd = int(sock_);
-        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-#endif
-        int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);
-        ok = connect(fd, a->ai_addr, socklen_t(a->ai_addrlen)) == 0;
+        ok = connect(decltype(pollfd::fd)(sock_), a->ai_addr, socklen_t(a->ai_addrlen)) == 0;
         if (!ok) {
             try {
-                if (WaitIo(true, 4000)) {
-                    int err = 0;
-                    socklen_t len = sizeof err;
-                    getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
-                    ok = err == 0;
-                }
+                ok = WaitIo(true, viaRelay_ ? 2500 : 4000) && SocketOk(sock_);
             } catch (...) { freeaddrinfo(list); throw; }
         }
         if (!ok) Close();
     }
     freeaddrinfo(list);
-    if (!ok) throw std::runtime_error("la caméra ne répond pas");
+    if (ok) return;
+    if (viaRelay_) throw RelayAbsent("le DVR ne répond pas");
+    throw std::runtime_error("la caméra ne répond pas");
 }
 
 void RtspClient::SendAll(const std::string& s) {
@@ -421,7 +490,7 @@ void RtspClient::Fill() {
 void RtspClient::SendRequest(const std::string& method, const std::string& url, const std::string& extra) {
     std::string r = method + " " + url + " RTSP/1.0\r\nCSeq: " + std::to_string(++cseq_) + "\r\nUser-Agent: HibouDeNuitDVR\r\n";
     if (digest_) {
-        std::string ha1 = Md5Hex(config_.user + ":" + realm_ + ":" + config_.password), ha2 = Md5Hex(method + ":" + url);
+        std::string ha1 = Md5Hex(target_.user + ":" + realm_ + ":" + target_.password), ha2 = Md5Hex(method + ":" + url);
         std::string tail;
         std::string resp;
         if (qop_) {
@@ -433,10 +502,10 @@ void RtspClient::SendRequest(const std::string& method, const std::string& url, 
         } else {
             resp = Md5Hex(ha1 + ":" + nonce_ + ":" + ha2);
         }
-        r += "Authorization: Digest username=\"" + config_.user + "\", realm=\"" + realm_ + "\", nonce=\"" + nonce_ +
+        r += "Authorization: Digest username=\"" + target_.user + "\", realm=\"" + realm_ + "\", nonce=\"" + nonce_ +
              "\", uri=\"" + url + "\", response=\"" + resp + "\"" + tail + "\r\n";
     } else if (basic_) {
-        r += "Authorization: Basic " + Base64Encode(config_.user + ":" + config_.password) + "\r\n";
+        r += "Authorization: Basic " + Base64Encode(target_.user + ":" + target_.password) + "\r\n";
     }
     if (!session_.empty()) r += "Session: " + session_ + "\r\n";
     SendAll(r + extra + "\r\n");
@@ -491,17 +560,17 @@ RtspClient::Response RtspClient::Request(const std::string& method, const std::s
 }
 
 std::vector<std::string> RtspClient::Paths() const {
-    if (config_.Kind() == IpCamKind::Tapo && config_.lowRes) return {"/stream2"};
-    if (!config_.path.empty()) return {config_.path[0] == '/' ? config_.path : "/" + config_.path};
+    if (target_.Kind() == IpCamKind::Tapo && target_.lowRes) return {"/stream2"};
+    if (!target_.path.empty()) return {target_.path[0] == '/' ? target_.path : "/" + target_.path};
     // XiongMai: the account is part of the path. Most firmwares take the hashed password, some the plain one.
-    std::string a = "/user=" + UrlEscape(config_.user) + "_password=";
-    std::string b = std::string("_channel=0_stream=") + (config_.lowRes ? "1" : "0") + "&onvif=0.sdp?real_stream";
-    return {a + XmPasswordHash(config_.password) + b, a + UrlEscape(config_.password) + b};
+    std::string a = "/user=" + UrlEscape(target_.user) + "_password=";
+    std::string b = std::string("_channel=0_stream=") + (target_.lowRes ? "1" : "0") + "&onvif=0.sdp?real_stream";
+    return {a + XmPasswordHash(target_.password) + b, a + UrlEscape(target_.password) + b};
 }
 
 void RtspClient::Session() {
-    std::string root = "rtsp://" + (config_.host.find(':') != std::string::npos ? "[" + config_.host + "]" : config_.host) +
-                       ":" + std::to_string(config_.port);
+    std::string root = "rtsp://" + (target_.host.find(':') != std::string::npos ? "[" + target_.host + "]" : target_.host) +
+                       ":" + std::to_string(target_.port);
     Response r;
     std::string url;
     const auto paths = Paths();
@@ -514,7 +583,7 @@ void RtspClient::Session() {
         Connect();
         url = root + paths[i];
         try {
-            r = Request("DESCRIBE", url, "Accept: application/sdp\r\n");
+            r = Request("DESCRIBE", url, std::string("Accept: application/sdp\r\n") + (viaRelay_ && renew_.exchange(false) ? "X-Hibou-Renew: 1\r\n" : ""));
         } catch (const Stopped&) {
             throw;
         } catch (const std::runtime_error&) {
@@ -523,6 +592,12 @@ void RtspClient::Session() {
             throw;
         }
         if (r.status == 200) break;
+    }
+    if (viaRelay_) {
+        relaySeen_ = true;
+        if (r.status == 404) throw RelayWithout();
+        if (r.status == 401 || r.status == 403) throw AuthError("identifiant ou mot de passe du DVR refusé");
+        if (r.status == 503) throw std::runtime_error("le DVR attend cette caméra");
     }
     if (r.status == 401 || r.status == 403) throw AuthError("identifiant ou mot de passe refusé");
     if (r.status != 200) throw std::runtime_error("la caméra a répondu « erreur " + std::to_string(r.status) + " »");
@@ -557,14 +632,24 @@ void RtspClient::Session() {
     if (t != std::string::npos) channel = std::atoi(transport.c_str() + t + 12);
 
     // PLAY: video may arrive before the answer, so both are handled by the loop below.
-    RtpVideo rtp(onFrame_, h265);
+    RtpVideo* current = nullptr;
+    RtpVideo rtp([&](std::vector<uint8_t>&& data, bool key, bool is265) {
+        frameTime_ = current->Timestamp();
+        onFrame_(std::move(data), key, is265);
+    }, h265);
+    current = &rtp;
     rtp.SetParameterSets(sdp.params);
     SendRequest("PLAY", url, "Range: npt=0.000-\r\n");
     bool playing = false;
     auto keepAlive = std::chrono::seconds(std::clamp(timeout / 2, 5, 25));
     auto next = Clock::now() + keepAlive;
     auto lastVideo = Clock::now();
+    auto nextProbe = Clock::now();
     for (;;) {
+        if (relayDown_ && probeRelay_ && Clock::now() >= nextProbe) {
+            if (RelayAnswers()) throw RelayBack();
+            nextProbe = Clock::now() + std::chrono::seconds(probe_ != -1 ? 2 : 10);
+        }
         if (Clock::now() - lastVideo > std::chrono::seconds(10)) throw std::runtime_error("plus d'image de la caméra");
         if (Clock::now() >= next) {
             SendRequest("GET_PARAMETER", url, "");

@@ -11,6 +11,7 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.MessageDigest
+import kotlin.concurrent.thread
 
 /** Channel numbers of the IP cameras in the layouts: IP_CAMERA + slot (the DVR's cameras are 0 to 15). Same as on Windows and Linux. */
 const val IP_CAMERA = 16
@@ -46,6 +47,19 @@ data class IpCamConfig(
     override fun toString() = "IpCamConfig"   // never lets the password reach a log
 
     companion object { const val TAPO_PATH = "/stream1" }        // "/stream2" is its smaller picture
+}
+
+/** The user's own DVR (server/): connects once to each camera and gives its picture to all the viewers. */
+data class RelayConfig(
+    val enabled: Boolean = false,
+    val host: String = "",
+    val port: Int = 8554,
+    /** Its own account, not the one of a camera. */
+    val user: String = "",
+    val password: String = "",
+) {
+    val used get() = enabled && host.isNotBlank()
+    override fun toString() = "RelayConfig"
 }
 
 /**
@@ -145,9 +159,10 @@ class RtpVideo(
 
 /**
  * Live video of an IP camera on the local network, over RTSP (RTP carried in the same TCP
- * connection). Only ever talks to the configured address.
+ * connection). Only ever talks to the configured addresses: with a relay, the picture comes from it; the camera itself is
+ * used when the relay is off or does not have this camera, until the relay answers again.
  */
-class IpCamClient(private val config: IpCamConfig, private val listener: Listener) {
+class IpCamClient(private val config: IpCamConfig, private val relay: RelayConfig, private val listener: Listener) {
 
     enum class Status { CONNECTING, CONNECTED, DISCONNECTED, AUTH_FAILED }
 
@@ -160,9 +175,15 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
     }
 
     @Volatile private var session: Session? = null
+    @Volatile private var relayDown = false
+    @Volatile private var relaySeen = false
+    /** Off rather than without this camera: looked at from time to time. */
+    @Volatile private var probeRelay = false
+    @Volatile private var renew = false
 
     fun start() {
         if (session != null) return
+        if (relay.used && relay == refusedRelay) { listener.onIpState(config.channel, Status.DISCONNECTED, RELAY_REFUSED); return }
         // Cameras lock the account after a few wrong passwords: never try refused settings again.
         if (config.login in refused) { listener.onIpState(config.channel, Status.AUTH_FAILED, null); return }
         val s = Session()
@@ -179,7 +200,12 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
     /** New connection, so the video begins with a key picture. */
     fun restart() { stop(); start() }
 
+    /** The same after another picture size was asked from the camera: the relay opens it again too. */
+    fun renew() { renew = true; restart() }
+
     private class AuthError : IOException()
+    private class RelayAbsent : IOException()
+    private class RelayWithout : IOException()
     private class Response(val status: Int, val headers: List<Pair<String, String>>, val body: String) {
         fun all(name: String) = headers.filter { it.first == name }.map { it.second }
         fun header(name: String) = all(name).firstOrNull().orEmpty()
@@ -192,6 +218,11 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
         private var realm = ""; private var nonce = ""; private var sessionId = ""
         private var digest = false; private var basic = false; private var qop = false
         private var cseq = 0
+        /** Where this connection goes: the camera or the relay. */
+        private var target = config
+        private var viaRelay = false
+        @Volatile private var relayBack = false
+        @Volatile private var watching: Any? = null
 
         private val live get() = session === this
         private fun report(state: Status, message: String? = null) { if (live) listener.onIpState(config.channel, state, message) }
@@ -209,23 +240,60 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
         override fun run() {
             while (live) {
                 report(Status.CONNECTING)
+                viaRelay = relay.used && !relayDown
+                // The relay knows a camera by its address.
+                target = if (!viaRelay) config else config.copy(host = relay.host, port = relay.port, user = relay.user, password = relay.password,
+                    path = "/" + config.host + if (config.lowRes) "/2" else "/1")
+                relayBack = false
+                watching = null
+                var now = false                   // no pause before the next try
                 try {
+                    if (relayDown && probeRelay) watchRelay()
                     play()
                 } catch (_: AuthError) {
-                    if (live) { refused += config.login; report(Status.AUTH_FAILED) }
+                    if (live && viaRelay) { refusedRelay = relay; report(Status.DISCONNECTED, RELAY_REFUSED) }
+                    else if (live) { refused += config.login; report(Status.AUTH_FAILED) }
                     closeSocket()
                     return
+                } catch (_: RelayWithout) {
+                    relayDown = true; probeRelay = false; now = true
+                } catch (_: RelayAbsent) {
+                    // Just restarting, perhaps: a relay that was there gets a second chance before the camera is used directly.
+                    if (relaySeen) relaySeen = false
+                    else { relayDown = true; probeRelay = true; now = true }
                 } catch (e: Exception) {
-                    Log.w(TAG, "session ended: ${e.javaClass.simpleName}")
-                    report(Status.DISCONNECTED, when (e) {
-                        is UnknownHostException -> "adresse introuvable"
-                        is SocketTimeoutException -> "la caméra ne répond pas"
-                        is Refusal -> e.message
-                        else -> "connexion impossible"
-                    })
+                    if (relayBack) {
+                        now = true; relayDown = false
+                    } else {
+                        if (!viaRelay && live) relayDown = false  // the camera does not answer: the relay comes first again
+                        Log.w(TAG, "session ended: ${e.javaClass.simpleName}")
+                        report(Status.DISCONNECTED, when (e) {
+                            is UnknownHostException -> "adresse introuvable"
+                            is SocketTimeoutException -> "la caméra ne répond pas"
+                            is Refusal -> e.message
+                            else -> "connexion impossible"
+                        })
+                    }
                 }
                 closeSocket()
-                try { sleep(3000) } catch (_: InterruptedException) {}
+                if (!now) try { sleep(3000) } catch (_: InterruptedException) {}
+            }
+        }
+
+        /** While the camera is used directly: tries the relay now and then, and ends this connection when it answers. */
+        private fun watchRelay() {
+            val mine = Any()
+            watching = mine
+            thread(name = "relay", isDaemon = true) {
+                while (true) {
+                    try { sleep(10_000) } catch (_: InterruptedException) { return@thread }
+                    if (!live || watching !== mine) return@thread
+                    try {
+                        Socket().use { it.connect(InetSocketAddress(relay.host, relay.port), 2500) }
+                    } catch (_: IOException) { continue }
+                    if (live && watching === mine) { relayBack = true; closeSocket() }
+                    return@thread
+                }
             }
         }
 
@@ -238,7 +306,11 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
             }
             s.tcpNoDelay = true
             s.soTimeout = 8000
-            s.connect(InetSocketAddress(config.host, config.port), 4000)
+            try {
+                s.connect(InetSocketAddress(target.host, target.port), if (viaRelay) 2500 else 4000)
+            } catch (e: IOException) {
+                throw if (viaRelay && live) RelayAbsent() else e
+            }
             input = DataInputStream(BufferedInputStream(s.getInputStream(), 1 shl 16))
             digest = false; basic = false; sessionId = ""; cseq = 0
         }
@@ -246,7 +318,7 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
         private fun send(method: String, url: String, extra: String = "") {
             val r = StringBuilder("$method $url RTSP/1.0\r\nCSeq: ${++cseq}\r\nUser-Agent: HibouDeNuitDVR\r\n")
             if (digest) {
-                val ha1 = md5Hex("${config.user}:$realm:${config.password}")
+                val ha1 = md5Hex("${target.user}:$realm:${target.password}")
                 val ha2 = md5Hex("$method:$url")
                 var tail = ""
                 val resp = if (qop) {
@@ -255,9 +327,9 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
                     tail = ", qop=auth, nc=$nc, cnonce=\"$cnonce\""
                     md5Hex("$ha1:$nonce:$nc:$cnonce:auth:$ha2")
                 } else md5Hex("$ha1:$nonce:$ha2")
-                r.append("Authorization: Digest username=\"${config.user}\", realm=\"$realm\", nonce=\"$nonce\", uri=\"$url\", response=\"$resp\"$tail\r\n")
+                r.append("Authorization: Digest username=\"${target.user}\", realm=\"$realm\", nonce=\"$nonce\", uri=\"$url\", response=\"$resp\"$tail\r\n")
             } else if (basic) {
-                r.append("Authorization: Basic ${Base64.encodeToString("${config.user}:${config.password}".toByteArray(), Base64.NO_WRAP)}\r\n")
+                r.append("Authorization: Basic ${Base64.encodeToString("${target.user}:${target.password}".toByteArray(), Base64.NO_WRAP)}\r\n")
             }
             if (sessionId.isNotEmpty()) r.append("Session: $sessionId\r\n")
             val out = socket?.getOutputStream() ?: throw IOException("stopped")
@@ -324,8 +396,8 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
         }
 
         private fun paths(): List<String> {
-            if (config.kind == IpCamKind.TAPO && config.lowRes) return listOf("/stream2")
-            if (config.path.isNotBlank()) return listOf("/" + config.path.trim().removePrefix("/"))
+            if (target.kind == IpCamKind.TAPO && target.lowRes) return listOf("/stream2")
+            if (target.path.isNotBlank()) return listOf("/" + target.path.trim().removePrefix("/"))
             // XiongMai: the account is part of the path. Most firmwares take the hashed password, some the plain one.
             fun path(pw: String) =
                 "/user=${escape(config.user)}_password=${pw}_channel=0_stream=${if (config.lowRes) 1 else 0}&onvif=0.sdp?real_stream"
@@ -333,7 +405,7 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
         }
 
         private fun play() {
-            val root = "rtsp://" + (if (':' in config.host) "[${config.host}]" else config.host) + ":${config.port}"
+            val root = "rtsp://" + (if (':' in target.host) "[${target.host}]" else target.host) + ":${target.port}"
             var r: Response? = null
             var url = ""
             val paths = paths()
@@ -341,13 +413,20 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
                 connect()
                 url = root + p
                 r = try {
-                    request("DESCRIBE", url, "Accept: application/sdp\r\n")
+                    val again = viaRelay && renew
+                    if (again) renew = false
+                    request("DESCRIBE", url, "Accept: application/sdp\r\n" + if (again) "X-Hibou-Renew: 1\r\n" else "")
                 } catch (e: IOException) {
                     // Some cameras hang up on a refused account instead of answering.
                     if (live && i + 1 < paths.size) continue
                     throw e
                 }
                 if (r.status == 200) break
+            }
+            if (viaRelay) {
+                relaySeen = true
+                if (r!!.status == 404) throw RelayWithout()
+                if (r.status == 503) throw Refusal("le DVR attend cette caméra")
             }
             if (r!!.status == 401 || r.status == 403) throw AuthError()
             if (r.status != 200) throw Refusal("erreur ${r.status}")
@@ -413,6 +492,10 @@ class IpCamClient(private val config: IpCamConfig, private val listener: Listene
 
         /** Settings the camera refused, for the life of the app. */
         @Volatile private var refused = emptySet<IpCamConfig>()
+
+        @Volatile private var refusedRelay: RelayConfig? = null
+        private const val RELAY_REFUSED = "identifiant ou mot de passe du DVR refusé"
+        fun forgetRelayRefusal() { refusedRelay = null }
 
         /** Called when the user saves the settings of this camera: allows one new try. */
         fun forgetRefusal(channel: Int) { refused = refused.filter { it.channel != channel }.toSet() }

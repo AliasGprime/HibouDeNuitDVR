@@ -158,6 +158,7 @@ private:
     void OpenIpCam(int channel);                  // its settings
     void AddIpCam(int col = -1, int row = -1);    // -1: first free cell
     bool AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew);
+    void OpenRelay();
     void ApplySettings(AppSettings edited);
     void ToggleFocus(int channel);
     PictureSize FitTile(int channel, double w, double h) const;
@@ -375,7 +376,8 @@ void Viewer::StartStreaming() {
             },
             [this, ch = config.channel](std::vector<uint8_t>&& data, bool keyFrame, bool h265) {
                 channels_[ch]->Submit(std::move(data), keyFrame, h265);
-            });
+            },
+            settings_.relay);
         if (config.Kind() == IpCamKind::Tapo)
             cam.tapo = std::make_unique<TapoClient>(config, [this, ch = config.channel](bool restart) {
                 QMetaObject::invokeMethod(this, [this, ch, restart] { if (restart) Reopen(ch); update(); }, Qt::QueuedConnection);
@@ -528,6 +530,11 @@ void Viewer::OpenIpCam(int channel) {
     if (IpCamConfig* now = FindIpCam(edited, channel); now && now->host == config->host) now->lens = config->lens;
     UpdateLayouts(settings_, edited);
     ApplySettings(edited);
+}
+
+void Viewer::OpenRelay() {
+    AppSettings edited = settings_;
+    if (ShowRelayDialog(this, edited.relay)) ApplySettings(edited);
 }
 
 void Viewer::AddIpCam(int col, int row) {
@@ -699,6 +706,7 @@ void Viewer::Reopen(int ch) {
     if (!streaming_.count(ch) || !Ip(ch).client) return;
     Ip(ch).client->Stop();
     channels_[ch]->Reset();
+    Ip(ch).client->Renew();
     Ip(ch).client->Start();
 }
 
@@ -1783,6 +1791,10 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
         ips->addAction(MenuText(NameOf(c.channel)) + (c.Shown() ? "…" : " (masquée)…"))->setProperty("ipCam", c.channel);
     if (!settings_.ipCams.empty()) ips->addSeparator();
     QAction* addIp = ips->addAction("Ajouter une caméra IP…");
+    ips->addSeparator();
+    QAction* relay = ips->addAction("Passer par mon DVR…");
+    relay->setCheckable(true);
+    relay->setChecked(settings_.relay.Used());
     QAction* stream = m.addAction("Ajouter un stream live…");
     QAction* perf = settings_.perf.enabled ? m.addAction("Widget Performances…") : nullptr;
     QAction* full = m.addAction("Plein écran\tF11");
@@ -1804,6 +1816,7 @@ void Viewer::ShowMenu(QPoint pos, int channel) {
     else if (chosen == sets) OpenSettings();
     else if (chosen->property("ipCam").isValid()) OpenIpCam(chosen->property("ipCam").toInt());
     else if (chosen == addIp) AddIpCam();
+    else if (chosen == relay) OpenRelay();
     else if (chosen == stream) AddStream();
     else if (chosen == whole) { settings_.zooms.erase(channel); SaveSettings(settings_); UpdateStreams(); update(); }
     else if (chosen == refresh) { streams_.Refresh(channel); UpdateStreams(); update(); }

@@ -96,6 +96,15 @@ AppSettings LoadSettings() {
         if (!c.host.empty()) s.ipCams.push_back(c);
     }
 
+    q.beginGroup("MonDVR");
+    s.relay.enabled = q.value("Enabled", 0).toInt() != 0;
+    s.relay.host = Std(q.value("Host", "").toString());
+    s.relay.port = q.value("Port", 8554).toInt();
+    if (s.relay.port <= 0 || s.relay.port > 65535) s.relay.port = 8554;
+    s.relay.user = Std(q.value("User", "").toString());
+    s.relay.password = Decode(q.value("Password", "").toString());
+    q.endGroup();
+
     // Streams: "slot|video id|title".
     q.beginGroup("Streams");
     const int streams = std::min(q.value("Count", 0).toInt(), kMaxStreams);
@@ -195,6 +204,14 @@ void SaveSettings(const AppSettings& s) {
             if (slot == 0) q.setValue("Speed", s.ptzSpeed);
             q.endGroup();
         }
+
+        q.beginGroup("MonDVR");
+        q.setValue("Enabled", s.relay.enabled ? 1 : 0);
+        q.setValue("Host", Str(s.relay.host));
+        q.setValue("Port", s.relay.port);
+        q.setValue("User", Str(s.relay.user));
+        q.setValue("Password", Encode(s.relay.password));
+        q.endGroup();
 
         q.remove("Streams");
         q.beginGroup("Streams");

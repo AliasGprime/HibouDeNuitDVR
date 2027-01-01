@@ -632,6 +632,126 @@ IpCamAnswer ShowIpCamDialog(HWND owner, IpCamConfig& config, bool isNew) {
     return st.answer;
 }
 
+// ---------------------------------------------------------------- the user's own DVR
+
+namespace {
+
+struct RelayDialogState {
+    bool done = false, save = false;
+    HWND enabled = nullptr, host = nullptr;
+};
+
+LRESULT CALLBACK RelayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<RelayDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+    } else if (msg == WM_COMMAND && LOWORD(wp) == IDOK) {
+        if (SendMessageW(st->enabled, BM_GETCHECK, 0, 0) == BST_CHECKED && Trimmed(Text(st->host)).empty()) {
+            MessageBoxW(hwnd, L"Il manque l'adresse de ton DVR. Par exemple : 192.168.1.60", L"Mon DVR", MB_ICONWARNING);
+            SetFocus(st->host);
+            return 0;
+        }
+        st->save = st->done = true;
+        return 0;
+    } else if ((msg == WM_COMMAND && LOWORD(wp) == IDCANCEL) || msg == WM_CLOSE) {
+        st->done = true;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+}  // namespace
+
+bool ShowRelayDialog(HWND owner, RelayConfig& config) {
+    static bool registered = false;
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    if (!registered) {
+        WNDCLASSEXW wc = {sizeof(wc)};
+        wc.lpfnWndProc = RelayProc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"HibouRelay";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    int dpi = owner ? int(GetDpiForWindow(owner)) : 96;
+    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
+    NONCLIENTMETRICSW ncm = {sizeof(ncm)};
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi);
+    HFONT font = CreateFontIndirectW(&ncm.lfMessageFont);
+
+    RelayDialogState st;
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    const int width = S(380), margin = S(16), rowH = S(30), fieldH = S(50), noteH = S(68), bw = S(100), bh = S(28);
+    const int height = margin + rowH + 3 * fieldH + S(6) + noteH + S(8) + bh + margin;
+    RECT r = {0, 0, width, height};
+    AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_DLGMODALFRAME, dpi);
+    RECT ro;
+    if (owner) GetWindowRect(owner, &ro); else SystemParametersInfoW(SPI_GETWORKAREA, 0, &ro, 0);
+    int w = r.right - r.left, h = r.bottom - r.top;
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HibouRelay", L"Mon DVR", style,
+                                ro.left + (ro.right - ro.left - w) / 2, ro.top + (ro.bottom - ro.top - h) / 2, w, h,
+                                owner, nullptr, inst, &st);
+    int y = margin;
+    auto make = [&](const wchar_t* cls, const wchar_t* t, DWORD s, int id, int x, int cw, int ch, DWORD ex = 0) {
+        HWND c = CreateWindowExW(ex, cls, t, WS_CHILD | WS_VISIBLE | s, x, y, cw, ch, hwnd, (HMENU)(INT_PTR)id, inst, nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+        return c;
+    };
+    st.enabled = make(L"BUTTON", L"Passer par mon DVR pour les caméras IP", WS_TABSTOP | BS_AUTOCHECKBOX, 600, margin, width - 2 * margin, S(22));
+    SendMessageW(st.enabled, BM_SETCHECK, config.enabled || config.host.empty() ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += rowH;
+    const int portW = S(70), hostW = width - 2 * margin - portW - S(8);
+    make(L"STATIC", L"Adresse du DVR", 0, 651, margin, hostW, S(18));
+    make(L"STATIC", L"Port", 0, 652, margin + hostW + S(8), portW, S(18));
+    y += S(18);
+    st.host = make(L"EDIT", FromUtf8(config.host).c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 601, margin, hostW, S(24), WS_EX_CLIENTEDGE);
+    HWND port = make(L"EDIT", std::to_wstring(config.port).c_str(), WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER, 602, margin + hostW + S(8), portW, S(24), WS_EX_CLIENTEDGE);
+    y += fieldH - S(18);
+    auto field = [&](const wchar_t* t, int id, const std::string& v, DWORD s) {
+        make(L"STATIC", t, 0, id + 50, margin, width - 2 * margin, S(18));
+        y += S(18);
+        HWND c = make(L"EDIT", FromUtf8(v).c_str(), WS_TABSTOP | ES_AUTOHSCROLL | s, id, margin, width - 2 * margin, S(24), WS_EX_CLIENTEDGE);
+        y += fieldH - S(18);
+        return c;
+    };
+    HWND user = field(L"Identifiant du DVR", 603, config.user, 0);
+    HWND pass = field(L"Mot de passe du DVR", 604, config.password, ES_PASSWORD);
+    y += S(6);
+    make(L"STATIC", L"L'identifiant et le mot de passe choisis sur le DVR, pas ceux d'une caméra. Si le DVR ne répond pas, "
+                    L"l'application va directement aux caméras, puis revient au DVR dès qu'il répond.", 0, 660, margin, width - 2 * margin, noteH);
+    y += noteH + S(8);
+    make(L"BUTTON", L"Enregistrer", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, width - margin - 2 * bw - S(8), bw, bh);
+    make(L"BUTTON", L"Annuler", WS_TABSTOP, IDCANCEL, width - margin - bw, bw, bh);
+
+    if (owner) EnableWindow(owner, FALSE);
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    SetFocus(st.host);
+    MSG m;
+    while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+        if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) { st.done = true; continue; }
+        if (!IsDialogMessageW(hwnd, &m)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    if (st.save) {
+        config.enabled = SendMessageW(st.enabled, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        config.host = Trimmed(Text(st.host));
+        const int n = _wtoi(Text(port).c_str());
+        config.port = n > 0 && n < 65536 ? n : 8554;
+        config.user = Trimmed(Text(user));
+        config.password = ToUtf8(Text(pass));
+    }
+    if (owner) EnableWindow(owner, TRUE);
+    DestroyWindow(hwnd);
+    DeleteObject(font);
+    if (owner) SetForegroundWindow(owner);
+    return st.save;
+}
+
 // ---------------------------------------------------------------- one-line text prompt
 
 namespace {

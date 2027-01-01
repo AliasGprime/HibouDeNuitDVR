@@ -53,6 +53,7 @@ Le DVR ne parle ni RTSP ni ONVIF. Son protocole propriétaire sur le port TCP 90
 | `android/` | Application Android (Kotlin) |
 | `windows/` | Application Windows (C++17, Win32) |
 | `linux/` | Application Linux (C++17, Qt 6). Elle reprend de `windows/src` le modèle des dispositions et du widget |
+| `server/` | Le DVR maison (C++17, Linux sans bureau) : une seule connexion à chaque caméra IP, son image redonnée à tous les appareils. Il reprend la connexion aux caméras de `windows/src` |
 | `VERSION` | Numéro de version commun aux trois applications |
 
 ## Compiler
@@ -83,6 +84,26 @@ Le script télécharge le code source de FFmpeg (empreinte vérifiée), le compi
 
 **Publier une version** — changer `VERSION`, compiler les trois applications, puis créer sur GitHub une version `vX.Y.Z` qui contient `HibouDeNuitDVR.apk`, `HibouDeNuitDVR.exe`, `HibouDeNuitDVR-linux-x86_64` et `install-linux.sh` (copie de `linux/install.sh`). Ces noms de fichiers sont ceux que cherchent les mises à jour automatiques et la commande d'installation.
 
+## Le DVR maison
+Pour un PC sous Debian 13 (ou une autre distribution récente avec systemd), sans bureau. Rien n'est recompressé : un processeur très modeste suffit (mesuré sur un AMD C-60 de 2011, deux caméras et huit appareils : environ 7 % d'un cœur et 5 Mo de mémoire).
+
+Compiler avec `sh server/build.sh` (il faut `build-essential` et `cmake`), copier `server/hibou-dvr`, `server/hibou-dvr.service` et `server/install.sh` dans un même dossier du PC, puis :
+
+```
+sudo sh install.sh
+sudo hibou-dvr configurer
+```
+
+La deuxième commande demande l'identifiant et le mot de passe du DVR, puis les caméras, et essaie chacune. `sudo hibou-dvr configurer` sert aussi à les changer, et `hibou-dvr etat` montre ce que le DVR reçoit et combien d'appareils regardent.
+
+- Le DVR démarre avec le PC, sous son propre compte sans droits. Il se reconnecte seul à une caméra coupée ou muette, et systemd le relance s'il plante ou se fige.
+- Les mots de passe des caméras sont dans `/etc/hibou-dvr/hibou-dvr.conf`, lisible seulement par ce compte. Le mot de passe du DVR n'y est pas, seulement son empreinte.
+- Un nouvel appareil reçoit tout de suite la dernière image clé. Un appareil trop lent saute des images sans gêner les autres.
+- Il écoute en RTSP sur le port 8554 et ne répond qu'au réseau local. Ne pas ouvrir ce port sur Internet : la vidéo n'y est pas chiffrée.
+- Les caméras branchées sur le DVR Swann ne passent pas encore par lui.
+
+Essais, avec de fausses caméras et sans rien installer : `python3 server/tests/essais.py server/build`.
+
 ## Utilisation
 Au premier lancement, entre l'adresse du DVR, le port (9000), l'identifiant et le mot de passe, ainsi que le nombre de caméras. La roue dentée en bas à droite rouvre les réglages.
 
@@ -102,6 +123,8 @@ Tout est enregistré dès qu'on touche « Terminé ».
 **Orientation des images** — même menu, pour une caméra fixée à l'envers ou sur le côté : tourner à droite, à l'envers ou tourner à gauche. Les flèches d'une caméra motorisée suivent l'image telle qu'elle est affichée.
 
 **Caméras IP** — roue dentée en bas à droite (ou clic droit sous Windows et Linux) → Caméras IP → Ajouter une caméra IP…, puis un nom, la marque, l'adresse de la caméra, son identifiant et son mot de passe. Pour une Tapo (TP-Link), c'est le compte créé dans la caméra, pas celui de TP-Link. Pour une autre marque que Tapo ou XiongMai (applications iCSee, XMEye…), indiquer le chemin RTSP (il est dans la documentation de la caméra). Le même menu sert à modifier, masquer ou retirer une caméra. La vidéo peut être en H.264 ou en H.265, sans rien installer de plus. Dans le routeur, réserver l'adresse de la caméra pour qu'elle ne change pas.
+
+**Passer par mon DVR** — une caméra IP n'accepte que quelques appareils à la fois. Un vieux PC sous Linux, toujours allumé, peut s'y connecter une seule fois et redonner l'image à tout le monde (voir « Le DVR maison »). Caméras IP → Passer par mon DVR…, puis l'adresse de ce PC, l'identifiant et le mot de passe choisis sur lui. Les caméras restent réglées comme avant, et les flèches et les réglages d'une caméra lui parlent toujours directement. Si ce DVR ne répond pas, ou ne connaît pas une caméra, l'application va la chercher directement, puis revient à lui dès qu'il répond.
 
 **Streams live** — clic droit ou roue dentée → « Ajouter un stream live… », puis coller le lien d'une vidéo YouTube ou d'une caméra Angelcam (`https://v.angelcam.com/iframe?v=…`) ; ou, en modifiant la disposition, choisir une case vide. Un direct joue en direct, une autre vidéo recommence sans fin, toujours sans le son. S'il reste bloqué, clic droit dessus (appui long sous Android) → « Actualiser le stream » le relance. On peut en ajouter plusieurs, les déplacer, les agrandir et les retirer (×) comme une caméra. Chaque disposition a ses propres cases : un stream ajouté à la disposition verticale n'est pas dans l'horizontale, mais une case vide de celle-ci le propose. La lecture passe par le lecteur officiel du site, affiché par WebView2 (Microsoft Edge, présent dans Windows 11), Android System WebView ou, sous Linux, Qt WebEngine (s'il manque, cliquer la case du stream propose de l'installer, avec le mot de passe demandé par le système ; sans lui, le reste de l'application fonctionne) : une vidéo que son propriétaire interdit de lire hors de YouTube ne s'affiche pas, et YouTube peut montrer des publicités. Sous Windows, son cache est dans `%LOCALAPPDATA%\HibouDeNuitDVR`.
 

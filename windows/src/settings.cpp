@@ -15,6 +15,7 @@ const wchar_t* kLayouts = L"Layouts";
 const wchar_t* kPerf = L"Performances";
 const wchar_t* kIpCam = L"CameraIP";      // first camera; the others have their number behind (CameraIP2…)
 std::wstring IpSection(int slot) { return slot ? kIpCam + std::to_wstring(slot + 1) : kIpCam; }
+const wchar_t* kRelay = L"MonDVR";
 const wchar_t* kStreams = L"Streams";
 
 bool CanWriteIn(const std::wstring& dir) {
@@ -161,6 +162,12 @@ AppSettings LoadSettings() {
         c.lens = std::clamp(int(ReadInt(p, sec, L"Lens", 0)), 0, 2);
         s.ipCams.push_back(c);
     }
+    s.relay.enabled = ReadInt(p, kRelay, L"Enabled", 0) != 0;
+    s.relay.host = ToUtf8(ReadStr(p, kRelay, L"Host", L""));
+    s.relay.port = ReadInt(p, kRelay, L"Port", 8554);
+    if (s.relay.port <= 0 || s.relay.port > 65535) s.relay.port = 8554;
+    s.relay.user = ToUtf8(ReadStr(p, kRelay, L"User", L""));
+    s.relay.password = ToUtf8(Unprotect(ReadStr(p, kRelay, L"Password", L"")));
     s.ptzSpeed = std::clamp(int(ReadInt(p, kIpCam, L"Speed", 2)), 0, 2);
     // Streams: "slot|video id|title".
     const int streams = std::min(ReadInt(p, kStreams, L"Count", 0), kMaxStreams);
@@ -248,6 +255,11 @@ void SaveSettings(const AppSettings& s) {
         WriteStr(p, sec, L"Path", FromUtf8(c->path));
         WriteStr(p, sec, L"Lens", std::to_wstring(c->lens));
     }
+    WriteStr(p, kRelay, L"Enabled", s.relay.enabled ? L"1" : L"0");
+    WriteStr(p, kRelay, L"Host", FromUtf8(s.relay.host));
+    WriteStr(p, kRelay, L"Port", std::to_wstring(s.relay.port));
+    WriteStr(p, kRelay, L"User", FromUtf8(s.relay.user));
+    WriteStr(p, kRelay, L"Password", Protect(FromUtf8(s.relay.password)));
     WriteStr(p, kIpCam, L"Speed", std::to_wstring(s.ptzSpeed));
     WritePrivateProfileStringW(kStreams, nullptr, nullptr, p.c_str());
     if (!s.streams.empty()) WriteStr(p, kStreams, L"Count", std::to_wstring(s.streams.size()));

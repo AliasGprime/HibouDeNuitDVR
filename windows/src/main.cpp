@@ -39,7 +39,7 @@ namespace {
 
 enum MenuId {
     ID_SETTINGS = 1, ID_FULLSCREEN, ID_CHECK_UPDATES, ID_ABOUT, ID_QUIT, ID_EDIT_LAYOUT,
-    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_ADD_IPCAM, ID_ADD_STREAM, ID_REFRESH_STREAM, ID_WHOLE_PICTURE,
+    ID_NEW_LAYOUT, ID_RENAME_LAYOUT, ID_DELETE_LAYOUT, ID_PERF_SETTINGS, ID_ADD_IPCAM, ID_RELAY, ID_ADD_STREAM, ID_REFRESH_STREAM, ID_WHOLE_PICTURE,
     ID_LAYOUT_BASE = 1000,   // + layout index
     ID_IPCAM_BASE = 4000,    // + channel: settings of that IP camera
     ID_TURNS_BASE = 3500,    // + channel * kPictureTurns + quarter turns
@@ -118,6 +118,7 @@ private:
     void OpenIpCam(int channel);                  // its settings
     void AddIpCam(int col = -1, int row = -1);    // -1: first free cell
     bool AskIpCam(AppSettings& edited, IpCamConfig config, bool isNew);
+    void OpenRelay();
     void ApplySettings(const AppSettings& edited);
     void ToggleFocus(int channel);
     PictureSize FitTile(int channel, double w, double h) const;
@@ -292,7 +293,8 @@ void App::StartStreaming() {
             },
             [this, ch = config.channel](std::vector<uint8_t>&& data, bool keyFrame, bool h265) {
                 channels_[ch]->Submit(std::move(data), keyFrame, h265);
-            });
+            },
+            settings_.relay);
         if (config.Kind() == IpCamKind::Tapo)
             cam.tapo = std::make_unique<TapoClient>(config, [this, ch = config.channel](bool restart) {
                 PostMessageW(hwnd_, restart ? WM_APP_REOPEN : WM_APP_REDRAW, WPARAM(ch), 0);
@@ -413,6 +415,11 @@ void App::OpenIpCam(int channel) {
     if (IpCamConfig* now = FindIpCam(edited, channel); now && now->host == config->host) now->lens = config->lens;
     UpdateLayouts(settings_, edited);
     ApplySettings(edited);
+}
+
+void App::OpenRelay() {
+    AppSettings edited = settings_;
+    if (ShowRelayDialog(hwnd_, edited.relay)) ApplySettings(edited);
 }
 
 void App::AddIpCam(int col, int row) {
@@ -1564,6 +1571,8 @@ void App::ShowMenu(POINT pt, int channel) {
         AppendMenuW(ips, MF_STRING, ID_IPCAM_BASE + c.channel, (MenuText(NameOf(c.channel)) + (c.Shown() ? L"…" : L" (masquée)…")).c_str());
     if (!settings_.ipCams.empty()) AppendMenuW(ips, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(ips, MF_STRING, ID_ADD_IPCAM, L"Ajouter une caméra IP…");
+    AppendMenuW(ips, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(ips, MF_STRING | (settings_.relay.Used() ? MF_CHECKED : 0), ID_RELAY, L"Passer par mon DVR…");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)ips, L"Caméras IP");
     AppendMenuW(m, MF_STRING, ID_ADD_STREAM, L"Ajouter un stream live…");
     if (settings_.perf.enabled) AppendMenuW(m, MF_STRING, ID_PERF_SETTINGS, L"Widget Performances…");
@@ -1591,6 +1600,7 @@ void App::ShowMenu(POINT pt, int channel) {
     case ID_EDIT_LAYOUT: SetEditing(!editing_); break;
     case ID_SETTINGS: OpenSettings(); break;
     case ID_ADD_IPCAM: AddIpCam(); break;
+    case ID_RELAY: OpenRelay(); break;
     case ID_ADD_STREAM: AddStream(); break;
     case ID_WHOLE_PICTURE:
         settings_.zooms.erase(channel);
@@ -1762,6 +1772,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (const int ch = int(wp); streaming_.count(ch) && Ip(ch).client) {
             Ip(ch).client->Stop();
             channels_[ch]->Reset();
+            Ip(ch).client->Renew();
             Ip(ch).client->Start();
         }
         InvalidateRect(hwnd_, nullptr, FALSE);

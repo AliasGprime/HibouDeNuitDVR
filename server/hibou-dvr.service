@@ -1,0 +1,54 @@
+[Unit]
+Description=HibouDeNuit DVR (images des caméras)
+After=network.target
+ConditionPathExists=/etc/hibou-dvr/hibou-dvr.conf
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/hibou-dvr servir
+User=hibou-dvr
+Group=hibou-dvr
+RuntimeDirectory=hibou-dvr
+
+# Starts again by itself: after a crash, and when it does not say "alive" for 30 s.
+Restart=always
+RestartSec=2
+WatchdogSec=30
+TimeoutStopSec=10
+
+# Serves the local network only, whatever the router does.
+IPAddressDeny=any
+IPAddressAllow=localhost link-local 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
+
+# No more than this, in any case.
+MemoryMax=300M
+TasksMax=200
+LogRateLimitIntervalSec=10min
+LogRateLimitBurst=200
+
+# Can only read its own settings, and use the network.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
