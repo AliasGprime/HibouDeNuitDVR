@@ -30,6 +30,7 @@
     <string name="update_bad_hash">empreinte SHA-256 incorrecte</string>
     <string name="update_no_release">aucune version publiée</string>
     <string name="update_permission">Autorise HibouDeNuitDVR à installer des applications, puis reviens.</string>
+    <string name="hide_text">Masquer les textes sur les images (nom, images/s)</string>
     <string name="focus_double_tap">Toucher deux fois une caméra pour l\'afficher seule (sinon une seule fois)</string>
     <string name="settings_menu">Réglages de l\'application…</string>
     <string name="layout_menu">Disposition</string>

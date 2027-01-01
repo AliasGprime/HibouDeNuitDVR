@@ -22,6 +22,13 @@ abstract class Tile(context: Context, val channel: Int) : FrameLayout(context) {
 
     /** Name shown on the tile and in the menus. */
     abstract val title: String
+    /** No name nor rate over the picture, except while the layout is edited. What goes wrong is still told. */
+    var hideText = false
+        set(value) { field = value; showTexts() }
+    protected var editing = false
+        private set
+    protected abstract fun showTexts()
+
     /** Size of the picture on screen, without zoom. */
     protected var boxWidth = 0f
     protected var boxHeight = 0f
@@ -169,7 +176,7 @@ abstract class Tile(context: Context, val channel: Int) : FrameLayout(context) {
     }
 
     /** While the layout is edited (the × button sits in the corner). */
-    open fun setEditing(on: Boolean) {}
+    fun setEditing(on: Boolean) { editing = on; showTexts() }
 
     companion object {
         private const val MAX_ZOOM = 10f

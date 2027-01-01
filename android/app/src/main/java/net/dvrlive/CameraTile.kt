@@ -245,7 +245,8 @@ class CameraTile(
 
     /** Called once per second by the activity. */
     fun updateFps(viaRelay: Boolean) {
-        val d = decoder ?: run { fps.text = if (decoderFailed) context.getString(R.string.decoder_error) else ""; return }
+        val d = decoder ?: run { fps.text = if (decoderFailed) context.getString(R.string.decoder_error) else ""; showTexts(); return }
+        if (hideText) showTexts()                 // an error that is over
         val n = d.renderedFrames
         val r = d.receivedFrames
         val shown = (n - lastCount).toInt()
@@ -262,8 +263,9 @@ class CameraTile(
     }
 
     /** The FPS counter is hidden while the layout is edited (the × button sits there). */
-    override fun setEditing(on: Boolean) {
-        fps.visibility = if (on) View.INVISIBLE else View.VISIBLE
+    override fun showTexts() {
+        label.visibility = if (hideText && !editing) View.GONE else View.VISIBLE
+        fps.visibility = if (editing || hideText && !decoderFailed) View.INVISIBLE else View.VISIBLE
     }
 
     companion object {

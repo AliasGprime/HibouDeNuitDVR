@@ -511,11 +511,17 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         }
         grid.editing = on
         allTiles.forEach { it.setEditing(on) }
+        showTexts()
         toolbar.visibility = if (on) View.VISIBLE else View.GONE
         hint.visibility = if (on) View.VISIBLE else View.GONE
         gear.visibility = if (on) View.GONE else View.VISIBLE
         applyLayout()
         updateToolbar()
+    }
+
+    private fun showTexts() {
+        val hide = prefs().getBoolean(KEY_HIDE_TEXT, false)
+        allTiles.forEach { it.hideText = hide }
     }
 
     override fun onLayoutEdited() {
@@ -1278,6 +1284,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     private fun showSettings() {
         val form = Form()
         val doubleTap = form.check(R.string.focus_double_tap, focusDoubleTap)
+        val hideText = form.check(R.string.hide_text, prefs().getBoolean(KEY_HIDE_TEXT, false))
         val checkUpdates = form.check(R.string.check_updates, prefs().getBoolean(Updater.KEY_CHECK, true))
         form.note(getString(R.string.version_label, updater.currentVersion))
         AlertDialog.Builder(this)
@@ -1285,7 +1292,9 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
             .setView(ScrollView(this).apply { addView(form.box) })
             .setPositiveButton(R.string.save) { _, _ ->
                 focusDoubleTap = doubleTap.isChecked
-                prefs().edit().putBoolean(Updater.KEY_CHECK, checkUpdates.isChecked).putBoolean(KEY_FOCUS_DOUBLE_TAP, focusDoubleTap).apply()
+                prefs().edit().putBoolean(Updater.KEY_CHECK, checkUpdates.isChecked).putBoolean(KEY_FOCUS_DOUBLE_TAP, focusDoubleTap)
+                    .putBoolean(KEY_HIDE_TEXT, hideText.isChecked).apply()
+                showTexts()
             }
             .setNegativeButton(R.string.cancel, null)
             .setNeutralButton(R.string.update_check_now) { _, _ -> updater.check(manual = true) }
@@ -1314,6 +1323,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
         private const val STATE_MANAGER = "manager"
         /** When to ask the relay for its cameras again, for the life of the app. */
         private var relayNext = 0L
+        private const val KEY_HIDE_TEXT = "hide_text"
         private const val KEY_FOCUS_DOUBLE_TAP = "focus_double_tap"
         private const val MENU_EDIT = 1
         private const val MENU_SETTINGS = 2

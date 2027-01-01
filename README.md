@@ -35,7 +35,7 @@ On peut désactiver la vérification dans les réglages, ou ignorer une version 
 - Seules les caméras affichées sont demandées au DVR.
 - Toucher ou cliquer une caméra l'affiche seule ; Retour ou Échap revient à la grille. Un réglage permet d'exiger plutôt un double toucher ou un double-clic (pour ne pas agrandir une caméra par accident). Pendant ce temps, les autres caméras ne sont plus demandées au DVR.
 - Décodage H.264 sans tampon : chaque image est affichée dès qu'elle est décodée. Si le décodeur prend plus d'environ 330 ms de retard, l'application repart à la prochaine image clé plutôt que d'accumuler du délai.
-- Cadence affichée par caméra. Sous Windows et Linux, un réglage masque tous les textes sur les images (noms des caméras et cadence).
+- Cadence affichée par caméra. Un réglage masque tous les textes sur les images (noms des caméras et cadence).
 - Une seule fenêtre pour ajouter, modifier, renommer, cacher ou supprimer les caméras. Une caméra cachée n'est jamais demandée au DVR et n'utilise aucune bande passante.
 - Caméras IP du réseau local (jusqu'à 16) : chacune dans sa case à côté des caméras du DVR, en RTSP, sans passer par le service en ligne du fabricant.
 - Zoom dans l'image d'une caméra ou d'un stream affiché seul, à la molette ou avec deux doigts, sans bouger la caméra.

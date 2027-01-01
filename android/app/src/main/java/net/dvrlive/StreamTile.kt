@@ -68,7 +68,6 @@ class StreamTile(context: Context, private var config: StreamConfig, private val
     private val holder = FrameLayout(context)
     private var web: WebView? = null
     private var ready = false
-    private var editing = false
     private var active = false                 // on screen, application in front
 
     override val title get() = config.name.ifBlank { config.title }.ifBlank { context.getString(R.string.stream_name) }
@@ -93,10 +92,9 @@ class StreamTile(context: Context, private var config: StreamConfig, private val
             call("view(%.4f, %.5f, %.5f)".format(java.util.Locale.ROOT, zoom, panX / width, panY / height))
     }
 
-    override fun setEditing(on: Boolean) { editing = on; showLabel() }
-
     /** The name is not written over the picture, except while the layout is edited. */
-    private fun showLabel() { label.visibility = if (editing || !ready) View.VISIBLE else View.GONE }
+    override fun showTexts() = showLabel()
+    private fun showLabel() { label.visibility = if (editing || !ready && !hideText) View.VISIBLE else View.GONE }
 
     /** [placed]: in the current layout; [shown]: the application is in front (also behind a camera shown alone). */
     fun update(placed: Boolean, shown: Boolean) {
