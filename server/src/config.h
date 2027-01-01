@@ -1,5 +1,6 @@
 // Settings of the relay: one text file, readable only by the account of the service (it holds the camera passwords).
 #pragma once
+#include "dvr_client.h"
 #include "rtsp_client.h"
 
 #include <string>
@@ -7,14 +8,18 @@
 
 struct CameraConfig {
     std::string name;
-    std::string brand;              // "tapo", "xiongmai" or "autre"
+    std::string brand;              // "tapo", "xiongmai", "autre", or "swann": a whole DVR
     std::string host;
     int port = 554;
     std::string user, password;
     std::string path, lowPath;      // brand "autre" only; no lowPath = no reduced picture
 
+    int channels = 8;               // brand "swann" only: how many cameras it has
+
+    bool IsDvr() const { return brand == "swann"; }
     bool HasLow() const { return brand != "autre" || !lowPath.empty(); }
     IpCamConfig Stream(bool low) const;     // how to open one of its two pictures
+    DvrConfig Dvr() const;                  // the same for a DVR
 };
 
 struct ServerConfig {

@@ -270,7 +270,7 @@ bool ShowRelayDialog(QWidget* parent, RelayConfig& config) {
     QDialog dlg(parent);
     dlg.setWindowTitle("Mon DVR");
     auto* root = new QVBoxLayout(&dlg);
-    auto* enabled = new QCheckBox("Passer par mon DVR pour les caméras IP");
+    auto* enabled = new QCheckBox("Passer par mon DVR");
     enabled->setChecked(config.enabled || config.host.empty());
     root->addWidget(enabled);
     auto* form = new QFormLayout;
@@ -286,8 +286,8 @@ bool ShowRelayDialog(QWidget* parent, RelayConfig& config) {
     form->addRow("Port", port);
     form->addRow("Identifiant du DVR", user);
     form->addRow("Mot de passe du DVR", pass);
-    auto* note = new QLabel("L'identifiant et le mot de passe choisis sur le DVR, pas ceux d'une caméra. Si le DVR ne répond pas, "
-                            "l'application va directement aux caméras, puis revient au DVR dès qu'il répond.");
+    auto* note = new QLabel("L'identifiant et le mot de passe choisis sur le DVR, pas ceux d'une caméra. Si ton DVR ne répond pas, "
+                            "l'application va directement aux caméras et au DVR Swann, puis revient à lui dès qu'il répond.");
     note->setWordWrap(true);
     note->setMinimumSize(360, 4 * note->fontMetrics().lineSpacing());
     root->addWidget(note);

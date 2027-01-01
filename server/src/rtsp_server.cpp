@@ -16,7 +16,7 @@
 
 namespace {
 
-constexpr size_t kMaxClients = 64;
+constexpr size_t kMaxClients = 200;        // one connection per camera shown
 constexpr size_t kCatchUp = 8;              // the viewers keep at most 10 pictures waiting
 constexpr auto kLate = std::chrono::milliseconds(1200);     // a viewer further behind jumps to the next key picture
 constexpr size_t kMaxQueued = 6u << 20;     // the same limit in bytes, for each viewer
@@ -264,13 +264,13 @@ bool RtspServer::Login(Client& c, const std::string& method, const std::string& 
     return false;
 }
 
-// "/<address of the camera>/1" (normal) or "/2" (reduced), with or without the track behind.
+// "/<address>/1" (normal), "/<address>/2" (reduced) or "/<address of a DVR>/canal3", with or without the track behind.
 int RtspServer::FindStream(const std::string& url) const {
     std::string p = PathOf(url);
     if (const size_t t = p.find("/trackID="); t != std::string::npos) p.resize(t);
     while (p.size() > 1 && p.back() == '/') p.pop_back();
     for (size_t i = 0; i < live_.size(); i++)
-        if (p == "/" + live_[i].source->host + (live_[i].source->low ? "/2" : "/1")) return int(i);
+        if (p == live_[i].source->path) return int(i);
     return -1;
 }
 

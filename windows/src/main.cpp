@@ -6,6 +6,7 @@
 #include "dvr_client.h"
 #include "layout.h"
 #include "ptz_client.h"
+#include "relayed_dvr.h"
 #include "settings.h"
 #include "settings_dialog.h"
 #include "stream_view.h"
@@ -201,7 +202,8 @@ private:
     HWND hwnd_ = nullptr;
     int dpi_ = 96;
     AppSettings settings_;
-    std::unique_ptr<DvrClient> client_;
+    std::unique_ptr<RelayedDvr> client_;
+    bool ViaRelay(int ch) { return IsIpCamera(ch) ? Ip(ch).client && Ip(ch).client->ViaRelay() : client_ && client_->ViaRelay(ch); }
     std::array<std::unique_ptr<VideoChannel>, kMaxChannels> channels_;
     struct IpCam {
         std::unique_ptr<RtspClient> client;   // feeds its channel
@@ -276,7 +278,7 @@ void App::StartStreaming() {
     }
     status_.clear();
     streaming_.clear();
-    client_ = std::make_unique<DvrClient>(settings_.dvr, this);
+    client_ = std::make_unique<RelayedDvr>(settings_.dvr, settings_.relay, this);
     for (const IpCamConfig& config : settings_.ipCams) {
         if (!config.Shown()) continue;
         IpCam& cam = Ip(config.channel);
@@ -1299,7 +1301,7 @@ void App::DrawTile(int channel, const D2D1_RECT_F& r) {
         else if (t.rxFps - t.fps > 2) fps = std::to_wstring(t.fps) + L" i/s (reçu " + std::to_wstring(t.rxFps) + L")";
         else if (client_) fps = std::to_wstring(t.fps) + L" i/s";
         if (!fps.empty() && fpsBrush == green_.Get() && channel == focused_ && t.seconds)
-            fps = std::to_wstring(t.Kbits()) + L" kbit/s   " + fps;
+            fps = (ViaRelay(channel) ? L"relais   " : L"lien direct   ") + std::to_wstring(t.Kbits()) + L" kbit/s   " + fps;
         DrawShadowText(rt_.Get(), fps, fpsFmt_.Get(), labelRect, fpsBrush, shadow_.Get(), Dp(1));
     }
     if (IsIpCamera(channel)) {

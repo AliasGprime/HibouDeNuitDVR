@@ -39,6 +39,8 @@ data class IpCamConfig(
     val lowRes: Boolean = false,
     /** RTSP path for other brands; empty = XiongMai cameras (iCSee, XMEye…). */
     val path: String = "",
+    /** 1 to 16: camera of the DVR at [host], which does not speak RTSP (relay only). */
+    val dvrCamera: Int = 0,
 ) {
     val usable get() = enabled && host.isNotBlank()
     val kind get() = when (path) { "" -> IpCamKind.XIONGMAI; TAPO_PATH -> IpCamKind.TAPO; else -> IpCamKind.OTHER }
@@ -164,7 +166,11 @@ class RtpVideo(
  */
 class IpCamClient(private val config: IpCamConfig, private val relay: RelayConfig, private val listener: Listener) {
 
-    enum class Status { CONNECTING, CONNECTED, DISCONNECTED, AUTH_FAILED }
+    /** DIRECT: camera of the DVR, to be asked from the DVR itself until the next state. */
+    enum class Status { CONNECTING, CONNECTED, DISCONNECTED, AUTH_FAILED, DIRECT }
+
+    /** Where the picture comes from. */
+    val viaRelay get() = relay.used && !relayDown
 
     /** All called on the network thread. */
     interface Listener {
@@ -243,12 +249,13 @@ class IpCamClient(private val config: IpCamConfig, private val relay: RelayConfi
                 viaRelay = relay.used && !relayDown
                 // The relay knows a camera by its address.
                 target = if (!viaRelay) config else config.copy(host = relay.host, port = relay.port, user = relay.user, password = relay.password,
-                    path = "/" + config.host + if (config.lowRes) "/2" else "/1")
+                    path = "/" + config.host + if (config.dvrCamera > 0) "/canal${config.dvrCamera}" else if (config.lowRes) "/2" else "/1")
                 relayBack = false
                 watching = null
                 var now = false                   // no pause before the next try
                 try {
                     if (relayDown && probeRelay) watchRelay()
+                    if (config.dvrCamera > 0 && !viaRelay) awaitRelay()
                     play()
                 } catch (_: AuthError) {
                     if (live && viaRelay) { refusedRelay = relay; report(Status.DISCONNECTED, RELAY_REFUSED) }
@@ -278,6 +285,13 @@ class IpCamClient(private val config: IpCamConfig, private val relay: RelayConfi
                 closeSocket()
                 if (!now) try { sleep(3000) } catch (_: InterruptedException) {}
             }
+        }
+
+        /** Camera of the DVR, while the relay is away. */
+        private fun awaitRelay() {
+            report(Status.DIRECT)
+            while (live && !relayBack) try { sleep(200) } catch (_: InterruptedException) {}
+            throw IOException("relay back")
         }
 
         /** While the camera is used directly: tries the relay now and then, and ends this connection when it answers. */

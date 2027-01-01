@@ -1,6 +1,8 @@
 // A viewer without a window: same connection code as the real ones. Checks the pictures of tests/fausse_camera.py, which
 // carry a number and the time they were made, and prints one line of JSON per second.
 #include "config.h"
+#include "dvr_client.h"
+#include "relayed_dvr.h"
 
 #include <chrono>
 #include <cstdio>
@@ -10,7 +12,7 @@
 #include <thread>
 
 int main(int argc, char** argv) {
-    if (argc < 9) { std::puts("faux-client relay port user password camera cameraPort low(0/1) seconds"); return 2; }
+    if (argc < 9) { std::puts("faux-client relay port user password camera cameraPort low(0/1, or c1 to c16: camera of a Swann DVR) seconds"); return 2; }
     RelayConfig relay;
     relay.enabled = std::strcmp(argv[1], "-") != 0;
     relay.host = argv[1]; relay.port = std::atoi(argv[2]); relay.user = argv[3]; relay.password = argv[4];
@@ -25,10 +27,12 @@ int main(int argc, char** argv) {
     std::string state;
     const auto start = std::chrono::steady_clock::now();
     auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
-    RtspClient client(cam, [&](RtspClient::State s, const std::string& m) {
+    auto onState = [&](int s, const std::string& m) {
         std::lock_guard<std::mutex> g(lock);
-        state = std::to_string(int(s)) + " " + m;
-    }, [&](std::vector<uint8_t>&& d, bool key, bool) {
+        state = std::to_string(s) + " " + m;
+    };
+    auto onFrame = [&](std::vector<uint8_t>&& d, bool key, bool) {
+        while (!d.empty() && !d.back()) d.pop_back();    // filling of the Swann
         std::lock_guard<std::mutex> g(lock);
         if (first < 0) first = since();
         // The last unit is the picture: start code, header (1 or 2 bytes), then "HIBO", number, time, filling, checksum.
@@ -48,17 +52,32 @@ int main(int argc, char** argv) {
         const double now = double(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
         const double late = now - double(ms);
         if (!(key && frames == 1)) { sum += late; if (late > worst) worst = late; }
-    }, relay);
-    client.Start();
+    };
+    struct Swann : DvrClient::Listener {
+        std::function<void(int, const std::string&)> state;
+        std::function<void(std::vector<uint8_t>&&, bool, bool)> frame;
+        void OnState(DvrClient::State s, const std::string& m) override { state(int(s), m); }
+        void OnFrame(int, std::vector<uint8_t>&& d, bool key) override { frame(std::move(d), key, false); }
+    } swann;
+    swann.state = onState;
+    swann.frame = onFrame;
+    DvrConfig dvrConfig;
+    dvrConfig.host = cam.host; dvrConfig.port = cam.port; dvrConfig.user = dvrConfig.password = "essai";
+    const int channel = argv[7][0] == 'c' ? std::atoi(argv[7] + 1) - 1 : -1;
+    RtspClient client(cam, [&](RtspClient::State s, const std::string& m) { onState(int(s), m); }, onFrame, relay);
+    RelayedDvr dvr(dvrConfig, relay, &swann);
+    if (channel < 0) client.Start();
+    else { dvr.StartChannel(channel); dvr.Start(); }
     const int seconds = std::atoi(argv[8]);
     for (int i = 0; i < seconds; i++) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         std::lock_guard<std::mutex> g(lock);
-        std::printf("{\"t\":%.0f,\"images\":%ld,\"cles\":%ld,\"trous\":%ld,\"abimees\":%ld,\"retard\":%.1f,\"pire\":%.0f,\"premiere\":%.2f,\"etat\":\"%s\"}\n",
-                    since(), frames, keys, holes, bad, frames ? sum / double(frames) : 0, worst, first, state.c_str());
+        std::printf("{\"t\":%.0f,\"images\":%ld,\"cles\":%ld,\"trous\":%ld,\"abimees\":%ld,\"retard\":%.1f,\"pire\":%.0f,\"premiere\":%.2f,\"relais\":%d,\"etat\":\"%s\"}\n",
+                    since(), frames, keys, holes, bad, frames ? sum / double(frames) : 0, worst, first, int(channel < 0 ? client.ViaRelay() : dvr.ViaRelay(channel)), state.c_str());
         std::fflush(stdout);
         frames = keys = 0;
         sum = worst = 0;
     }
     client.Stop();
+    dvr.Stop();
 }

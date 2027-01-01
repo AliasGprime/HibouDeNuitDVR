@@ -76,13 +76,13 @@
     <string name="relay_on">Mon DVR : utilisé…</string>
     <string name="relay_off">Passer par mon DVR…</string>
     <string name="relay_title">Mon DVR</string>
-    <string name="relay_enabled">Passer par mon DVR pour les caméras IP</string>
+    <string name="relay_enabled">Passer par mon DVR</string>
     <string name="relay_host">Adresse du DVR</string>
     <string name="relay_port">Port</string>
     <string name="relay_user">Identifiant du DVR</string>
     <string name="relay_password">Mot de passe du DVR</string>
     <string name="relay_no_host">Il manque l\'adresse de ton DVR</string>
-    <string name="relay_note">L\'identifiant et le mot de passe choisis sur le DVR, pas ceux d\'une caméra. Si le DVR ne répond pas, l\'application va directement aux caméras, puis revient au DVR dès qu\'il répond.</string>
+    <string name="relay_note">L\'identifiant et le mot de passe choisis sur le DVR, pas ceux d\'une caméra. Si ton DVR ne répond pas, l\'application va directement aux caméras et au DVR Swann, puis revient à lui dès qu\'il répond.</string>
     <string name="ip_add_title">Ajouter une caméra IP</string>
     <string name="ip_name">Nom</string>
     <string name="ip_name_hint">Par exemple : Salon</string>
@@ -120,7 +120,8 @@
     <string name="ptz_speed">Vitesse des flèches : %1$s</string>
     <string name="ptz_error">Déplacement impossible : %1$s</string>
     <string name="zoom_off">Image entière (enlever le zoom)</string>
-    <string name="fps_kbits">%1$d kbit/s   %2$s</string>
+    <string name="fps_relay">relais   %1$d kbit/s   %2$s</string>
+    <string name="fps_direct">lien direct   %1$d kbit/s   %2$s</string>
     <string name="tapo_title">Réglages de la caméra</string>
     <string name="tapo_close">Fermer les réglages</string>
     <string name="tapo_reading">Lecture des réglages…</string>

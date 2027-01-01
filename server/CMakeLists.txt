@@ -10,11 +10,12 @@ endif()
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION" APP_VERSION)
 string(STRIP "${APP_VERSION}" APP_VERSION)
 
-# The connection to the cameras is the one of the viewers.
+# The connections to the cameras and to the Swann DVR are those of the viewers.
 set(SHARED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../windows/src")
 find_package(Threads REQUIRED)
-add_library(relay STATIC src/config.cpp src/stream.cpp src/rtsp_server.cpp ${SHARED_DIR}/rtsp_client.cpp)
-target_include_directories(relay PUBLIC src ${SHARED_DIR})
+add_library(relay STATIC src/config.cpp src/stream.cpp src/rtsp_server.cpp ${SHARED_DIR}/rtsp_client.cpp ../linux/src/dvr_client.cpp)
+# Only the client of the Swann DVR from the Linux app (a copy of its header's folder would bring util.h twice).
+target_include_directories(relay PUBLIC src ../linux/src ${SHARED_DIR})
 target_compile_options(relay PUBLIC -Wall -Wextra)
 target_link_libraries(relay PUBLIC Threads::Threads)
 

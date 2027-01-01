@@ -10,7 +10,7 @@ namespace {
 constexpr size_t kPayload = 1400;
 constexpr int kSilentMs = 20000;            // the client has its own limits (8 to 10 s); this is the last resort
 
-// Calls fn for each unit of a picture made by RtpVideo (4-byte start codes).
+// Calls fn for each unit of a picture (Annex B).
 template <typename Fn>
 void ForEachNal(const std::vector<uint8_t>& au, Fn fn) {
     const uint8_t* d = au.data();
@@ -29,7 +29,9 @@ void ForEachNal(const std::vector<uint8_t>& au, Fn fn) {
         }
         start = i;
     }
-    if (start != SIZE_MAX && start < n) fn(d + start, n - start);
+    size_t end = n;
+    while (start != SIZE_MAX && end > start && d[end - 1] == 0) end--;      // the DVR fills its pictures with zeros
+    if (start != SIZE_MAX && end > start) fn(d + start, end - start);
 }
 
 int NalType(const uint8_t* p, bool h265) { return h265 ? p[0] >> 1 & 63 : p[0] & 31; }
@@ -115,43 +117,20 @@ std::string DescribeVideo(const std::vector<uint8_t>& au, bool h265) {
     return s + "a=control:trackID=0\r\n";
 }
 
-// ---------------------------------------------------------------- one connection to the camera
+// ---------------------------------------------------------------- what all the sources share
 
-Stream::Stream(int index, const CameraConfig& camera, bool lowPicture, FrameFn onFrame)
-    : label((camera.name.empty() ? camera.host : camera.name) + (lowPicture ? ", image réduite" : ", image normale")),
-      host(camera.host), low(lowPicture), index_(index), config_(camera.Stream(lowPicture)), onFrame_(std::move(onFrame)),
-      renewed_(Clock::now() - std::chrono::hours(1)), measured_(Clock::now()) {
-    Open();
-}
+Stream::Stream(int index, std::string l, std::string p, FrameFn onFrame)
+    : label(std::move(l)), path(std::move(p)), index_(index), onFrame_(std::move(onFrame)), measured_(Clock::now()) {}
 
-// Stop() before letting go of the client: its thread still uses client_ until then.
-Stream::~Stream() { client_->Stop(); }
-
-void Stream::Open() {
-    if (client_) client_->Stop();
-    opened_ = Clock::now();
-    lastFrame_ = NowMs();
-    client_ = std::make_unique<RtspClient>(
-        config_, [this](RtspClient::State s, const std::string& m) { OnState(s, m); },
-        [this](std::vector<uint8_t>&& data, bool key, bool h265) { OnFrame(std::move(data), key, h265); });
-    client_->Start();
-}
-
-void Stream::OnState(RtspClient::State state, const std::string& message) {
+void Stream::SetState(bool connected, const std::string& message) {
     std::string log;
     {
         std::lock_guard<std::mutex> g(lock_);
         const auto now = Clock::now();
-        if (state == RtspClient::State::Connecting) return;      // says nothing new
-        if (state == RtspClient::State::Connected) {
-            connected_ = everWorked_ = true;
-            message_ = "image reçue";
-        } else {
-            if (connected_) lost_++;
-            connected_ = false;
-            message_ = message;
-            if (state == RtspClient::State::AuthFailed) { refused_ = true; refusedAt_ = now; }
-        }
+        if (connected) lastFrame_ = NowMs();
+        if (connected_ && !connected) lost_++;
+        connected_ = connected;
+        message_ = message;
         // A camera that stays away is told once, then twice a day, not every 3 seconds.
         if (message_ != logged_ || now - loggedAt_ > std::chrono::hours(12)) log = logged_ = message_;
         if (!log.empty()) loggedAt_ = now;
@@ -159,15 +138,14 @@ void Stream::OnState(RtspClient::State state, const std::string& message) {
     if (!log.empty()) Log(label + " : " + log);
 }
 
-void Stream::OnFrame(std::vector<uint8_t>&& data, bool key, bool h265) {
+void Stream::Picture(std::vector<uint8_t>&& data, bool key, bool h265, uint32_t time) {
     const auto now = Clock::now();
     lastFrame_ = NowMs();
     // The clock of the camera, made continuous across reconnections and jumps.
-    const uint32_t in = client_->FrameTime();
     const int64_t elapsed = lastAt_ == Clock::time_point() ? 0 : std::chrono::duration_cast<std::chrono::microseconds>(now - lastAt_).count() * 9 / 100;
-    const int64_t step = int32_t(in - lastIn_);
+    const int64_t step = time ? int32_t(time - lastIn_) : 0;
     ts_ += uint32_t(step > 0 && std::llabs(step - elapsed) < 5 * 90000 ? step : elapsed > 0 ? elapsed : 1);
-    lastIn_ = in;
+    lastIn_ = time;
     lastAt_ = now;
 
     auto f = std::make_shared<Frame>();
@@ -179,41 +157,28 @@ void Stream::OnFrame(std::vector<uint8_t>&& data, bool key, bool h265) {
         std::lock_guard<std::mutex> g(lock_);
         frames_++;
         bytes_ += data.size();
+        if (key) {
+            if (lastKey_ != Clock::time_point()) status_.keySeconds = std::chrono::duration<double>(now - lastKey_).count();
+            lastKey_ = now;
+        }
     }
     if (!f->wire.empty()) onFrame_(index_, std::move(f));
 }
 
-void Stream::Check() {
+void Stream::Measure() {
     const auto now = Clock::now();
-    bool reopen = false;
-    std::string why;
-    {
-        std::lock_guard<std::mutex> g(lock_);
-        const double s = std::chrono::duration<double>(now - measured_).count();
-        if (s >= 5) {
-            status_.fps = double(frames_) / s;
-            status_.kbits = double(bytes_) * 8 / 1000 / s;
-            frames_ = bytes_ = 0;
-            measured_ = now;
-        }
-        if (refused_) {
-            // Cameras lock the account after a few wrong passwords: rare tries, unless it used to work (a camera that is
-            // just starting can refuse a good password).
-            if (now - refusedAt_ > (everWorked_ ? std::chrono::minutes(2) : std::chrono::minutes(20))) { refused_ = false; reopen = true; }
-        } else if (connected_ && NowMs() - lastFrame_ > kSilentMs) {
-            reopen = true;
-            connected_ = false;
-            lost_++;
-            why = "aucune image depuis 20 s, nouvelle connexion";
-        }
-    }
-    if (renew_.exchange(false) && now - renewed_ > std::chrono::seconds(10)) {
-        renewed_ = now;
-        reopen = true;
-        why = "nouvelle connexion demandée par une application";
-    }
-    if (!why.empty()) Log(label + " : " + why);
-    if (reopen) Open();
+    std::lock_guard<std::mutex> g(lock_);
+    const double s = std::chrono::duration<double>(now - measured_).count();
+    if (s < 5) return;
+    status_.fps = double(frames_) / s;
+    status_.kbits = double(bytes_) * 8 / 1000 / s;
+    frames_ = bytes_ = 0;
+    measured_ = now;
+}
+
+bool Stream::Silent() {
+    std::lock_guard<std::mutex> g(lock_);
+    return connected_ && NowMs() - lastFrame_ > kSilentMs;
 }
 
 Stream::Status Stream::GetStatus() {
@@ -222,4 +187,96 @@ Stream::Status Stream::GetStatus() {
     s.text = message_;
     s.restarts = lost_;
     return s;
+}
+
+// ---------------------------------------------------------------- IP camera
+
+CameraStream::CameraStream(int index, const CameraConfig& camera, bool low, FrameFn onFrame)
+    : Stream(index, (camera.name.empty() ? camera.host : camera.name) + (low ? ", image réduite" : ", image normale"),
+             "/" + camera.host + (low ? "/2" : "/1"), std::move(onFrame)),
+      config_(camera.Stream(low)), renewed_(Clock::now() - std::chrono::hours(1)) {
+    Open();
+}
+
+// Stop() before letting go of the client: its thread still uses client_ until then.
+CameraStream::~CameraStream() { client_->Stop(); }
+
+void CameraStream::Open() {
+    if (client_) client_->Stop();
+    client_ = std::make_unique<RtspClient>(
+        config_, [this](RtspClient::State s, const std::string& m) { OnState(s, m); },
+        [this](std::vector<uint8_t>&& data, bool key, bool h265) { Picture(std::move(data), key, h265, client_->FrameTime()); });
+    client_->Start();
+}
+
+void CameraStream::OnState(RtspClient::State state, const std::string& message) {
+    if (state == RtspClient::State::Connecting) return;      // says nothing new
+    if (state == RtspClient::State::Connected) { everWorked_ = true; SetState(true, "image reçue"); return; }
+    SetState(false, message);
+    if (state == RtspClient::State::AuthFailed) { refusedAt_ = NowMs(); refused_ = true; }
+}
+
+void CameraStream::Check() {
+    Measure();
+    bool reopen = false;
+    if (refused_) {
+        // Cameras lock the account after a few wrong passwords: rare tries, unless it used to work (a camera that is just
+        // starting can refuse a good password).
+        reopen = NowMs() - refusedAt_ > (everWorked_ ? 2 : 20) * 60000;
+    } else if (Silent()) {
+        SetState(false, "aucune image depuis 20 s, nouvelle connexion");
+        reopen = true;
+    }
+    if (renew_.exchange(false) && Clock::now() - renewed_ > std::chrono::seconds(10)) {
+        renewed_ = Clock::now();
+        Log(label + " : nouvelle connexion demandée par une application");
+        reopen = true;
+    }
+    if (reopen) { refused_ = false; Open(); }
+}
+
+// ---------------------------------------------------------------- Swann DVR
+
+SwannStream::SwannStream(int index, const CameraConfig& dvr, int channel, std::shared_ptr<SwannDvr> connection, FrameFn onFrame)
+    : Stream(index, (dvr.name.empty() ? "Swann" : dvr.name) + ", caméra " + std::to_string(channel + 1),
+             "/" + dvr.host + "/canal" + std::to_string(channel + 1), std::move(onFrame)),
+      channel_(channel), connection_(std::move(connection)) {
+    connection_->Add(channel_, this);
+}
+
+SwannStream::~SwannStream() { connection_->Remove(channel_); }
+
+void SwannStream::Check() {
+    Measure();
+    if (!Silent()) return;
+    SetState(false, "aucune image depuis 20 s, nouvelle demande");
+    connection_->Again(channel_);
+}
+
+void SwannDvr::Add(int channel, SwannStream* stream) {
+    {
+        std::lock_guard<std::mutex> g(lock_);
+        streams_[channel] = stream;
+    }
+    client_.StartChannel(channel);
+}
+
+void SwannDvr::Remove(int channel) {
+    client_.StopChannel(channel);
+    std::lock_guard<std::mutex> g(lock_);
+    streams_.erase(channel);
+}
+
+void SwannDvr::OnState(DvrClient::State state, const std::string& message) {
+    if (state == DvrClient::State::Connecting || state == DvrClient::State::Connected) return;   // the pictures will tell
+    std::lock_guard<std::mutex> g(lock_);
+    for (auto& s : streams_) s.second->SetState(false, state == DvrClient::State::AuthFailed ? "connexion refusée par le Swann" : message);
+}
+
+void SwannDvr::OnFrame(int channel, std::vector<uint8_t>&& data, bool key) {
+    std::lock_guard<std::mutex> g(lock_);
+    const auto s = streams_.find(channel);
+    if (s == streams_.end()) return;
+    if (key) s->second->SetState(true, "image reçue");
+    s->second->Picture(std::move(data), key, false, 0);
 }

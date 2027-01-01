@@ -1,8 +1,6 @@
 #include "dvr_client.h"
+#include "rtsp_client.h"   // Md5Hex
 #include "util.h"
-
-#include <QCryptographicHash>
-#include <QByteArray>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -12,6 +10,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -32,10 +31,9 @@ void PutLe32(uint8_t* p, uint32_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8)
 
 // The DVR expects uppercase hex MD5, truncated to 31 chars + NUL, in a 32-byte field.
 void HashField(const std::string& utf8, uint8_t* out32) {
-    QByteArray md5 = QCryptographicHash::hash(QByteArray::fromStdString(utf8), QCryptographicHash::Md5);
-    static const char* hex = "0123456789ABCDEF";
+    const std::string hex = Md5Hex(utf8);
     std::memset(out32, 0, 32);
-    for (int i = 0; i < 31; i++) out32[i] = uint8_t(hex[(uint8_t(md5[i / 2]) >> ((i % 2) ? 0 : 4)) & 15]);
+    for (size_t i = 0; i < 31; i++) out32[i] = uint8_t(std::toupper(uint8_t(hex[i])));
 }
 
 }  // namespace

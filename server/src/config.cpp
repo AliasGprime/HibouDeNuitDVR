@@ -44,6 +44,16 @@ IpCamConfig CameraConfig::Stream(bool low) const {
     return c;
 }
 
+DvrConfig CameraConfig::Dvr() const {
+    DvrConfig c;
+    c.host = host;
+    c.port = port;
+    c.user = user;
+    c.password = password;
+    c.channels = channels;
+    return c;
+}
+
 bool LoadConfig(const std::string& path, ServerConfig& config, std::string& error) {
     std::ifstream f(path);
     if (!f) { error = "impossible de lire " + path; return false; }
@@ -72,11 +82,12 @@ bool LoadConfig(const std::string& path, ServerConfig& config, std::string& erro
         else if (key == "port") cam->port = Port(v, 554);
         else if (key == "identifiant") cam->user = v;
         else if (key == "mot_de_passe") cam->password = line.substr(eq + 1);      // as typed, spaces included
+        else if (key == "canaux") cam->channels = std::atoi(v.c_str());
         else if (key == "chemin") cam->path = v;
         else if (key == "chemin_reduit") cam->lowPath = v;
     }
     for (const auto& c : config.cameras)
-        if (c.host.empty() || (c.brand != "tapo" && c.brand != "xiongmai" && (c.brand != "autre" || c.path.empty()))) {
+        if (c.host.empty() || c.channels < 1 || c.channels > 16 || (c.brand != "tapo" && c.brand != "swann" && c.brand != "xiongmai" && (c.brand != "autre" || c.path.empty()))) {
             error = "caméra incomplète dans " + path;
             return false;
         }
@@ -90,6 +101,7 @@ bool SaveConfig(const std::string& path, const ServerConfig& config, std::string
     for (const auto& c : config.cameras) {
         s += "\n[camera]\nnom=" + c.name + "\nmarque=" + c.brand + "\nadresse=" + c.host + "\nport=" + std::to_string(c.port) +
              "\nidentifiant=" + c.user + "\nmot_de_passe=" + c.password + "\n";
+        if (c.IsDvr()) s += "canaux=" + std::to_string(c.channels) + "\n";
         if (c.brand == "autre") s += "chemin=" + c.path + "\nchemin_reduit=" + c.lowPath + "\n";
     }
     // A new file put in place at once: a power cut never leaves half a file.
@@ -164,22 +176,46 @@ std::string TryCamera(const IpCamConfig& config) {
     return result == 1 ? "" : message;
 }
 
+// The same for a Swann DVR: its first camera.
+std::string TryDvr(const CameraConfig& c) {
+    struct Watch : DvrClient::Listener {
+        std::atomic<int> result{0};
+        void OnState(DvrClient::State s, const std::string&) override { if (s == DvrClient::State::AuthFailed && !result) result = 2; }
+        void OnFrame(int, std::vector<uint8_t>&&, bool) override { result = 1; }
+    } watch;
+    DvrClient client(c.Dvr(), &watch);
+    client.StartChannel(0);
+    client.Start();
+    for (int i = 0; i < 120 && !watch.result; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    client.Stop();
+    return watch.result == 1 ? "" : watch.result == 2 ? "identifiant ou mot de passe refusé" : "pas de réponse";
+}
+
 void AskCamera(CameraConfig& c) {
     c.name = Ask("  Nom", c.name);
-    const std::string brand = Ask("  Marque : 1 = Tapo, 2 = iCSee ou XMEye, 3 = autre", c.brand == "xiongmai" ? "2" : c.brand == "autre" ? "3" : "1");
-    c.brand = brand == "2" ? "xiongmai" : brand == "3" ? "autre" : "tapo";
+    const std::string brand = Ask("  Marque : 1 = Tapo, 2 = iCSee ou XMEye, 3 = autre, 4 = DVR Swann",
+                                  c.brand == "xiongmai" ? "2" : c.brand == "autre" ? "3" : c.IsDvr() ? "4" : "1");
+    const bool was = c.IsDvr();
+    c.brand = brand == "2" ? "xiongmai" : brand == "3" ? "autre" : brand == "4" ? "swann" : "tapo";
+    if (was != c.IsDvr()) c.port = c.IsDvr() ? 9000 : 554;
     do c.host = Ask("  Adresse IP", c.host); while (c.host.empty());
     if (c.brand == "autre") {
         do c.path = Ask("  Chemin RTSP de l'image normale", c.path); while (c.path.empty());
         c.lowPath = Ask("  Chemin RTSP de l'image réduite (vide = aucune)", c.lowPath);
         c.port = Port(Ask("  Port RTSP", std::to_string(c.port)), 554);
     }
-    do c.user = Ask("  Identifiant de la caméra", c.user.empty() && c.brand == "xiongmai" ? "admin" : c.user); while (c.user.empty());
-    const std::string typed = AskSecret(c.password.empty() ? "  Mot de passe de la caméra" : "  Mot de passe de la caméra, Entrée = garder l'actuel");
+    if (c.IsDvr()) {
+        do c.channels = std::atoi(Ask("  Nombre de caméras branchées dessus, 1 à 16", std::to_string(c.channels)).c_str());
+        while (c.channels < 1 || c.channels > 16);
+    }
+    do c.user = Ask(c.IsDvr() ? "  Identifiant du Swann" : "  Identifiant de la caméra", c.user.empty() && (c.brand == "xiongmai" || c.IsDvr()) ? "admin" : c.user); while (c.user.empty());
+    const std::string typed = AskSecret(std::string(c.IsDvr() ? "  Mot de passe du Swann" : "  Mot de passe de la caméra") + (c.password.empty() ? "" : ", Entrée = garder l'actuel"));
     if (!typed.empty()) c.password = typed;
     std::cout << "  Essai de la caméra…" << std::flush;
-    const std::string error = TryCamera(c.Stream(false));
+    const std::string error = c.IsDvr() ? TryDvr(c) : TryCamera(c.Stream(false));
     std::cout << (error.empty() ? " l'image arrive.\n" : " échec : " + error + ".\n");
+    if (!error.empty() && !c.IsDvr())
+        std::cout << "  Si tout est bien tapé, trop d'appareils sont peut-être déjà connectés à cette caméra : en fermer un et recommencer.\n";
 }
 
 }  // namespace

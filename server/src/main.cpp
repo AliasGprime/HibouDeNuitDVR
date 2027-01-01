@@ -47,7 +47,7 @@ void WriteStatus(const std::string& path, const std::vector<std::unique_ptr<Stre
     char b[160];
     for (size_t i = 0; i < streams.size(); i++) {
         const Stream::Status st = streams[i]->GetStatus();
-        std::snprintf(b, sizeof b, " | %.1f images/s, %.0f kbit/s | %d appareil(s) | %d coupure(s)\n", st.fps, st.kbits, server.Viewers(int(i)), st.restarts);
+        std::snprintf(b, sizeof b, " | %.1f images/s, %.0f kbit/s, clé aux %.1f s | %d appareil(s) | %d coupure(s)\n", st.fps, st.kbits, st.keySeconds, server.Viewers(int(i)), st.restarts);
         s += streams[i]->label + " : " + st.text + b;
     }
     s += "Images sautées pour des appareils trop lents : " + std::to_string(server.Skipped()) + "\n";
@@ -71,14 +71,24 @@ int Serve(const std::string& configPath, const std::string& statusPath) {
     g_server = &server;
     std::vector<std::unique_ptr<Stream>> streams;
     std::vector<Stream*> list;
-    for (const auto& cam : config.cameras)
+    const Stream::FrameFn publish = [&](int i, FramePtr f) { server.Publish(i, std::move(f)); };
+    for (const auto& cam : config.cameras) {
+        if (cam.IsDvr()) {
+            auto connection = std::make_shared<SwannDvr>(cam);
+            for (int ch = 0; ch < cam.channels; ch++) {
+                streams.push_back(std::make_unique<SwannStream>(int(streams.size()), cam, ch, connection, publish));
+                list.push_back(streams.back().get());
+            }
+            continue;
+        }
         for (bool low : {false, true}) {
             if (low && !cam.HasLow()) continue;
-            streams.push_back(std::make_unique<Stream>(int(streams.size()), cam, low, [&](int i, FramePtr f) { server.Publish(i, std::move(f)); }));
+            streams.push_back(std::make_unique<CameraStream>(int(streams.size()), cam, low, publish));
             list.push_back(streams.back().get());
         }
+    }
     server.SetStreams(list);
-    Log("HibouDeNuit DVR " APP_VERSION " : " + std::to_string(config.cameras.size()) + " caméra(s), port " + std::to_string(config.port));
+    Log("HibouDeNuit DVR " APP_VERSION " : " + std::to_string(config.cameras.size()) + " source(s), port " + std::to_string(config.port));
 
     // Opening a connection again can take a moment: not in the thread that serves the viewers.
     std::atomic<int64_t> checked{NowMs()};

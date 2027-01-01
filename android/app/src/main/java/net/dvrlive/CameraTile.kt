@@ -230,7 +230,7 @@ class CameraTile(
     }
 
     /** Called once per second by the activity. */
-    fun updateFps() {
+    fun updateFps(viaRelay: Boolean) {
         val d = decoder ?: run { fps.text = if (decoderFailed) context.getString(R.string.decoder_error) else ""; return }
         val n = d.renderedFrames
         val r = d.receivedFrames
@@ -241,7 +241,7 @@ class CameraTile(
         val total = d.receivedBytes
         bytes.addLast(total - lastBytes)
         if (bytes.size > 5) bytes.removeFirst()
-        if (zoomable) fps.text = context.getString(R.string.fps_kbits, (bytes.average() * 8 / 1000).toInt(), fps.text)     // shown alone
+        if (zoomable) fps.text = context.getString(if (viaRelay) R.string.fps_relay else R.string.fps_direct, (bytes.average() * 8 / 1000).toInt(), fps.text)     // shown alone
         lastBytes = total
         lastCount = n
         lastReceived = r

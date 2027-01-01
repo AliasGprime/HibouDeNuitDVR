@@ -64,7 +64,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     private var lastTapTime = 0L
     private var connectionText: String? = null
     private lateinit var status: TextView
-    private var client: DvrClient? = null
+    private var client: RelayedDvr? = null
     /** IP cameras, by channel, and what is connected to them. */
     private var ipConfigs = emptyList<IpCamConfig>()
     private var ipClients = emptyMap<Int, IpCamClient>()
@@ -92,7 +92,10 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
     private val fpsTicker = object : Runnable {
         override fun run() {
-            tiles.forEach { it.updateFps() }
+            tiles.forEach {
+                val ch = it.channel
+                it.updateFps((if (isIpCamera(ch)) ipClients[ch]?.viaRelay else client?.viaRelay(ch)) == true)
+            }
             ui.postDelayed(this, 1000)
         }
     }
@@ -208,7 +211,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
 
     override fun onStart() {
         super.onStart()
-        val c = DvrClient(config, this)
+        val c = RelayedDvr(config, loadRelay(), this)
         client = c
         tiles.filter { it.surfaceReady && it.visibility == View.VISIBLE }.forEach {
             if (isIpCamera(it.channel)) ipClients[it.channel]?.start() else if (it.decoder != null) c.startChannel(it.channel)
@@ -892,7 +895,7 @@ class MainActivity : Activity(), CameraTile.Callbacks, DvrClient.Listener, Layou
     override fun onIpState(channel: Int, state: IpCamClient.Status, message: String?) {
         ui.post {
             tileByChannel[channel]?.setStatus(when (state) {
-                IpCamClient.Status.CONNECTED -> null
+                IpCamClient.Status.CONNECTED, IpCamClient.Status.DIRECT -> null
                 IpCamClient.Status.CONNECTING -> getString(R.string.ip_connecting)
                 IpCamClient.Status.DISCONNECTED -> getString(R.string.ip_disconnected, message ?: "?")
                 IpCamClient.Status.AUTH_FAILED -> getString(R.string.ip_auth)

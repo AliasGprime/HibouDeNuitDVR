@@ -21,6 +21,7 @@ struct IpCamConfig {
     std::string user = "admin";
     std::string password;
     bool lowRes = false;            // secondary stream: smaller picture, less work
+    int dvrCamera = 0;              // 1 to 16: camera of the DVR at `host`, which does not speak RTSP (relay only)
     std::string path;               // RTSP path for other brands; empty = XiongMai cameras (iCSee, XMEye…)
 
     IpCamKind Kind() const { return path.empty() ? IpCamKind::XiongMai : path == kTapoPath ? IpCamKind::Tapo : IpCamKind::Other; }
@@ -61,7 +62,8 @@ private:
 
 class RtspClient {
 public:
-    enum class State { Connecting, Connected, Disconnected, AuthFailed };
+    enum class State { Connecting, Connected, Disconnected, AuthFailed,
+                       Direct };                     // camera of the DVR: to be asked from the DVR itself until the next state
     using StateFn = std::function<void(State, const std::string& message)>;
 
     // Both callbacks run on the network thread. With a relay, the picture comes from it; the camera itself is used when
@@ -70,7 +72,9 @@ public:
     ~RtspClient();
     void Start();
     void Stop();
+    void StopSoon() { running_ = false; }            // without waiting: Start() or Stop() does
     void Renew() { renew_ = true; }                  // the next Start() also makes the relay open the camera again
+    bool ViaRelay() const { return viaRelay_; }      // where the picture comes from
     uint32_t FrameTime() const { return frameTime_; }  // in onFrame only: the camera's own clock (90 kHz)
 
 private:
@@ -78,6 +82,7 @@ private:
 
     void Run();
     void Session();                                  // one connection; throws std::runtime_error when it ends
+    void AwaitRelay();                               // camera of the DVR, while the relay is away
     void UseRelay(bool on);                          // fills target_
     void Connect();
     bool RelayAnswers();                             // tried from time to time while the camera is used directly
@@ -95,7 +100,8 @@ private:
     IpCamConfig config_;
     RelayConfig relay_;
     IpCamConfig target_;                             // where this session connects: the camera or the relay
-    bool viaRelay_ = false, relayDown_ = false, probeRelay_ = false, relaySeen_ = false;
+    std::atomic<bool> viaRelay_{false};
+    bool relayDown_ = false, probeRelay_ = false, relaySeen_ = false;
     std::atomic<bool> renew_{false};
     uint32_t frameTime_ = 0;
     intptr_t probe_ = -1;

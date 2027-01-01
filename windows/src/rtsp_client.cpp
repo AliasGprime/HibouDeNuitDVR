@@ -351,6 +351,7 @@ void RtspClient::Run() {
         bool now = false;                   // no pause before the next try
         UseRelay(relay_.Used() && !relayDown_);
         try {
+            if (config_.dvrCamera && !viaRelay_) AwaitRelay();
             Session();
         } catch (const Stopped&) {
         } catch (const RelayBack&) {
@@ -389,7 +390,20 @@ void RtspClient::UseRelay(bool on) {
     target_.port = relay_.port;
     target_.user = relay_.user;
     target_.password = relay_.password;
-    target_.path = "/" + config_.host + (config_.lowRes ? "/2" : "/1");   // the relay knows a camera by its address
+    // The relay knows a camera by its address.
+    target_.path = "/" + config_.host + (config_.dvrCamera ? "/canal" + std::to_string(config_.dvrCamera) : config_.lowRes ? "/2" : "/1");
+}
+
+void RtspClient::AwaitRelay() {
+    onState_(State::Direct, "");
+    for (auto next = Clock::now();;) {
+        if (!running_) throw Stopped();
+        if (probeRelay_ && Clock::now() >= next) {
+            if (RelayAnswers()) throw RelayBack();
+            next = Clock::now() + std::chrono::seconds(probe_ != -1 ? 2 : 10);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
 }
 
 void RtspClient::CloseProbe() { CloseSocket(probe_); }

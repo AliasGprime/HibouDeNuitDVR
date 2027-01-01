@@ -699,7 +699,7 @@ bool ShowRelayDialog(HWND owner, RelayConfig& config) {
         SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
         return c;
     };
-    st.enabled = make(L"BUTTON", L"Passer par mon DVR pour les caméras IP", WS_TABSTOP | BS_AUTOCHECKBOX, 600, margin, width - 2 * margin, S(22));
+    st.enabled = make(L"BUTTON", L"Passer par mon DVR", WS_TABSTOP | BS_AUTOCHECKBOX, 600, margin, width - 2 * margin, S(22));
     SendMessageW(st.enabled, BM_SETCHECK, config.enabled || config.host.empty() ? BST_CHECKED : BST_UNCHECKED, 0);
     y += rowH;
     const int portW = S(70), hostW = width - 2 * margin - portW - S(8);
@@ -719,8 +719,8 @@ bool ShowRelayDialog(HWND owner, RelayConfig& config) {
     HWND user = field(L"Identifiant du DVR", 603, config.user, 0);
     HWND pass = field(L"Mot de passe du DVR", 604, config.password, ES_PASSWORD);
     y += S(6);
-    make(L"STATIC", L"L'identifiant et le mot de passe choisis sur le DVR, pas ceux d'une caméra. Si le DVR ne répond pas, "
-                    L"l'application va directement aux caméras, puis revient au DVR dès qu'il répond.", 0, 660, margin, width - 2 * margin, noteH);
+    make(L"STATIC", L"L'identifiant et le mot de passe choisis sur le DVR, pas ceux d'une caméra. Si ton DVR ne répond pas, "
+                    L"l'application va directement aux caméras et au DVR Swann, puis revient à lui dès qu'il répond.", 0, 660, margin, width - 2 * margin, noteH);
     y += noteH + S(8);
     make(L"BUTTON", L"Enregistrer", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, width - margin - 2 * bw - S(8), bw, bh);
     make(L"BUTTON", L"Annuler", WS_TABSTOP, IDCANCEL, width - margin - bw, bw, bh);

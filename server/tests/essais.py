@@ -21,10 +21,17 @@ class Banc:
         self.proc.append(p)
         return p
 
-    def regler(self, cameras):
+    def swann(self, n, *options):
+        p = subprocess.Popen([sys.executable, ICI + '/faux_swann.py', str(self.base + n), *map(str, options)], stderr=subprocess.DEVNULL)
+        self.proc.append(p)
+        return p
+
+    def regler(self, cameras, swann=None):
         s = f"port={self.port}\nidentifiant=hibou\nempreinte={md5('hibou:HibouDeNuitDVR:secret-essai')}\n"
         for hote, n in cameras:
             s += f"[camera]\nnom=Cam {n}\nmarque=tapo\nadresse={hote}\nport={self.base + n}\nidentifiant=essai\nmot_de_passe=essai\n"
+        if swann:
+            s += f"[camera]\nnom=Swann\nmarque=swann\nadresse=127.0.0.3\nport={self.base + swann}\ncanaux=8\nidentifiant=essai\nmot_de_passe=essai\n"
         with open(self.dossier + '/conf', 'w') as f:
             f.write(s)
 
@@ -223,6 +230,54 @@ def muette(b):
     return f'nouvelle connexion toute seule, {total} images en 55 s'
 
 
+def swann(b):
+    """Seize appareils sur les huit caméras d'un Swann qui n'accepte qu'une connexion, puis le Swann s'éteint et revient."""
+    s = b.swann(1, 1)
+    b.regler([], 1)
+    b.servir()
+    b.attendre(8)
+    c = [b.client('127.0.0.3', 1, 45, f'c{1 + i % 8}') for i in range(16)]
+    time.sleep(12)
+    assert b.appareils() == 16, b.appareils()
+    s.kill(); s.wait()                                  # t = 12
+    time.sleep(8)
+    b.swann(1, 1)                                       # t = 20
+    l = [lignes(p) for p in c]
+    r = max(verifier(x, debut=2, fin=10) for x in l)
+    assert all(x[-1]['relais'] == 1 for x in l)
+    retour = max(next(i for i in range(20, 45) if x[i]['images'] > 20) for x in l) - 20
+    assert retour <= 9, retour
+    for x in l:
+        verifier(x, debut=32)
+    return f"retard {r:.1f} ms, première image {max(x[-1]['premiere'] for x in l):.2f} s, revenu {retour} s après le Swann, mémoire {b.memoire()} ko"
+
+
+def swann_repli(b):
+    """Le DVR disparaît : les caméras du Swann sont prises sur lui, puis de nouveau par le DVR. Et un DVR qui ne connaît pas ce Swann."""
+    b.swann(1)
+    b.camera(2)
+    b.regler([('127.0.0.1', 2)], 1)
+    b.servir()
+    b.attendre(10)
+    p = [b.client('127.0.0.3', 1, 48, f'c{n}') for n in (1, 5)]
+    inconnu = b.client('127.0.0.4', 1, 10, 'c2')
+    direct = b.client('127.0.0.3', 1, 10, 'c3', relais='-')
+    time.sleep(12)
+    b.serveur.kill(); b.serveur.wait()                  # t = 12
+    time.sleep(13)
+    b.servir()                                          # t = 25
+    for q in (inconnu, direct):
+        x = lignes(q)
+        verifier(x, debut=3)
+        assert x[-1]['relais'] == 0, x[-1]
+    for x in [lignes(q) for q in p]:
+        verifier(x, debut=2, fin=10)
+        assert x[9]['relais'] == 1 and x[23]['relais'] == 0 and x[-1]['relais'] == 1, x
+        assert sum(y['images'] for y in x[21:24]) > 80, x[21:24]
+        verifier(x, debut=40)
+    return 'repli sur le Swann puis retour au DVR, Swann inconnu du DVR pris en direct'
+
+
 def longtemps(b, secondes):
     """Mémoire sur la durée, avec des appareils qui vont et viennent."""
     b.camera(1)
@@ -250,7 +305,7 @@ if __name__ == '__main__':
         finally:
             b.fin()
         sys.exit()
-    essais = [f for f in (plusieurs, lent, coupure, redemarrage, refus, muette) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
+    essais = [f for f in (plusieurs, lent, coupure, redemarrage, refus, muette, swann, swann_repli) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
     def lancer(i):
         b = Banc(20000 + 20 * i)
         try:
