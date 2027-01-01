@@ -1,3 +1,5 @@
+# THIS PROJECT WILL PROBABLY BE USELESS TO ANYONE EXCEPT FOR MYSELF. THIS IS A PERSONNAL PROJECT AND VERY SPECIFIC FOR MY OWN STUFF
+
 # HibouDeNuitDVR
 
 Visionneuse en direct pour un vieux DVR Swann **SWDVR-81250H** (modèle interne DVR5208, 8 canaux, vers 2013), pour **Android**, **Windows** et **Linux**. Elle affiche les 8 caméras à 30 i/s, sans délai perceptible.
